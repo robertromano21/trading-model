@@ -5,9 +5,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Strategy paper trading monitor</title>
   <link rel="stylesheet" href="/paper2.css">
+  <link rel="stylesheet" href="/paper-model.css">
   <link rel="stylesheet" href="/macro-calendar.css">
   <script src="/nav.js"></script>
   <script type="module" src="/paper2.js"></script>
+  <script type="module" src="/paper-leaderboard.js"></script>
   <script type="module" src="/live.js"></script>
   <script type="module" src="/paper2-extra.js"></script>
   <script type="module" src="/tax-panel.js"></script>
@@ -36,6 +38,17 @@
   <main>
     <p id="error" class="error" hidden></p>
     <section class="cards" id="cards"></section>
+    <section id="model-leaderboard" class="model-box">
+      <h2>Strategy leaderboard</h2>
+      <div class="model-toolbar">
+        <label>Models <select id="model-group"><option value="">All models</option></select></label>
+        <label>Find a strategy <input id="model-search" type="search" placeholder="Name or account number"></label>
+        <label><input id="model-archive" type="checkbox"> Show archived strategies</label>
+        <a href="/paper-wizard.html">Open Strategy lab</a>
+      </div>
+      <p id="model-result-count" class="muted" role="status">Loading paper models…</p>
+      <div id="model-results" class="model-scroll"></div>
+    </section>
     <section><h2>Risk &amp; regime</h2><div id="risk-state" class="muted">Loading…</div><div id="macro-state" class="muted"></div></section>
     <section id="nowcast">
       <h2>Macro nowcasts (ours, raw data only)</h2>

@@ -22,6 +22,7 @@ import os
 import sqlite3
 import sys
 import time
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.error import HTTPError
@@ -35,6 +36,8 @@ API = "https://api.schwabapi.com"
 ALLOWED_PREFIXES = ("/marketdata/v1/", "/v1/oauth/token")
 FORBIDDEN_PREFIXES = ("/trader/",)
 CACHE_DB = DATA_DIR / "intraday.sqlite3"
+REQUEST_BUDGET_DB = DATA_DIR / "schwab_request_budget.sqlite3"
+SCHWAB_PER_MINUTE = 90
 DEFAULT_SYMBOLS = ("SPY", "QQQ", "IWM", "DIA", "AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOGL", "TSLA", "AMD",
                    "AVGO", "NFLX", "JPM", "XLF", "XLK", "XLE", "TLT", "GLD", "PLTR", "MU", "SMH", "COIN", "UBER",
                    "LLY", "COST", "ORCL", "BAC", "XOM")
@@ -42,6 +45,23 @@ DEFAULT_SYMBOLS = ("SPY", "QQQ", "IWM", "DIA", "AAPL", "MSFT", "NVDA", "AMZN", "
 
 class SchwabAuthError(RuntimeError):
     pass
+
+
+def reserve_request():
+    """Share the rolling market-data budget with the Node chart and quote routes."""
+    REQUEST_BUDGET_DB.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(REQUEST_BUDGET_DB, timeout=5)) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS schwab_requests (at INTEGER NOT NULL)")
+        while True:
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                stamp = int(time.time() * 1000)
+                db.execute("DELETE FROM schwab_requests WHERE at <= ?", (stamp - 60000,))
+                count, oldest = db.execute("SELECT count(*), min(at) FROM schwab_requests").fetchone()
+                if count < SCHWAB_PER_MINUTE:
+                    db.execute("INSERT INTO schwab_requests VALUES (?)", (stamp,))
+                    return
+            time.sleep(max(0.05, (oldest + 60000 - stamp) / 1000))
 
 
 def _check_url(url):
@@ -92,6 +112,7 @@ class SchwabMarketData:
         request = Request(url, data=body, method="POST", headers={
             "Authorization": f"Basic {basic}", "Content-Type": "application/x-www-form-urlencoded"})
         try:
+            reserve_request()
             with urlopen(request, timeout=30) as response:
                 fresh = json.loads(response.read())
         except HTTPError as error:
@@ -122,6 +143,7 @@ class SchwabMarketData:
             request = Request(url, headers={"Authorization": f"Bearer {self._access_token()}",
                                             "Accept": "application/json"})
             try:
+                reserve_request()
                 with urlopen(request, timeout=60) as response:
                     return json.loads(response.read())
             except HTTPError as error:

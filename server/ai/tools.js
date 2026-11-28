@@ -9,6 +9,7 @@ import { join } from "node:path";
 import * as E from "./enums.js";
 import { paperBook } from "./features.js";
 import { researchFallbackText } from "./context.js";
+import { macroCalculus, priceCalculus, priceCalculusStudy } from "./calculus.js";
 import { cryptoStatus as loadCryptoStatus } from "./crypto.js";
 
 const TICKER = /^[A-Z][A-Z0-9.-]{0,11}$/;
@@ -19,15 +20,20 @@ export const CACHE_TTL_MS = 6 * 3600 * 1000;
 
 // tool -> { methods: {METHOD: op}, default, timeoutMs, horizon: arg name, options: documented option names, help }
 export const TOOLS = Object.freeze({
+  CALCULATOR: { op: "calculate", timeoutMs: 10000, options: "expression (e.g. (1 + 0.06)**5 - 1; use ** for powers, ln for natural log, angles in radians)", help: "Evaluate a numerical expression, including compounding, square roots, exponentials, logarithms and trigonometry." },
+  CODE_INTERPRETER: { node: "codeInterpreter", timeoutMs: 60000, help: "Write and run custom Python via OpenAI for novel quantitative research, paper-model prototypes, or simulations using inputs from the latest user message. The sandbox has no access to local market files or accounts. Use the local backtest tools for real trading data." },
+  SAVED_FORMULAS: { node: "formulas", timeoutMs: 10000, options: "query (name or term), status (implemented or draft)", help: "Find existing engine formulas and saved candidate drafts, with definition, inputs, source, and version." },
   RUN_BACKTEST: { op: "backtest", timeoutMs: 300000, cache: true, family: "COMBINED", options: "strategy parameters (tsmom: horizons, target_vol, max_positions, per_name_cap, rebalance, vol_window; meanrev: lookback, entry_z, exit_z, max_hold, max_positions, stop_atr, trend_filter, regime_vol_pct, trend_t_max; combined: target_vol, max_positions or sleeve keys like tsmom.max_positions / meanrev.entry_z)", help: "Engine backtest of the swing strategies (same code as research.py, Schwab costs, warm-up 110). Tickers optional (restricts the universe)." },
   WALK_FORWARD: { op: "walk_forward", timeoutMs: 900000, cache: true, family: "TSMOM", options: "grid.<param> = JSON list of values (<= 16 combinations), train_min, test_len", help: "Expanding-window walk-forward, out-of-sample only. Slow (minutes) for meanrev/combined." },
   DAYTRADE_BACKTEST: { op: "daytrade_backtest", timeoutMs: 300000, cache: true, options: "ORB parameters (or_minutes, entry_cutoff, target_r, stop_frac, min_rel_volume, max_vol_pct, risk_per_trade, daily_loss_limit, pdt_max_day_trades, allow_short), frequency (1|5), initial_equity", help: "Opening-range-breakout backtest on cached Schwab intraday bars (PDT + loss breaker)." },
   RULE_STUDY: { op: "rule_study", timeoutMs: 120000, cache: true, methods: { DEFAULT: "spy_200d_filter", SPY_200D_FILTER: "spy_200d_filter", RSI2_DIP: "rsi2_dip", DONCHIAN_BREAKOUT: "donchian_breakout", XS_MOMENTUM_12_1: "xs_momentum_12_1", XS_MOMENTUM_6_1: "xs_momentum_6_1", PAIRS_ZSCORE: "pairs_zscore" }, methodArg: "rule", options: "top_n, cost_bps", help: "Quick study of a candidate rule NOT in the engine (default tickers CORE_ETFS; pairs need 2 tickers)." },
   PAPER_STATUS: { node: "paperStatus", timeoutMs: 10000, help: "Swing and day-trade paper accounts: equity, cash, positions, open orders, recent decisions, PDT and breaker state." },
+  PAPER_MODEL_HISTORY: { node: "modelHistory", timeoutMs: 10000, options: "id (account number), accountFamily (stocks by default; active, crypto, intraday, dollar, options, experiments), limit (latest fills, defaults to 20)", help: "Read one paper model's positions, simulated fills, equity and cash. Use for any question about the trades or balance of a numbered paper model." },
   STATS: { timeoutMs: 120000, cache: true, methods: { DEFAULT: "describe", DESCRIBE: "describe", NORMALITY: "normality", BOOTSTRAP: "bootstrap", T_TEST: "t_test", CORRELATION: "correlation", SHARPE_INFERENCE: "sharpe_inference" }, horizon: "horizon", options: "horizons (JSON list, NORMALITY), statistic (mean|median|sharpe|vol|total_return), n_boot, block, confidence, test (one_sample|welch|paired), mu0, method (pearson|spearman|kendall), window, trials, benchmark_sharpe, trial_sharpe_std", help: "Descriptive stats, normality tests (JB, Shapiro, Anderson-Darling, K2) by horizon, block bootstrap CIs, t-tests (incl. HAC), correlation, Sharpe CI / PSR / deflated Sharpe." },
   ECONOMETRICS: { timeoutMs: 120000, cache: true, methods: { DEFAULT: "ols", OLS: "ols", ROLLING_OLS: "rolling_ols", FACTOR_BETAS: "factor_betas", ADF_KPSS: "adf_kpss", ENGLE_GRANGER: "engle_granger", JOHANSEN: "johansen", ARIMA: "arima", HALF_LIFE_HURST: "half_life_hurst" }, horizon: "horizon", options: "window (ROLLING_OLS), factors (JSON list, FACTOR_BETAS), target (log_prices|returns, ADF_KPSS), lags (JOHANSEN), order (JSON [p,d,q]) and steps (ARIMA)", help: "OLS/rolling OLS with HAC errors (first ticker = dependent), factor betas, ADF/KPSS, Engle-Granger/Johansen cointegration, AR/ARIMA, half-life + Hurst + variance ratios." },
   VOL_FORECAST: { timeoutMs: 120000, cache: true, methods: { DEFAULT: "garch", GARCH: "garch", EWMA: "ewma" }, horizon: "steps", options: "dist (t|normal|skewt)", help: "GARCH(1,1) volatility forecast (EWMA fallback)." },
   INDICATORS: { op: "indicators", timeoutMs: 60000, cache: true, help: "Engine indicators: SMA/EMA 20-200, Donchian 20/55, Bollinger, z-scores, RSI14 and RSI2, ATR, realized vol, 12-1 / 6-1 momentum, SPY 200-day state." },
+  CALCULUS: { node: "calculus", timeoutMs: 10000, options: "series (FRED ids or indicator title fragments as a JSON list, default broad-dollar study when neither series nor tickers is supplied)", help: "Compute 50-session momentum, 20-session velocity and acceleration, and trapezoidal mean trend gap for tickers from completed daily prices. Also retrieves saved price strategy comparisons and macro walk-forward forecast scores when available. Use end for historical price readings." },
   RISK: { op: "var", timeoutMs: 120000, cache: true, horizon: "horizon_days", options: "confidences (JSON list), weights (JSON {ticker: weight}) for a portfolio, equity", help: "VaR and CVaR: normal, Cornish-Fisher, fitted Student-t, historical; also in dollars for the $10k account." },
   SIZING: { op: "sizing", timeoutMs: 60000, cache: true, options: "price, stop, equity, target_vol, per_name_cap, risk_per_trade", help: "Vol-target weight under the 30% cap, Kelly / half-Kelly (reference only), stop-distance share count." },
   MONTE_CARLO: { op: "monte_carlo", timeoutMs: 120000, cache: true, methods: { DEFAULT: "bootstrap", BOOTSTRAP_PATHS: "bootstrap", NORMAL_PATHS: "normal", STUDENT_T_PATHS: "student_t" }, methodArg: "method", horizon: "days", options: "sims, weights (JSON), drawdown_threshold, equity, block", help: "Equity-path simulation: terminal return quantiles, drawdown distribution, probability of loss." },
@@ -44,8 +50,8 @@ export const TOOLS = Object.freeze({
   CRYPTO_STATUS: { node: "cryptoStatus", timeoutMs: 50000, help: "Crypto market snapshot (refreshed if older than 10 min): BTC/ETH/SOL/AVAX/LINK/XRP/DOGE/LTC spot price, 24h/7d/30d/90d/1y change, 30/90-day vol, trend vs 50/200-day, drawdown from 1y high; Schwab quotes for /BTC /ETH futures, $BTC/$ETH indexes and ETPs (IBIT, FBTC, ETHA ...); dollar (UUP, broad dollar), real yield and net-liquidity context with the overlay states; macro nowcast regime; the 20 crypto PAPER accounts (ids 200-219) standings and positions; the crypto backtest verdict, and the SBIT (-2x inverse BTC ETF, US market hours only) / BITI (-1x) short research with shadow accounts 220-223. Market data only; never places orders." },
 });
 
-export function toolCatalog() {
-  return Object.entries(TOOLS).map(([name, t]) => {
+export function toolCatalog({ hosted = true, only } = {}) {
+  return Object.entries(TOOLS).filter(([name]) => (!only || only.includes(name)) && (hosted || name !== "CODE_INTERPRETER")).map(([name, t]) => {
     const methods = t.methods ? ` methods: ${Object.keys(t.methods).filter((m) => m !== "DEFAULT").join("|")} (DEFAULT=${Object.entries(t.methods).find(([m, o]) => m !== "DEFAULT" && o === t.methods.DEFAULT)?.[0]}).` : "";
     const family = t.family ? ` family: TSMOM|MEANREV|COMBINED (default ${t.family}).` : "";
     const horizon = t.horizon ? ` horizonDays -> ${t.horizon}.` : "";
@@ -107,6 +113,7 @@ export function planCall(call) {
   }
   if (tool === "ECONOMETRICS" && op === "arima" && args.horizon) { args.steps = args.horizon; delete args.horizon; }
   if (tool === "MEMORY_SEARCH") args.query = String(call.query || call.purpose || "");
+  if (tool === "SAVED_FORMULAS" && call.query) args.query = String(call.query);
   return { tool, method, family: args.family || null, kind: spec.node ? "node" : "python", op: spec.node || op, args, timeoutMs: spec.timeoutMs, cache: Boolean(spec.cache) };
 }
 
@@ -138,7 +145,7 @@ export function summarize(result, maxChars = PROMPT_RESULT_CHARS) {
 }
 
 // ---------------------------------------------------------------- executor
-export function createTools({ root, dataDir, quant, store, memory = null, research = null, python = null, log = () => {} }) {
+export function createTools({ root, dataDir, quant, store, memory = null, research = null, prices = null, interpreter = null, paperModels = null, python = null, log = () => {} }) {
   const readJson = (names) => {
     for (const n of names) {
       const p = join(dataDir, "Research", n);
@@ -147,6 +154,37 @@ export function createTools({ root, dataDir, quant, store, memory = null, resear
     return null;
   };
   const node = {
+    async modelHistory(args) {
+      const id = Number(args.id), family = String(args.accountFamily ?? "stocks");
+      if (!Number.isSafeInteger(id) || !["stocks", "active", "crypto", "intraday", "dollar", "options", "experiments"].includes(family)) {
+        throw Object.assign(new Error("Provide a model ID and a paper model family."), { code: "BAD_ARGS" });
+      }
+      const model = paperModels?.model(family, id);
+      if (!model) throw Object.assign(new Error("Paper model history is unavailable."), { code: "NO_DATA" });
+      const { name, asOf, accounting, accountingNotice, cash, equity, positions, trades } = model;
+      const limit = Math.max(1, Math.min(60, Math.trunc(Number(args.limit) || 20)));
+      const fills = trades?.slice(0, limit).map((row) => row.fill_date ? { date: row.fill_date, ticker: row.ticker,
+        side: row.action, shares: row.shares, effectivePrice: row.fill_price, reason: row.reason } : row);
+      return { id, family, name, asOf, accounting, accountingNotice, cash, equity, fillCount: trades?.length,
+        positions, fills, cashEvents: model.cashEvents, backtests: model.periods };
+    },
+    async codeInterpreter(args, options) {
+      if (!interpreter?.available()) throw Object.assign(new Error("Hosted Code Interpreter needs an OpenAI API key."), { code: "NO_OPENAI_KEY" });
+      return interpreter.run(args.query, { ...options, evidence: args.localToolResults });
+    },
+    async formulas(args) {
+      const status = ["implemented", "draft"].includes(args.status) ? args.status : "";
+      const rows = store?.formulas?.(args.query, status) ?? [];
+      return { matched: rows.length, formulas: rows.slice(0, 10) };
+    },
+    async calculus(args, { historicalDraft } = {}) {
+      const symbols = (args.tickers || []).slice(0, 6);
+      const requestedSeries = Array.isArray(args.series) ? args.series.slice(0, 6) : args.series ? [args.series] : [];
+      const price = symbols.map((ticker) => ({ ticker, reading: priceCalculus(prices?.bars(ticker, 90, args.end) || []) }));
+      const study = historicalDraft ? null : priceCalculusStudy(dataDir, symbols);
+      const macro = !historicalDraft && (requestedSeries.length || !symbols.length) ? macroCalculus(dataDir, requestedSeries) : null;
+      return { price, study, macro, note: "Price readings are descriptive. The price study samples are retrospective comparisons at modeled transaction costs. Macro scores are from the published research dates." };
+    },
     async paperStatus() {
       const swing = readJson(["paper_status.json", "paper_status_dryrun.json"]);
       const day = readJson(["daytrade_status.json", "daytrade_status_dryrun.json"]);
@@ -279,14 +317,17 @@ export function createTools({ root, dataDir, quant, store, memory = null, resear
     setTimeout(() => reject(Object.assign(new Error(`${label} timed out after ${Math.round(ms / 1000)} s`), { code: "TIMEOUT" })), ms).unref?.())]);
 
   /** Execute one tool call. Never throws: returns { ok, tool, method, op, args, result | error, ms, cached, summary }. */
-  async function execute(call, { deadline = Infinity, refresh = false, promptChars = PROMPT_RESULT_CHARS } = {}) {
+  async function execute(call, { deadline = Infinity, refresh = false, promptChars = PROMPT_RESULT_CHARS, modelId, interpreterInput, interpreterMetrics, historicalDraft } = {}) {
     const started = Date.now();
     let plan;
     try { plan = planCall(call); } catch (error) {
       return { ok: false, tool: call?.tool, error: { code: error.code || "BAD_ARGS", message: error.message }, ms: 0, summary: `ERROR ${error.message}` };
     }
+    if (plan.tool === "CODE_INTERPRETER") plan.args = { query: String(interpreterInput ?? call.query ?? ""),
+      ...(interpreterMetrics?.length ? { localToolResults: interpreterMetrics } : {}) };
     const timeoutMs = Math.max(1000, Math.min(plan.timeoutMs, deadline - Date.now()));
-    const key = "tool:" + createHash("sha256").update(plan.op + "|" + stableKey(plan.args)).digest("hex").slice(0, 32);
+    const cacheVersion = plan.tool === "PORTFOLIO_OPT" ? "|risk-model-v1" : "";
+    const key = "tool:" + createHash("sha256").update(plan.op + "|" + stableKey(plan.args) + cacheVersion).digest("hex").slice(0, 32);
     let out, cached = false;
     if (plan.cache && !refresh && store) {
       const hit = store.cacheGet(key);
@@ -295,21 +336,31 @@ export function createTools({ root, dataDir, quant, store, memory = null, resear
     if (!out) {
       if (timeoutMs <= 1000 && deadline !== Infinity) out = { ok: false, error: { code: "DEADLINE", message: "tool budget for this question is used up" } };
       else if (plan.kind === "node") {
-        try { out = { ok: true, result: await withTimeout(node[plan.op](plan.args), timeoutMs, plan.tool) }; }
+        try { out = { ok: true, result: await withTimeout(node[plan.op](plan.args, { timeoutMs, modelId, historicalDraft }), timeoutMs, plan.tool) }; }
         catch (error) { out = { ok: false, error: { code: error.code || "TOOL_FAILED", message: error.message } }; }
       } else if (!quant) out = { ok: false, error: { code: "NO_PYTHON", message: "quant tools are not configured" } };
       else out = await quant.run(plan.op, plan.args, { timeoutMs });
       if (out.ok && plan.cache && store) { try { store.cachePut(key, "tool", plan.args.tickers?.[0] || null, out, CACHE_TTL_MS); } catch { /* cache only */ } }
     }
     const record = { ok: Boolean(out.ok), tool: plan.tool, method: plan.method, family: plan.family, op: plan.op, args: plan.args,
+      runtime: plan.tool === "CODE_INTERPRETER" ? "hosted-python" : plan.kind,
       ms: Date.now() - started, cached, ...(out.ok ? { result: out.result } : { error: out.error }) };
-    try { store?.log({ kind: "tool", model: null, status: out.ok ? "ok" : "failed", input: { tool: plan.tool, method: plan.method, op: plan.op, args: plan.args, purpose: call.purpose || null },
+    try { record.logId = store?.log({ kind: "tool", model: null, status: out.ok ? "ok" : "failed", input: { tool: plan.tool,
+      method: plan.method, op: plan.op, runtime: record.runtime, args: plan.args, purpose: call.purpose || null },
       output: out.ok ? out.result : null, error: out.ok ? null : `${out.error?.code}: ${out.error?.message}` }); } catch { /* logging only */ }
+    if (out.ok && plan.tool === "CODE_INTERPRETER" && out.result.formulas.length && record.logId) {
+      try { store.saveFormulas(out.result.formulas, { logId: record.logId }); }
+      catch (error) { log("warn", "Formula drafts could not be saved", { error: error.message }); }
+    }
     log(out.ok ? "info" : "warn", "AI tool run", { tool: plan.tool, op: plan.op, ms: record.ms, cached, error: out.ok ? undefined : out.error });
-    record.summary = out.ok ? summarize(out.result, promptChars) : `ERROR ${out.error?.code}: ${out.error?.message}`;
+    if (!out.ok) record.summary = `ERROR ${out.error?.code}: ${out.error?.message}`;
+    else if (plan.tool === "CALCULATOR") record.summary = JSON.stringify(out.result);
+    else if (plan.tool === "CODE_INTERPRETER") record.summary = summarize({ model: out.result.model, answer: out.result.answer,
+      output: out.result.executions.map((item) => item.output), formulas: out.result.formulas }, promptChars);
+    else record.summary = summarize(out.result, promptChars);
     return record;
   }
-  return { execute, catalog: toolCatalog, list: () => TOOLS };
+  return { execute, catalog: (only) => toolCatalog({ hosted: interpreter?.available() === true, only }), list: () => TOOLS };
 }
 
 /**
@@ -319,6 +370,8 @@ export function createTools({ root, dataDir, quant, store, memory = null, resear
  * The token after the tool may be a METHOD or a FAMILY; key=value pairs become options (start/end/horizon/query are fields).
  */
 export function parseToolCommand(text) {
+  const hosted = String(text || "").trim().match(/^\/(?:python|(?:tool|run)\s+CODE_INTERPRETER)\b\s*(.*)$/is);
+  if (hosted) return { tool: "CODE_INTERPRETER", query: hosted[1], purpose: "slash command" };
   const words = String(text || "").trim().replace(/^\/(tool|run)\s*/i, "").split(/\s+/).filter(Boolean);
   const head = (words.shift() || "").toUpperCase();
   const [tool, sub] = head.split("/");
@@ -329,7 +382,7 @@ export function parseToolCommand(text) {
   const free = [];
   for (const w of words) {
     const m = w.match(/^([A-Za-z_][A-Za-z0-9_.]*)=(.*)$/);
-    if (!m) { if (TICKER.test(w.toUpperCase()) && tool !== "MEMORY_SEARCH") call.tickers.push(w.toUpperCase()); else free.push(w); continue; }
+    if (!m) { if (TICKER.test(w.toUpperCase()) && !["MEMORY_SEARCH", "SAVED_FORMULAS"].includes(tool)) call.tickers.push(w.toUpperCase()); else free.push(w); continue; }
     const [, key, value] = m;
     if (key === "start" || key === "end") call[key] = value;
     else if (key === "horizon" || key === "horizonDays") call.horizonDays = Number(value);
@@ -337,6 +390,6 @@ export function parseToolCommand(text) {
     else if (key === "family" && E.STRATEGY_FAMILY.includes(value.toUpperCase())) call.family = value.toUpperCase();
     else call.options.push({ name: key, value });
   }
-  if (tool === "MEMORY_SEARCH") call.query = free.join(" ");
+  if (["MEMORY_SEARCH", "SAVED_FORMULAS"].includes(tool) && free.length) call.query = free.join(" ");
   return call;
 }

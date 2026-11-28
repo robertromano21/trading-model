@@ -4,6 +4,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { priceCalculus } from "./calculus.js";
 
 const mean = (a) => a.reduce((s, x) => s + x, 0) / a.length;
 const std = (a) => { const m = mean(a); return Math.sqrt(a.reduce((s, x) => s + (x - m) ** 2, 0) / Math.max(1, a.length - 1)); };
@@ -16,9 +17,10 @@ export function openPrices(dataDir) {
   const db = new DatabaseSync(path, { readOnly: true });
   db.exec("PRAGMA busy_timeout=5000");
   const stmt = db.prepare("SELECT date, open, high, low, close, volume FROM daily_prices WHERE ticker=? ORDER BY date DESC LIMIT ?");
+  const throughDate = db.prepare("SELECT date, open, high, low, close, volume FROM daily_prices WHERE ticker=? AND date<=? ORDER BY date DESC LIMIT ?");
   const exists = db.prepare("SELECT 1 FROM daily_prices WHERE ticker=? LIMIT 1");
   return {
-    bars: (ticker, n = 300) => stmt.all(ticker, n).reverse(),
+    bars: (ticker, n = 300, end) => (end ? throughDate.all(ticker, end, n) : stmt.all(ticker, n)).reverse(),
     has: (ticker) => Boolean(exists.get(ticker)),
     close: () => db.close(),
   };
@@ -133,7 +135,7 @@ export function computeFeatures(bars, { live = null, benchmark = null } = {}) {
     tsmom50: ret(50) == null ? null : Math.sign(ret(50)), tsmom100: ret(100) == null ? null : Math.sign(ret(100)),
     rs60VsSpy: rs60, rs120VsSpy: rs120, beta120: beta, corrSpy120: corrSpy,
     dollarVolume20: dollarVol20, volumeRatio: volRatio, gapSd, bigGaps252: bigGaps, worstGap252: worstGap,
-    dailySkew252: m.skew, dailyExKurt252: m.exKurt,
+    dailySkew252: m.skew, dailyExKurt252: m.exKurt, calculus: priceCalculus(bars),
   };
   f.overextension = classifyOverextension(f);
   f.trend = classifyTrend(f);

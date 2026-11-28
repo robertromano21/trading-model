@@ -132,10 +132,12 @@ def run_sleeve(panel, cfg, asof):
     vixf = vix_data.features(vix_data.load())
     st = {}
     rets, eqs, trades = vol_sleeve.simulate(panel, vixf, vs.get("params") or {}, start=vs["start"], equity0=float(vs["equity"]),
-                                            state_out=st)
+                                            state_out=st, paper_policy=True)
     vix_last = vixf.dropna(subset=["vix"]).iloc[-1]
     out = {"generated": datetime.now().isoformat(timespec="seconds"), "asof": asof, "start": vs["start"],
            "equity": float(eqs.iloc[-1]) if len(eqs) else float(vs["equity"]), "cash": st.get("cash"),
+           "profitCash": st.get("profitCash"),
+           "equityHistory": [{"date": str(d.date()), "equity": float(e)} for d, e in eqs.tail(260).items()],
            "positions": st.get("sleeve", {}).get("pos", {}), "hardStops": st.get("hardStops"), "pending": st.get("pending", []),
            "trades": trades, "vix": {"date": str(vixf.dropna(subset=["vix"]).index[-1].date()),
                                      **{k: (None if pd.isna(v) else float(v)) for k, v in vix_last.items()}},

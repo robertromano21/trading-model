@@ -18,6 +18,7 @@ import { createAutopilot } from "./autopilot.js";
 import { mountAlerts } from "./alerts/index.js";
 import { createVoiceFeed } from "./alerts/voice-feed.js";
 import { createAnalystScoring } from "./analyst-scoring.js";
+import { createPaperModels, encodeCsv } from "./paper-models.js";
 import { attachMacroRoutes } from "./macro-routes.js";
 import { createMacroCalendar } from "./macro-calendar.js";
 import { attachBlackSwanRoutes } from "./black-swan-routes.js";
@@ -351,6 +352,19 @@ app.get("/api/research/prob-walkforward", (_request, response) => sendResearchFi
   response, "prob_walkforward.json", "No probability walk-forward yet. Run engine/research.py prob."));
 app.get("/api/research/dollar-study", (_request, response) => sendResearchFile(
   response, "dollar_study.json", "The dollar study is waiting for its first refresh."));
+app.get("/api/research/macro-calculus", (_request, response) => sendResearchFile(
+  response, "macro_calculus.json", "The macro calculus study has not been run yet."));
+app.get("/api/research/volume-rotation", (_request, response) => sendResearchFile(
+  response, "volume_rotation.json", "The volume study has not been run yet."));
+app.get("/api/research/dollar-lead-lag", (_request, response) => sendResearchFile(
+  response, join("dollar_paper", "lead_lag.json"), "The dollar lead-lag study has not been run yet."));
+app.get("/api/research/calculus.csv", (request, response) => {
+  const files = new Map([["price", "price_calculus.csv"], ["volume", "volume_rotation.csv"], ["events", "volume_rotation_events.csv"]]);
+  const name = files.get(request.query.study) ?? "macro_calculus.csv";
+  const file = join(dataDir, "Research", name);
+  if (!existsSync(file)) return response.status(404).json({ error: "The study has not been run yet." });
+  response.download(file, name);
+});
 app.get("/api/daytrade/status", (request, response) => sendResearchFile(
   response, request.query.dry === "1" ? "daytrade_status_dryrun.json" : "daytrade_status.json",
   "No day-trading status yet. Run engine/daytrader.py run."));
@@ -372,6 +386,23 @@ app.get("/api/crypto/status", (_request, response) => sendResearchFile(
   "No crypto paper accounts yet. Run engine/crypto_paper.py run --fetch."));
 app.get("/api/crypto/intraday", (_request, response) => sendResearchFile(
   response, join("crypto", "paper", "crypto_intraday_status.json"), "The crypto intraday runner is waiting for its first check."));
+const paperModels = createPaperModels(dataDir);
+app.get("/api/paper/models", (_request, response) => response.json(paperModels.catalog().models.map((model) => {
+  const { family, id, name, label, status, rank, walkForward, holdout, backtestReturn, backtestLabel, dailyReturn, dailyDate, forwardReturn, maxDrawdown, equity, asOf, archived } = model;
+  return { family, id, name, label, status, rank, walkForward, holdout, backtestReturn, backtestLabel, dailyReturn, dailyDate, forwardReturn, maxDrawdown, equity, asOf, archived };
+})));
+app.get("/api/paper/models/:family/:id", (request, response) => {
+  const model = paperModels.model(request.params.family, request.params.id);
+  if (!model) return response.status(404).json({ error: "Paper model not found." });
+  response.json(model);
+});
+app.get("/api/paper/models/:family/:id/csv/:dataset", (request, response) => {
+  const model = paperModels.model(request.params.family, request.params.id);
+  const dataset = model?.downloads.find(({ key }) => key === request.params.dataset);
+  const data = dataset && paperModels.series(model, dataset.key);
+  if (!data?.rows?.length) return response.status(404).json({ error: "This dataset is unavailable for the selected model." });
+  response.attachment(`paper-${model.family}-${model.id}-${dataset.key}.csv`).type("text/csv").send(encodeCsv(data));
+});
 app.get("/api/regime-allocation", (_request, response) => sendResearchFile(
   response, join("regime_allocation", "summary.json"),
   "No regime-allocation study yet. Run engine/research.py regime-allocation (or python regime_allocation.py research)."));
@@ -552,7 +583,7 @@ createMassiveKeyRoutes({ root, log: (level, message, meta) => serverLog.log(leve
 // Options chains / payoff analytics and the options PAPER book (market data + local files only). See server/options.js.
 createOptions({ root, dataDir, python, log: (level, message, meta) => serverLog.log(level, message, { source: "options", ...meta }) }).mount(app);
 // Autonomous PAPER trading (never real orders): scheduled swing + day-trader runs and the decision chat log.
-const autopilot = createAutopilot({ root, dataDir, python, port, syncPrices: () => syncPricesOnLaunch(),
+const autopilot = createAutopilot({ root, dataDir, python, port, syncPrices: () => syncPricesOnLaunch(), advanceExperiments: () => experiments.advancePublished(),
   log: (level, message, meta) => serverLog.log(level, message, { source: "autopilot", ...meta }) });
 autopilot.mount(app);
 // Structured browser log intake and the log viewer (all streams, filters).
@@ -722,7 +753,7 @@ app.post("/api/browser-logs", (request, response) => {
 });
 
 // AI analyst (server/ai): Q&A, command prompt, red/green flags and the paper-trader advisory file. Advisory only.
-const aiKit = mountAi(app, { root, dataDir, python, log: (level, message, meta) => serverLog.log(level, message, meta) });
+const aiKit = mountAi(app, { root, dataDir, python, paperModels, log: (level, message, meta) => serverLog.log(level, message, meta) });
 const alertsKit = mountAlerts(app, { root, log: serverLog });
 // Decision voice feed: new paper/swarm/crypto/options decisions, nowcast moves and regime changes -> /api/alerts stream (read-only; TM_VOICE_FEED=off disables).
 const voiceFeed = createVoiceFeed({ emit: alertsKit.emitAlert, listChat: (query) => autopilot.listChat(query), getRegime: () => aiKit?.advisor?.regime?.(), dataDir,
@@ -732,6 +763,7 @@ createAnalystScoring({ root, dataDir, python, log: (level, message, meta) => ser
 // Experiment PAPER accounts (ids 1000-9999; never the live paper config) and the analyst's adjudicated actions,
 // which call these same routes over loopback after an explicit Allow in the command console. See server/experiments.js.
 const experiments = createExperiments({ dataDir, quant: aiKit.quant, memory: aiKit.memory,
+  ranked: () => paperModels.catalog().models, suggestWizard: aiKit.suggestWizard,
   priceOf: async (ticker) => {
     try { const q = (await workbench.quotes([ticker])).quotes?.[ticker]; if (q?.last > 0) return { price: q.last, source: "schwab" }; } catch { /* fall back to local history */ }
     const bar = aiKit.prices?.bars(ticker, 1)?.[0];

@@ -1,0 +1,60 @@
+const pending = new Map();
+
+export function briefKey(target) {
+  return target.kind === "ticker" ? `ticker-${target.symbol}` : `model-${target.family}-${target.id}`;
+}
+
+export async function fetchBrief(target, question, history) {
+  const r = await fetch("/api/ai/brief", { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ...target, question, history }) });
+  const data = await r.json();
+  if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
+  return data;
+}
+
+function toDock(method, data) {
+  const call = () => window.TradingAnalystChat?.[method]?.(data);
+  if (window.TradingAnalystChat) call();
+  else window.addEventListener("trading-analyst-ready", call, { once: true });
+}
+
+export function mountBrief(root, target, title) {
+  const message = document.createElement("div");
+  message.className = "brief-copy";
+  message.setAttribute("role", "status");
+  const details = document.createElement("small");
+  details.className = "muted";
+  const retry = document.createElement("button");
+  retry.type = "button";
+  retry.textContent = "Retry analyst review";
+  retry.hidden = true;
+  root.replaceChildren(message, details, retry);
+  const selection = { target, title, key: briefKey(target) };
+  async function run() {
+    message.textContent = target.kind === "ticker" ? `Reviewing ${title}…` : "Reviewing the strategy and its recorded results…";
+    details.textContent = "";
+    retry.hidden = true;
+    toDock("openBrief", selection);
+    const key = selection.key;
+    let job = pending.get(key);
+    if (!job) {
+      job = fetchBrief(target).finally(() => pending.delete(key));
+      pending.set(key, job);
+    }
+    try {
+      const result = await job;
+      const { reply } = result;
+      message.textContent = reply.answer || "The analyst returned no text.";
+      const marketDate = reply.dataAsOf?.[0]?.lastBar;
+      details.textContent = [reply.source === "FALLBACK" ? "Local data summary" : reply.model, marketDate && `Price data through ${marketDate}`]
+        .filter(Boolean).join(" · ");
+      retry.hidden = reply.source !== "FALLBACK";
+      toDock("recordBrief", { ...result, ...selection });
+    } catch (error) {
+      message.textContent = `Analyst review unavailable. ${error.message}`;
+      retry.hidden = false;
+    }
+  }
+  retry.addEventListener("click", run);
+  void run();
+}

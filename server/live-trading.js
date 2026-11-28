@@ -22,6 +22,7 @@
 import { randomUUID, createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync, appendFileSync } from "node:fs";
 import { join } from "node:path";
+import { createSchwabBudget } from "./schwab-budget.js";
 import { OptionTicketError, SHORT_SALE_PHRASE, TYPED_CONFIRM, UNDEFINED_RISK_PHRASE, analyzeOptionOrder, buildOptionOrder,
   buildShortSaleOrder, capExposure, estimateFees, validateOptionTicket } from "./live-options.js";
 
@@ -38,6 +39,7 @@ export function createLiveTrading({ root, dataDir, log = console, fetchImpl = gl
   const previews = new Map();          // previewId -> { order, accountHash, expires, used, result }
   const idempotency = new Map();       // client key -> result
   let accountCache = null;
+  const marketDataBudget = createSchwabBudget(dataDir, now, 120);
   mkdirSync(dir, { recursive: true });
   writeSettings({ enabled: false, changedAt: new Date(now()).toISOString(), reason: "dashboard start" });
 
@@ -84,6 +86,9 @@ export function createLiveTrading({ root, dataDir, log = console, fetchImpl = gl
     return data.token.access_token;
   }
   async function schwab(path, { method = "GET", body } = {}) {
+    if (path.startsWith("/marketdata/") && !marketDataBudget.take()) {
+      throw new LiveError(429, "Schwab market-data budget reached. Try again in one minute.");
+    }
     const response = await fetchImpl(`${API}${path}`, {
       method,
       headers: { Authorization: `Bearer ${await accessToken()}`, Accept: "application/json",

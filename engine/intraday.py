@@ -140,9 +140,10 @@ def opening_ranges(bars, params, frequency):
     return ranges
 
 
-def candidate_trades(bars, ranges, context, params, frequency, cost_model, preview_session=None):
+def candidate_trades(bars, ranges, context, params, frequency, cost_model, preview_session=None, paper_policy=False):
     """Every qualifying breakout with its full path to exit (selection under limits happens later)."""
     p = params
+    from paper_cash import FORWARD_START, PROFIT_TRIGGER
     merged = ranges.merge(context, on=["symbol", "session_date"], how="inner")
     merged = merged[merged["liquid"].fillna(False).astype(bool) & merged["regime_ok"].fillna(False).astype(bool)
                     & (merged["rel_volume"] >= p.min_rel_volume)]
@@ -175,11 +176,16 @@ def candidate_trades(bars, ranges, context, params, frequency, cost_model, previ
             target = raw_entry + direction * p.target_r * risk if p.target_r else None
             exit_i, exit_raw = len(minutes) - 1, c[-1]
             reason = "open" if row.session_date == preview_session else "close"
+            partial = None
+            take = raw_entry * (1 + direction * PROFIT_TRIGGER)
+            allow_trim = paper_policy and row.session_date >= FORWARD_START and (target is None or direction * (target - take) > 0)
             for i in range(entry_i, len(minutes)):
                 if direction > 0:
                     if l[i] <= stop:
                         exit_i, exit_raw, reason = i, min(o[i], stop), "stop"
                         break
+                    if allow_trim and partial is None and h[i] >= take:
+                        partial = max(o[i], take)
                     if target is not None and h[i] >= target:
                         exit_i, exit_raw, reason = i, max(o[i], target), "target"
                         break
@@ -187,6 +193,8 @@ def candidate_trades(bars, ranges, context, params, frequency, cost_model, previ
                     if h[i] >= stop:
                         exit_i, exit_raw, reason = i, max(o[i], stop), "stop"
                         break
+                    if allow_trim and partial is None and l[i] <= take:
+                        partial = min(o[i], take)
                     if target is not None and l[i] <= target:
                         exit_i, exit_raw, reason = i, min(o[i], target), "target"
                         break
@@ -194,7 +202,7 @@ def candidate_trades(bars, ranges, context, params, frequency, cost_model, previ
                            "signal_minute": int(minutes[signal]), "entry_minute": int(minutes[entry_i]),
                            "exit_minute": int(minutes[exit_i]) + frequency, "raw_entry": float(raw_entry),
                            "raw_exit": float(exit_raw), "stop": float(stop), "risk": float(risk),
-                           "reason": reason, "rel_volume": float(row.rel_volume), "adv": row.adv,
+                           "reason": reason, "partial_exit": partial, "rel_volume": float(row.rel_volume), "adv": row.adv,
                            "daily_vol": row.daily_vol})
     return pd.DataFrame(trades)
 
@@ -254,11 +262,19 @@ def run_sessions(candidates, sessions, params, initial_equity=10_000.0, cost_mod
             entry = t.raw_entry * (1 + d * (half + impact + p.slippage_bps) / 1e4)
             exit_slip = p.stop_slippage_bps if t.reason == "stop" else p.slippage_bps
             exit_price = t.raw_exit * (1 - d * (half + impact + exit_slip) / 1e4)
+            raw_exit = t.raw_exit
+            partial = getattr(t, "partial_exit", None)
+            if partial is not None and np.isfinite(partial) and shares >= 2:
+                from paper_cash import PROFIT_FRACTION
+                fraction = math.floor(shares * PROFIT_FRACTION) / shares
+                partial_fill = partial * (1 - d * (half + impact + p.slippage_bps) / 1e4)
+                exit_price = partial_fill * fraction + exit_price * (1 - fraction)
+                raw_exit = partial * fraction + raw_exit * (1 - fraction)
             fees = cost_model.regulatory_fee(shares * (exit_price if d > 0 else entry), "sell",
                                              exit_price if d > 0 else entry)
             fees += 2 * cost_model.fixed_fee + cost_model.commission_bps / 1e4 * shares * (entry + exit_price)
             pnl = d * shares * (exit_price - entry) - fees
-            gross = d * shares * (t.raw_exit - t.raw_entry)
+            gross = d * shares * (raw_exit - t.raw_entry)
             taken.append({**t._asdict(), "shares": shares, "entry_price": entry, "exit_price": exit_price,
                           "fees": fees, "pnl": pnl, "gross_pnl": gross, "cost": gross - pnl,
                           "r_multiple": pnl / (shares * t.risk) if t.risk else None,
@@ -296,7 +312,7 @@ def summarize(result, frequency):
     return out
 
 
-def backtest(bars, panel, params, frequency, initial_equity=10_000.0, cost_model=None, sessions=None):
+def backtest(bars, panel, params, frequency, initial_equity=10_000.0, cost_model=None, sessions=None, paper_policy=False):
     cost_model = cost_model or CostModel.for_broker("schwab")
     symbols = sorted(bars["symbol"].unique())
     context = daily_context(panel, symbols, params)
@@ -305,7 +321,7 @@ def backtest(bars, panel, params, frequency, initial_equity=10_000.0, cost_model
     if later:   # e.g. today: the daily database ends yesterday, which is exactly the context needed
         context = pd.concat([context, next_session_context(panel, symbols, params, later[0])], ignore_index=True)
     ranges = opening_ranges(bars, params, frequency)
-    candidates = candidate_trades(bars, ranges, context, params, frequency, cost_model)
+    candidates = candidate_trades(bars, ranges, context, params, frequency, cost_model, paper_policy=paper_policy)
     sessions = sessions or sorted(bars["session_date"].unique())
     if len(candidates):
         candidates = candidates[candidates["session_date"].isin(sessions)]

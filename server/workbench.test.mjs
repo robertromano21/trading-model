@@ -154,7 +154,7 @@ test("autopilot runs only paper scripts, feeds the chat log, and a failing memor
   const record = await ap.runTask("swing", "test");
   assert.equal(record.ok, true);
   const scripts = calls.map((c) => c.args[2]);
-  assert.deepEqual(scripts, ["dilution.py", "analyst_scoring.py", "paper_trader.py", "decision_feed.py", "drift_monitor.py", "swarm.py", "crypto_paper.py",
+  assert.deepEqual(scripts, ["dilution.py", "analyst_scoring.py", "paper_trader.py", "decision_feed.py", "drift_monitor.py", "dollar_paper.py", "swarm.py", "crypto_paper.py",
     "dollar_study.py", "macro_service.py", "black_swan.py", "options_data.py", "options_paper.py"]);
   assert.equal(record.memory.status, "ok");
   assert.equal(record.memory.failed, 1);

@@ -28,6 +28,7 @@ from costs import CostModel
 from fetch_and_model import DATA_DIR, write_atomically
 from market_data import load_panel
 from schwab_data import CACHE_DB, DEFAULT_SYMBOLS, SchwabAuthError, connect_cache
+from paper_cash import MAX_INVESTED, profit_size
 
 RESEARCH = DATA_DIR / "Research"
 STATE_DB = DATA_DIR / "paper_trading.sqlite3"
@@ -158,26 +159,43 @@ def swing_targets():
     try:
         with closing(sqlite3.connect(STATE_DB.resolve().as_uri() + "?mode=ro", uri=True)) as db:
             db.row_factory = sqlite3.Row
-            return [dict(row) for row in db.execute("""
+            targets = [dict(row) for row in db.execute("""
                 WITH latest AS (
                     SELECT s.* FROM signal_state s JOIN accounts a
                     ON s.account = a.name AND s.asof = a.last_processed
                 ), tracked AS (
                     SELECT account, ticker FROM positions UNION SELECT account, ticker FROM latest
                 )
-                SELECT t.account, t.ticker, s.asof, s.target_weight, s.stop, p.shares
+                SELECT t.account, t.ticker, s.asof, s.target_weight, s.stop, p.shares, p.avg_cost
                 FROM tracked t LEFT JOIN latest s USING (account, ticker)
                 LEFT JOIN positions p USING (account, ticker)
                 ORDER BY t.account, t.ticker
             """)]
     except sqlite3.Error:
-        return []
+        targets = []
+    status = RESEARCH / "swarm" / "forward" / "forward_status.json"
+    try:
+        swarm = json.loads(status.read_text(encoding="utf-8"))
+        for account in swarm.get("accounts", []):
+            weights = account.get("targets", {})
+            positions = account.get("positions", {})
+            for symbol in sorted(set(weights) | set(positions)):
+                position = positions.get(symbol, {})
+                targets.append({"account": f"Swarm {account['id']}", "ticker": symbol, "target_weight": weights.get(symbol, 0),
+                                "asof": swarm.get("end"), "stop": position.get("stop"), "shares": position.get("shares"),
+                                "avg_cost": position.get("avg_cost")})
+    except (OSError, ValueError):
+        pass
+    return targets
 
 
 def fetch(symbols=None, watch=False):
     from schwab_data import SchwabMarketData, fetch_history, store_quotes
     symbols = sorted(set(symbols) if symbols is not None else set(DEFAULT_SYMBOLS) |
                      {t["ticker"] for t in swing_targets()})
+    if (RESEARCH / "dollar_paper" / "status.json").exists():
+        from dollar_rules import TRADED
+        symbols = sorted(set(symbols) | set(TRADED))
     client = SchwabMarketData()
     out = {"token": client.token_status()}
     with closing(connect_cache()) as cache:
@@ -247,6 +265,7 @@ def run(account="daytrade", dry_run=False, frequency=5, initial_equity=10_000.0,
                             all_sessions[-1], now()))
                 row = db.execute("SELECT * FROM dt_accounts WHERE name=?", (account,)).fetchone()
             p = it.ORBParams(**json.loads(row["params"]))
+            p.max_notional_frac = min(p.max_notional_frac, MAX_INVESTED)
             frequency = row["frequency"]
             pending = [d for d in all_sessions if d >= row["start_session"] and (row["last_session"] is None or d > row["last_session"])]
             if watch_window:
@@ -270,7 +289,7 @@ def run(account="daytrade", dry_run=False, frequency=5, initial_equity=10_000.0,
                     context = pd.concat([context, it.next_session_context(panel, symbols, p, later[0])], ignore_index=True)
                 ranges = it.opening_ranges(window, p, frequency)
                 candidates = it.candidate_trades(window, ranges, context, p, frequency, cost,
-                                                 preview_session=pending[-1] if watch_window else None)
+                                                 preview_session=pending[-1] if watch_window else None, paper_policy=True)
                 if len(candidates):
                     candidates = candidates[candidates["session_date"].isin(pending)].copy()
                 advisory_notes = apply_advisory(db, candidates, advisory_mode, pending[-1])
@@ -423,19 +442,26 @@ def watch(account, advisory_mode):
     # The NYSE session may end during the data refresh. Use only completed bars through its actual close.
     checked = min(_eastern_now(), window[1])
     minute = checked.hour * 60 + checked.minute
+    try:
+        from dollar_live import watch as watch_dollars
+        watch_dollars(date, minute)
+    except (OSError, RuntimeError, ValueError, sqlite3.Error) as error:
+        warning = " ".join(filter(None, [warning, f"Dollar ETF watch: {error}"]))
     with closing(connect_cache()) as cache:
         bars = it.load_bars(cache, 5, symbols=symbols, start=date, end=date)
     bars = bars[bars["minute"] + 5 <= minute]
     latest = bars.sort_values("minute").groupby("symbol").last()
     current = latest[latest["minute"] + 5 >= minute - 10]
     fresh = sorted(current.index)
+    extremes = bars.groupby("symbol").agg(low=("low", "min"), high=("high", "max"))
     swing_decisions = []
     for target in swing:
         ticker, stop = target["ticker"], target["stop"]
         price = float(current.loc[ticker, "close"]) if ticker in fresh else None
-        lows = bars.loc[bars["symbol"] == ticker, "low"]
         signal = "WAIT" if price is None else (
-            "STOP WATCH" if target["shares"] and stop is not None and lows.min() <= stop else
+            "STOP WATCH" if target["shares"] and stop is not None and extremes.at[ticker, "low"] <= stop else
+            "PROFIT WATCH" if target["shares"] and target.get("avg_cost") and profit_size(
+                target["shares"], extremes.at[ticker, "high"], target["avg_cost"]) else
             "HOLD" if target["shares"] else "MONITOR")
         swing_decisions.append({**target, "price": price, "signal": signal})
     result = (run_summary(run(account, dry_run=True, advisory_mode=advisory_mode, include_today=True,
@@ -482,6 +508,13 @@ def main(argv=None):
                     print(_json({"fetch": fetch()}), file=sys.stderr)
                 except SchwabAuthError as error:
                     print(_json({"fetch": "skipped", "reason": str(error)}), file=sys.stderr)
+            if args.scheduled_close:
+                try:
+                    from dollar_live import watch as watch_dollars
+                    minute = window[1].hour * 60 + window[1].minute
+                    watch_dollars(stamp.date().isoformat(), minute)
+                except (OSError, RuntimeError, ValueError, sqlite3.Error) as error:
+                    print(f"Dollar ETF close watch: {error}", file=sys.stderr)
             params = it.ORBParams(pdt_max_day_trades=None) if args.no_pdt else None
             result = run(args.account, args.dry_run, initial_equity=args.initial_equity, params=params,
                          advisory_mode=args.advisory, include_today=args.include_today)

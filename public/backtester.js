@@ -1,4 +1,5 @@
 import { listBacktestRuns, readBacktestRun, saveBacktestRun, setBacktestPin } from "./db.js";
+import { chartJsCsv } from "./chart-csv.js";
 
 const node = (id) => document.getElementById(id);
 const number = new Intl.NumberFormat();
@@ -244,7 +245,9 @@ export function createBacktester(api) {
       const Chart = await chartLibrary();
       if (version !== chartVersions.get(id)) return;
       charts.get(id)?.destroy();
-      charts.set(id, new Chart(node(id), { type: "line", data: { labels, datasets }, options: chartOptions(formatter) }));
+      const chart = new Chart(node(id), { type: "line", data: { labels, datasets }, options: chartOptions(formatter) });
+      charts.set(id, chart);
+      chartJsCsv(chart, id === "bt-equity" ? "backtest-equity" : "backtest-comparison", { anchor: node(id).parentElement });
     } catch (error) {
       node("bt-chart-status").hidden = false;
       node("bt-chart-status").textContent = error.message;

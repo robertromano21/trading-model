@@ -8,13 +8,13 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { createSchwabBudget, SCHWAB_PER_MINUTE } from "./schwab-budget.js";
 
 const SCHWAB = "https://api.schwabapi.com";
 const ALLOWED_PREFIXES = ["/marketdata/v1/", "/v1/oauth/token"];
 const TICKER = /^[A-Z][A-Z0-9.\-]{0,9}$/;
 const QUOTE_TTL_MS = 4_000;
 const QUOTE_PERSIST_MS = 60_000;
-const SCHWAB_PER_MINUTE = 90;            // Schwab allows 120 market-data requests/minute; stay well below
 const BAR_REFRESH_MS = 60_000;
 
 export function pidIsAlive(pid) {
@@ -48,6 +48,7 @@ export const JOBS = {
   research_prob: { label: "Research: probability walk-forward (high-probability entries)", script: "research.py", args: ["prob"], minutes: 8 },
   daytrade_research: { label: "Day-trading research (Schwab bars)", script: "daytrader.py", args: ["research"], minutes: 1 },
   dollar_study: { label: "Research: dollar, markets, and export signals", script: "dollar_study.py", args: ["--micro", "--refresh-trade"], minutes: 1 },
+  macro_calculus: { label: "Research: macro momentum, acceleration, and trend area", script: "macro_calculus.py", args: [], minutes: 1 },
   paper_dry: { label: "Swing paper trader: dry run (nothing saved)", script: "paper_trader.py", args: ["run", "--dry-run"], minutes: 2 },
   daytrade_dry: { label: "Day-trading paper: dry run (nothing saved)", script: "daytrader.py", args: ["run", "--dry-run"], minutes: 1 },
   paper_run: { label: "Swing paper trader: run and SAVE paper state", script: "paper_trader.py", args: ["run"], minutes: 2, confirm: true },
@@ -88,7 +89,7 @@ export function createWorkbench({ root, dataDir, python = "python", log = () => 
   const persisted = new Map();           // symbol -> last persisted ms
   const barRefresh = new Map();          // symbol|freq -> ms
   const chartCache = new Map();          // key -> { at, stamp, body }
-  const calls = [];                      // timestamps of Schwab requests (rate limiter)
+  const requestBudget = createSchwabBudget(dataDir, now);
   const jobs = new Map();
   let schwabError = null;
   let healthCache = null;
@@ -151,13 +152,10 @@ export function createWorkbench({ root, dataDir, python = "python", log = () => 
       : "The access token expired and SCHWAB_APP_KEY / SCHWAB_APP_SECRET are not set, so it cannot be refreshed.";
     return { tokenFile: true, usable, reason, config, setupNeeded: !config.appKeySet || !config.appSecretSet, accessTokenValid: accessValid, accessTokenExpires: fmt(accessMs),
       refreshTokenExpiresAbout: fmt(refreshMs), refreshTokenValid: refreshValid, canRefresh: canRefresh(),
-      lastError: schwabError, requestsLastMinute: calls.filter((t) => t > now() - 60_000).length, limitPerMinute: SCHWAB_PER_MINUTE };
+      lastError: schwabError, requestsLastMinute: requestBudget.used(), limitPerMinute: SCHWAB_PER_MINUTE };
   }
   function takeRateSlot() {
-    while (calls.length && calls[0] < now() - 60_000) calls.shift();
-    if (calls.length >= SCHWAB_PER_MINUTE) return false;
-    calls.push(now());
-    return true;
+    return requestBudget.take();
   }
   async function accessToken() {
     const data = readToken();
@@ -186,7 +184,8 @@ export function createWorkbench({ root, dataDir, python = "python", log = () => 
     checkSchwabUrl(url);
     const tokenValue = await accessToken();
     if (!takeRateSlot()) throw new Error("Schwab rate limit reached; using cached data.");
-    const response = await fetchImpl(url, { headers: { Authorization: `Bearer ${tokenValue}`, Accept: "application/json" } });
+    const response = await fetchImpl(url, { signal: AbortSignal.timeout(8000),
+      headers: { Authorization: `Bearer ${tokenValue}`, Accept: "application/json" } });
     if (!response.ok) throw new Error(`Schwab market data HTTP ${response.status}`);
     return response.json();
   }
@@ -200,7 +199,7 @@ export function createWorkbench({ root, dataDir, python = "python", log = () => 
       open: q.openPrice ?? null, high: q.highPrice ?? null, low: q.lowPrice ?? null, prevClose: prev, volume: q.totalVolume ?? null,
       change: q.netChange ?? (last != null && prev ? last - prev : null),
       changePct: q.netPercentChange ?? (last != null && prev ? (last / prev - 1) * 100 : null),
-      quoteTime: q.quoteTime ?? null, tradeTime: q.tradeTime ?? null, description: ref.description ?? null,
+      quoteTime: q.quoteTime ?? null, tradeTime: q.tradeTime ?? null, delayed: raw.realtime === false, description: ref.description ?? null,
       week52High: q["52WeekHigh"] ?? null, week52Low: q["52WeekLow"] ?? null };
   }
 
@@ -243,7 +242,7 @@ export function createWorkbench({ root, dataDir, python = "python", log = () => 
     result.schwab = { usable: status.usable, reason: status.reason, accessTokenExpires: status.accessTokenExpires };
     if (stale.length && status.usable) {
       try {
-        const data = await schwabGet(`/marketdata/v1/quotes?symbols=${encodeURIComponent(stale.join(","))}&fields=quote,reference`);
+        const data = await fetchQuoteBatch(stale);
         const fresh = [];
         for (const s of stale) {
           if (!data[s]) continue;
@@ -268,6 +267,27 @@ export function createWorkbench({ root, dataDir, python = "python", log = () => 
     return result;
   }
 
+  let pendingBatch;
+  function fetchQuoteBatch(symbols) {
+    if (!pendingBatch) {
+      const wanted = new Set();
+      const job = new Promise((resolve, reject) => setTimeout(async () => {
+        pendingBatch = null;
+        try {
+          const all = [...wanted];
+          const groups = [];
+          for (let i = 0; i < all.length; i += 40) {
+            groups.push(schwabGet(`/marketdata/v1/quotes?symbols=${encodeURIComponent(all.slice(i, i + 40).join(","))}&fields=quote,reference`));
+          }
+          resolve(Object.assign({}, ...await Promise.all(groups)));
+        } catch (error) { reject(error); }
+      }, 25));
+      pendingBatch = { wanted, job };
+    }
+    for (const symbol of symbols) pendingBatch.wanted.add(symbol);
+    return pendingBatch.job;
+  }
+
   // ------------------------------------------------------------------ charts
   function stampOf(path) {
     try { return statSync(path).mtimeMs; } catch { return 0; }
@@ -280,7 +300,7 @@ export function createWorkbench({ root, dataDir, python = "python", log = () => 
       const status = schwabStatus();
       if (!status.usable) {
         notes.push(`Schwab unavailable (${status.reason}); showing cached bars.`);
-      } else if ((barRefresh.get(key) ?? 0) < now() - BAR_REFRESH_MS && takeRateSlot()) {
+      } else if ((barRefresh.get(key) ?? 0) < now() - BAR_REFRESH_MS) {
         barRefresh.set(key, now());
         try {
           await runPython("schwab_data.py", ["fetch", ticker, "--days", "2", "--frequency", tf === "1m" ? "1" : "5"], { timeoutMs: 60_000 });
@@ -633,5 +653,5 @@ export function createWorkbench({ root, dataDir, python = "python", log = () => 
     });
   }
 
-  return { mount, quotes, chart, schwabStatus, startJob, jobs, health, paperTables, startReauth, reauthView, saveAppKeys, _calls: calls };
+  return { mount, quotes, chart, schwabStatus, startJob, jobs, health, paperTables, startReauth, reauthView, saveAppKeys };
 }

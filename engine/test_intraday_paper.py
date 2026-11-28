@@ -14,6 +14,7 @@ import daytrader
 
 
 class CryptoIntradayTest(unittest.TestCase):
+    @patch.object(crypto.hourly, "ACCOUNTS", {})
     def test_paper_fill_uses_following_open_and_retry_is_idempotent(self):
         step = crypto.INTERVAL
         latest = 100 * step
@@ -34,6 +35,34 @@ class CryptoIntradayTest(unittest.TestCase):
             self.assertEqual(second["recentFills"], third["recentFills"])
             with closing(sqlite3.connect(directory / "crypto_intraday.sqlite3")) as db:
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM decisions").fetchone()[0], 2 * len(crypto.ACCOUNTS))
+
+    def test_hourly_short_ignores_unfinished_candle_and_books_funding(self):
+        step = crypto.hourly.HOUR
+        latest = 300 * step
+        bars = {t: (100 + (t // step) % 3, 100 + (t // step) % 3, 1000)
+                for t in range(latest - 220 * step, latest, step)}
+        bars[latest] = (100, 85, 1000)
+        rule = crypto.hourly.Rule("breakout", 168, 0.0, .07, .12, -1)
+        state = crypto.new_account()
+
+        def advance(cutoff):
+            frame = crypto.prepare_hourly(bars)
+            values = crypto.hourly.features(frame, rule.hours, rule.direction)
+            return crypto.advance_hourly(state, frame, cutoff, rule, values)
+
+        self.assertFalse(advance(latest + step)[0])
+        decisions, _ = advance(latest)
+        self.assertEqual(decisions[0][1]["signal"], "SHORT")
+        self.assertIsNone(decisions[0][1]["fill"])
+        bars[latest + step] = (84, 80, 1100)
+        decisions, _ = advance(latest + step)
+        fill = decisions[0][1]["fill"]
+        self.assertEqual(fill["side"], "SHORT")
+        self.assertAlmostEqual(fill["price"], 84 * (1 - crypto.SLIP))
+        self.assertGreater(state["carryPaid"], 0)
+        self.assertAlmostEqual(state["cash"], crypto.INITIAL + fill["price"] * fill["qty"] - fill["fee"] - state["carryPaid"])
+        self.assertAlmostEqual(state["equity"], state["cash"] - fill["qty"] * 80)
+        self.assertFalse(advance(latest + step)[0])
 
     def test_dollar_comparison_controls_for_coverage_and_ignores_unfinished_minutes(self):
         step = crypto.INTERVAL
@@ -76,17 +105,21 @@ class StockWatchTest(unittest.TestCase):
 
     def test_completed_fresh_bars_drive_stock_and_swing_decisions(self):
         clock = datetime(2026, 11, 25, 10, 0, tzinfo=ZoneInfo("America/New_York"))
-        targets = [{"account": "default", "ticker": "NVDA", "stop": 90, "shares": 1, "target_weight": 0.1}]
-        bars = pd.DataFrame([("NVDA", 595, 89, 95), ("NVDA", 600, 10, 50), ("SPY", 580, 96, 100)],
-                            columns=["symbol", "minute", "low", "close"])
+        targets = [{"account": "default", "ticker": "NVDA", "stop": 90, "shares": 1, "target_weight": 0.1},
+                   {"account": "Swarm 1", "ticker": "AAPL", "stop": 90, "shares": 4, "avg_cost": 100, "target_weight": 0.2}]
+        bars = pd.DataFrame([("NVDA", 595, 89, 96, 95), ("NVDA", 600, 10, 55, 50),
+                             ("SPY", 580, 96, 101, 100), ("AAPL", 595, 99, 102, 100)],
+                            columns=["symbol", "minute", "low", "high", "close"])
         with (patch.object(daytrader, "_eastern_now", return_value=clock),
               patch.object(daytrader, "swing_targets", return_value=targets),
               patch.object(daytrader, "fetch"),
               patch.object(daytrader, "connect_cache"),
               patch.object(daytrader.it, "load_bars", return_value=bars),
+              patch("dollar_live.watch"),
               patch.object(daytrader, "run", return_value={"tradesThisRun": []}) as run):
             status = daytrader.watch("daytrade", "log")
-        self.assertEqual(status["freshCount"], 1)
-        self.assertEqual(run.call_args.kwargs["symbols"], ["NVDA"])
+        self.assertEqual(status["freshCount"], 2)
+        self.assertEqual(run.call_args.kwargs["symbols"], ["AAPL", "NVDA"])
         self.assertEqual(status["swingTargets"][0]["signal"], "STOP WATCH")
         self.assertEqual(status["swingTargets"][0]["price"], 95)
+        self.assertEqual(status["swingTargets"][1]["signal"], "PROFIT WATCH")

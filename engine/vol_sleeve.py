@@ -179,7 +179,7 @@ class VolSleeve:
         return None
 
 
-def simulate(panel, vixf, params=None, start=None, end=None, equity0=10_000.0, events=None, state_out=None):
+def simulate(panel, vixf, params=None, start=None, end=None, equity0=10_000.0, events=None, state_out=None, paper_policy=False):
     """Daily sleeve returns on a $10k account (unused cash earns 0), whole shares, Schwab costs, next-open fills.
     state_out (dict, optional) receives the final sleeve state, cash, shares and the orders pending for the next open."""
     sl = VolSleeve(**(params or {}))
@@ -197,7 +197,10 @@ def simulate(panel, vixf, params=None, start=None, end=None, equity0=10_000.0, e
     eq_prev = equity0
     rets, eqs, trades, pending = [], [], [], []
     open_trades = {}
+    profit_cash = 0.0
+    from paper_cash import FORWARD_START, deployment, profit_size, PROFIT_TRIGGER
     for d in dates:
+        use_policy = paper_policy and str(d.date()) >= FORWARD_START
         o, h, l, c = panel.open.loc[d], panel.high.loc[d], panel.low.loc[d], panel.close.loc[d]
         # fills at the open for yesterday's decisions
         for order in pending:
@@ -206,7 +209,10 @@ def simulate(panel, vixf, params=None, start=None, end=None, equity0=10_000.0, e
             if not math.isfinite(px):
                 continue
             if order["action"] == "buy":
-                n = math.floor(order["weight"] * eq_prev / px)
+                budget = order["weight"] * eq_prev
+                if use_policy:
+                    budget = min(budget, deployment(cash, eq_prev, profit_cash) / 1.005)
+                n = math.floor(budget / px)
                 if n < 1:
                     continue
                 fee = n * px * cost.cost_bps(n * px, dv.at[d, t] if t in dv else None, vol20.at[d, t] if t in vol20 else None, "buy", px) / 1e4
@@ -240,6 +246,21 @@ def simulate(panel, vixf, params=None, start=None, end=None, equity0=10_000.0, e
                 tr.update({"exitDate": str(d.date()), "exit": px, "exitReason": "hard_stop" + ("_gap" if o[t] < stop else ""),
                            "fees": tr["fees"] + fee, "pnl": n * (px - tr["entry"]) - tr["fees"] - fee})
                 trades.append(tr)
+            elif use_policy and shares[t] > 1 and not open_trades[t].get("profitTaken"):
+                tr = open_trades[t]
+                n = profit_size(shares[t], float(h.get(t, np.nan)), tr["entry"], whole=True)
+                if n:
+                    px = max(float(o[t]), tr["entry"] * (1 + PROFIT_TRIGGER))
+                    fee = n * px * cost.cost_bps(n * px, dv.at[d, t], vol20.at[d, t], "sell", px) / 1e4
+                    assigned = tr["fees"] * n / shares[t]
+                    pnl = n * (px - tr["entry"]) - assigned - fee
+                    cash += n * px - fee
+                    profit_cash += max(0.0, pnl) / 2
+                    shares[t] -= n
+                    sl.pos[t]["shares"] = shares[t]
+                    trades.append({**tr, "shares": n, "fees": assigned + fee, "exitDate": str(d.date()), "exit": px,
+                                   "exitReason": "profit_take", "pnl": pnl})
+                    tr.update(shares=shares[t], fees=tr["fees"] - assigned, profitTaken=True)
         eq = cash + sum(n * float(c[t]) for t, n in shares.items())
         rets.append(eq / eq_prev - 1)
         eqs.append(eq)
@@ -252,7 +273,7 @@ def simulate(panel, vixf, params=None, start=None, end=None, equity0=10_000.0, e
         trades.append(tr)
     if state_out is not None:
         state_out.update({"sleeve": sl.state(), "cash": cash, "shares": dict(shares), "pending": pending,
-                          "hardStops": {t: sl.hard_stop(t) for t in shares}})
+                          "hardStops": {t: sl.hard_stop(t) for t in shares}, "profitCash": profit_cash})
     return pd.Series(rets, index=dates), pd.Series(eqs, index=dates), trades
 
 

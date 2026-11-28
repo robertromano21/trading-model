@@ -52,11 +52,14 @@ class SimResult:
     tax_paid_series: object = None
     tax_ledger: object = None
     tax_report: dict | None = None
+    final_basis: dict = field(default_factory=dict)
 
 
 def simulate(panel, weights, stops=None, cost_model=None, initial_equity=100_000.0, execution="next_open",
              start=None, end=None, stale_sessions=5, breaker=None, min_trade_weight=0.02, sleeve_of=None,
-             stop_cooldown=True, tax_config=None, tax_ledger=None, whole_shares=False, min_order_value=0.0):
+             stop_cooldown=True, tax_config=None, tax_ledger=None, whole_shares=False, min_order_value=0.0,
+             paper_policy=False):
+    from paper_cash import FORWARD_START, MAX_INVESTED, PROFIT_TRIGGER, deployment, profit_size
     cost_model = cost_model or CostModel()
     breaker = breaker or CircuitBreaker()
     ledger = None
@@ -167,6 +170,9 @@ def simulate(panel, weights, stops=None, cost_model=None, initial_equity=100_000
                     "adjust", act.get("kind"), act.get("toWeight"), act.get("fromWeight"),
                     prices.get(act.get("ticker")), None, None, 0, None, None, "tax_adjusted"))
         traded = cost_total = 0.0
+        use_policy = paper_policy and str(day.date()) >= FORWARD_START
+        if use_policy and np.abs(wanted).sum() > MAX_INVESTED:
+            wanted = wanted * (MAX_INVESTED / np.abs(wanted).sum())
         names = set(shares) | {columns[j] for j in np.flatnonzero(wanted)}
         for ticker in sorted(names):
             j = col[ticker]
@@ -180,14 +186,23 @@ def simulate(panel, weights, stops=None, cost_model=None, initial_equity=100_000
                 continue
             current = shares.get(ticker, 0.0)
             current_weight = current * ref / equity_ref if equity_ref else 0.0
-            if abs(w - current_weight) < min_trade_weight and not (w == 0 and current != 0):
+            trim = 0
+            record = open_trades.get(ticker)
+            if use_policy and record and w > 0:
+                if record.get("profit_taken"):
+                    w = min(w, current_weight)
+                else:
+                    trim = profit_size(current, ref, record["cost_basis"] / record["bought"], whole=whole_shares)
+                    if trim:
+                        w = min(w, (current - trim) * ref / equity_ref)
+            if abs(w - current_weight) < min_trade_weight and not trim and not (w == 0 and current != 0):
                 continue
             desired = w * equity_ref / ref
             if whole_shares:          # small-account realism (paper trader / swarm): no fractional shares
                 desired = float(math.floor(desired + 1e-9))
             delta = desired - current
             if abs(delta) < 1e-12 or (min_order_value and abs(delta) * ref < min_order_value
-                                      and not (w == 0 and current != 0)):
+                                      and not trim and not (w == 0 and current != 0)):
                 continue
             if delta > 0 and breaker.blocks_buying():
                 decisions.append(_decision(decision_day, None, ticker, sleeve(decision_day, ticker), "buy",
@@ -202,9 +217,17 @@ def simulate(panel, weights, stops=None, cost_model=None, initial_equity=100_000
                 continue
             notional = abs(delta) * price
             bps = trade_cost(notional, decision_row, j, "buy" if delta > 0 else "sell", price)
+            if use_policy and delta > 0:
+                affordable = deployment(cash, equity_ref) / (price * (1 + bps / 1e4))
+                delta = min(delta, math.floor(affordable) if whole_shares else affordable)
+                if delta <= 1e-12 or delta * price < min_order_value:
+                    continue
+                notional = delta * price
             cost_value = notional * bps / 1e4
-            reason = "exit" if w == 0 else ("entry" if current == 0 else "rebalance")
+            reason = "profit_take" if trim and delta < 0 else "exit" if w == 0 else ("entry" if current == 0 else "rebalance")
             book(ticker, delta, price, cost_value, day, reason, decision_day)
+            if reason == "profit_take" and ticker in open_trades:
+                open_trades[ticker]["profit_taken"] = True
             effective = price * (1 + math.copysign(bps, delta) / 1e4)
             slippage = (effective / ref - 1) * 1e4 * (1 if delta > 0 else -1)
             decisions.append(_decision(decision_day, day, ticker, sleeve(decision_day, ticker),
@@ -265,6 +288,25 @@ def simulate(panel, weights, stops=None, cost_model=None, initial_equity=100_000
                     open_trades[ticker]["dividends"] = open_trades[ticker].get("dividends", 0.0) + shares[ticker] * divs[i, j]
                 if ledger is not None:
                     ledger.dividend(ticker, float(divs[i, j]), day, shares[ticker])
+                if paper_policy:
+                    decisions.append(_decision(day, day, ticker, sleeve(day, ticker), "adjust", "dividend", None, None,
+                                               float(divs[i, j]), shares[ticker], None, shares[ticker] * divs[i, j], 0.0, None, "booked"))
+            record = open_trades.get(ticker)
+            if (paper_policy and str(day.date()) >= FORWARD_START and record and record["entry_date"] < day
+                    and not record.get("profit_taken")):
+                basis = record["cost_basis"] / record["bought"]
+                quantity = profit_size(shares[ticker], highs[i, j], basis, whole=whole_shares)
+                if 0 < quantity < shares[ticker]:
+                    limit = basis * (1 + PROFIT_TRIGGER)
+                    notional = quantity * limit
+                    bps = trade_cost(notional, max(i - 1, 0), j, "sell", limit)
+                    cost_value = notional * bps / 1e4
+                    book(ticker, -quantity, limit, cost_value, day, "profit_take", day)
+                    record["profit_taken"] = True
+                    decisions.append(_decision(day, day, ticker, sleeve(day, ticker), "sell", "profit_take", None,
+                                               None, limit, -quantity, limit * (1 - bps / 1e4), notional, bps, bps, "filled"))
+                    traded += notional
+                    cost_total += cost_value
             if np.isfinite(closes[i, j]):
                 stale[ticker] = 0
             else:
@@ -309,6 +351,9 @@ def simulate(panel, weights, stops=None, cost_model=None, initial_equity=100_000
                        pd.Series(out_costs, index=index), holdings,
                        pd.DataFrame(decisions, columns=DECISION_COLUMNS), pd.DataFrame(trades, columns=TRADE_COLUMNS),
                        dict(shares), cash)
+    if paper_policy:
+        result.final_basis = {ticker: trade["cost_basis"] / trade["bought"] for ticker, trade in open_trades.items()
+                              if trade["bought"] > 0 and not trade.get("profit_taken")}
     if ledger is not None:
         result.after_tax_equity = pd.Series(out_after, index=index)
         result.tax_paid_series = pd.Series(out_tax_paid, index=index)

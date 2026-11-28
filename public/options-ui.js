@@ -1,6 +1,8 @@
 // Options UI: chain view + strategy builder (ticker page), options paper book / vol sleeve / research (paper2), and the
 // manual live options + short-sale ticket. Live tickets go ticket -> Schwab preview -> typed CONFIRM (plus an extra phrase
 // for undefined-risk shorts and short sales) through /api/live/*; nothing here sends an order without that.
+import { chartCsv } from "./chart-csv.js";
+
 const $ = (id) => document.getElementById(id);
 const el = (tag, props = {}, ...kids) => { const n = Object.assign(document.createElement(tag), props); n.append(...kids.filter((k) => k !== null && k !== undefined)); return n; };
 const money = (x, d = 2) => (x === null || x === undefined || !Number.isFinite(Number(x)) ? "–" : `${Number(x) < 0 ? "-" : ""}$${Math.abs(Number(x)).toLocaleString(undefined, { minimumFractionDigits: d, maximumFractionDigits: d })}`);
@@ -26,6 +28,8 @@ function table(headers, rows) {
 
 // ------------------------------------------------------------------------------------------------ payoff chart
 export function drawPayoff(canvas, curve, { spot, breakevens = [] } = {}) {
+  chartCsv(canvas, canvas.id === "ot-payoff" ? "option-ticket-payoff" : "option-strategy-payoff",
+    () => [["underlying_price", "payoff"], curve ?? []], { empty: !curve?.length });
   const ctx = canvas.getContext("2d");
   const w = canvas.width, h = canvas.height, pad = 34;
   ctx.clearRect(0, 0, w, h);

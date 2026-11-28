@@ -1,4 +1,4 @@
-"""Continuous BTC and ETH intraday paper accounts using Coinbase candles."""
+"""Continuous BTC and ETH paper accounts using completed Coinbase candles."""
 
 import json
 import sqlite3
@@ -8,9 +8,14 @@ from datetime import datetime, timedelta, timezone
 from math import isfinite
 from urllib.parse import urlencode
 
+import pandas as pd
+
 from crypto_data import COINBASE, COINS, CRYPTO_DIR, _get_json, write_json
+from crypto_chart import hourly_raw
 from crypto_research import FEE, SLIP
+import crypto_signals as hourly
 from schwab_data import SchwabMarketData
+from paper_cash import MAX_INVESTED, profit_size
 
 STRATEGIES = {
     "trend": ("Moving-average momentum", 224),
@@ -67,7 +72,60 @@ def dollar_change(bars, close_time):
 
 
 def new_account():
-    return dict(cash=INITIAL, equity=INITIAL, qty=0.0, last=None, pending=None, price=None, decision=None)
+    return dict(cash=INITIAL, equity=INITIAL, qty=0.0, last=None, pending=None, price=None, decision=None,
+                basis=0.0, profitCash=0.0, taken=False)
+
+
+def execute_open(state, stamp, opening, rule=None, record=True):
+    side = state["pending"]
+    trim = 0.0
+    direction = rule.direction if rule else 1
+    costs = (1 + SLIP) * (1 + FEE)
+    signal_reason = state.get("pendingReason", "Strategy signal")
+    if not side and not state.get("taken"):
+        basis = state.get("basis", 0.0)
+        if direction < 0:
+            held_years = (stamp - state.get("entered", stamp)) / (365 * 24 * hourly.HOUR)
+            net = basis - opening * costs - basis * hourly.SHORT_CARRY * held_years
+            if basis > 0 and net >= basis * rule.target:
+                trim = state["qty"] * 0.5
+        else:
+            target = {"trigger": rule.target} if rule else {}
+            trim = profit_size(state["qty"], opening * (1 - SLIP) * (1 - FEE), basis, **target)
+        if trim:
+            side = "SELL"
+    if not side:
+        return None
+    opening_trade = side == "BUY"
+    cash_direction = direction if opening_trade else -direction
+    price = opening * (1 + cash_direction * SLIP)
+    if opening_trade:
+        allocation = MAX_INVESTED if rule else ALLOCATION
+        budget = max(0.0, state["cash"] - state.get("profitCash", 0.0)) * allocation
+        qty = budget / (price * (1 + FEE))
+        fee = qty * price * FEE
+        state["cash"] -= direction * qty * price + fee
+        state.update(qty=qty, basis=price * (1 + direction * FEE), taken=False, entered=stamp,
+                     financedThrough=stamp, peak=opening)
+    else:
+        qty = trim or state["qty"]
+        fee = qty * price * FEE
+        state["cash"] += direction * qty * price - fee
+        if state.get("basis", 0) > 0:
+            gain = direction * qty * (price - state["basis"]) - fee
+            if direction < 0:
+                gain -= qty * state["basis"] * hourly.SHORT_CARRY * (stamp - state["entered"]) / (365 * 24 * hourly.HOUR)
+            state["profitCash"] = state.get("profitCash", 0.0) + 0.5 * max(0.0, gain)
+        state["qty"] -= qty
+        state["taken"] = bool(trim)
+    if qty <= 0:
+        return None
+    if not record:
+        return True
+    if direction < 0:
+        side = "SHORT" if opening_trade else "COVER"
+    return {"side": side, "at": iso(stamp), "price": price, "qty": qty, "fee": fee,
+            "reason": "Profit target" if trim else signal_reason}
 
 
 def advance(state, bars, latest, strategy="trend", dollar_bars=None, replay=False):
@@ -98,22 +156,7 @@ def advance(state, bars, latest, strategy="trend", dollar_bars=None, replay=Fals
     decisions = []
     for stamp in range(first, latest + 1, INTERVAL):
         opening, close = bars[stamp]
-        fill = None
-        side = state["pending"]
-        if side:
-            price = opening * (1 + SLIP if side == "BUY" else 1 - SLIP)
-            if side == "BUY":
-                budget = state["cash"] * ALLOCATION
-                qty = budget / (price * (1 + FEE))
-                fee = qty * price * FEE
-                state["cash"] -= budget
-                state["qty"] = qty
-            else:
-                qty = state["qty"]
-                fee = qty * price * FEE
-                state["cash"] += qty * price - fee
-                state["qty"] = 0.0
-            fill = {"side": side, "at": iso(stamp), "price": price, "qty": qty, "fee": fee}
+        fill = execute_open(state, stamp, opening)
 
         closes = [bars[t][1] for t in range(stamp - (SLOW - 1) * INTERVAL, stamp + 1, INTERVAL)]
         spread = (sum(closes[-FAST:]) / FAST) / (sum(closes) / SLOW) - 1
@@ -153,6 +196,65 @@ def advance(state, bars, latest, strategy="trend", dollar_bars=None, replay=Fals
     return decisions, None
 
 
+def hourly_candles(symbol, latest):
+    frame, warning = hourly_raw(symbol, refresh=True)
+    if warning:
+        raise RuntimeError(warning)
+    return {row.ts: (row.open, row.close, row.volume) for row in frame.itertuples(index=False)
+            if row.ts <= latest and row.ts % hourly.HOUR == 0 and all(isfinite(p) and p > 0 for p in (row.open, row.close))}
+
+
+def prepare_hourly(bars):
+    frame = pd.DataFrame.from_dict(bars, orient="index", columns=["open", "close", "volume"])
+    if frame.empty:
+        return frame
+    return frame.reindex(range(min(bars), max(bars) + 1, hourly.HOUR))
+
+
+def short_carry(state, stamp, rule):
+    if rule.direction > 0 or not state["qty"] or stamp <= state["financedThrough"]:
+        return 0.0
+    elapsed = (stamp - state["financedThrough"]) / (365 * 24 * hourly.HOUR)
+    cost = state["qty"] * state["basis"] * hourly.SHORT_CARRY * elapsed
+    state["cash"] -= cost
+    state["financedThrough"] = stamp
+    state["carryPaid"] = state.get("carryPaid", 0.0) + cost
+    return cost
+
+
+def advance_hourly(state, frame, latest, rule, values):
+    if latest not in frame.index or not isfinite(frame.at[latest, "close"]):
+        return [], "Waiting for the latest completed Coinbase hourly candle."
+    last = state["last"]
+    if last is not None and last >= latest:
+        return [], None
+    entry, exit_signal = hourly.signals(rule, values)
+    decisions = []
+    first = latest if last is None else last + hourly.HOUR
+    for i in range(frame.index.searchsorted(first), len(frame)):
+        stamp = int(frame.index[i])
+        if stamp > latest:
+            break
+        # A pending signal cannot execute against an open we did not observe.
+        if state["last"] is not None and stamp != state["last"] + hourly.HOUR:
+            state["pending"] = None
+        if not values.valid.iat[i]:
+            state["pending"] = None
+            continue
+        opening, close = frame.open.iat[i], frame.close.iat[i]
+        financing = short_carry(state, stamp, rule)
+        fill = execute_open(state, stamp, opening, rule)
+        financing += short_carry(state, stamp + hourly.HOUR, rule)
+        side, reason = hourly.close_signal(state, rule, stamp, close, entry[i], exit_signal[i])
+        state.update(last=stamp, pending=side, pendingReason=reason, equity=state["cash"] + rule.direction * state["qty"] * close, price=close)
+        action = side if rule.direction > 0 else {"BUY": "SHORT", "SELL": "COVER"}.get(side)
+        decision = {"at": iso(stamp + hourly.HOUR), "signal": action or "HOLD", "reason": reason,
+                    "equity": state["equity"], "financing": financing, "fill": fill}
+        state["decision"] = decision
+        decisions.append((stamp, decision))
+    return decisions, None if state["last"] == latest else "Waiting for contiguous hourly prices to calculate the signal."
+
+
 def leaderboard(events):
     aligned = set.intersection(*(set(events[i]) for i in ACCOUNTS))
     stamps = sorted(aligned)
@@ -177,7 +279,7 @@ def leaderboard(events):
             "rows": sorted(rows, key=lambda row: -row["return"])}
 
 
-def run(directory=PAPER_DIR, now=None, load=candles, load_dollar=dollar_candles):
+def run(directory=PAPER_DIR, now=None, load=candles, load_dollar=dollar_candles, load_hourly=hourly_candles):
     now = time.time() if now is None else now
     latest = int((now - 60) // INTERVAL) * INTERVAL - INTERVAL
     feeds = {}
@@ -198,32 +300,80 @@ def run(directory=PAPER_DIR, now=None, load=candles, load_dollar=dollar_candles)
         replay[account] = dict(decisions)
 
     directory.mkdir(parents=True, exist_ok=True)
+    hour = int((now - 60) // hourly.HOUR) * hourly.HOUR - hourly.HOUR
+    candidates = hourly.ACCOUNTS
+    hourly_frames, hourly_values, hourly_errors = {}, {}, {}
+    database = directory / "crypto_intraday.sqlite3"
+    if candidates:
+        saved_hours = {}
+        if database.is_file():
+            with closing(sqlite3.connect(database, timeout=30)) as db:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='accounts'").fetchone():
+                    saved_hours = {i: json.loads(row)["last"] for i, row in db.execute("SELECT id, state FROM accounts") if i in candidates}
+        for symbol in sorted({symbol for symbol, _ in candidates.values()}):
+            rules = [(i, rule) for i, (coin, rule) in candidates.items() if coin == symbol]
+            if all((saved_hours.get(i) or 0) >= hour for i, _ in rules):
+                continue
+            try:
+                hourly_frames[symbol] = prepare_hourly(load_hourly(symbol, hour))
+                if not hourly_frames[symbol].empty:
+                    hourly_values[symbol] = {(hours, direction): hourly.features(hourly_frames[symbol], hours, direction)
+                                             for hours, direction in {(rule.hours, rule.direction) for _, rule in rules}}
+            except (RuntimeError, OSError, ValueError, TypeError) as error:
+                hourly_errors[symbol] = str(error)
     accounts, n_new, n_fills = [], 0, 0
-    with closing(sqlite3.connect(directory / "crypto_intraday.sqlite3", timeout=30)) as db, db:
+    with closing(sqlite3.connect(database, timeout=30)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         db.execute("CREATE TABLE IF NOT EXISTS accounts (id INTEGER PRIMARY KEY, state TEXT NOT NULL)")
         db.execute("""CREATE TABLE IF NOT EXISTS decisions (
             account INTEGER, candle INTEGER, payload TEXT NOT NULL, PRIMARY KEY (account, candle))""")
         db.execute("""CREATE INDEX IF NOT EXISTS crypto_fills ON decisions (candle DESC, account)
                       WHERE json_extract(payload, '$.fill') IS NOT NULL""")
-        for account, (symbol, strategy) in ACCOUNTS.items():
+        db.execute("""CREATE TABLE IF NOT EXISTS equity_marks (
+            account INTEGER, close_time INTEGER, equity REAL NOT NULL, PRIMARY KEY (account, close_time))""")
+        for account, (symbol, strategy) in (ACCOUNTS | candidates).items():
             row = db.execute("SELECT state FROM accounts WHERE id = ?", (account,)).fetchone()
             state = json.loads(row[0]) if row else new_account()
-            bars, error = feeds[symbol]
-            decisions, message = advance(state, bars, latest, strategy, dollar_bars) if not error else ([], error)
+            details = {}
+            if account in candidates:
+                label = strategy.name
+                details = {"intervalMinutes": 60, "candidate": True, "rule": strategy.description,
+                           "positionSide": "short" if strategy.direction < 0 else "long",
+                           "parameters": {"family": strategy.family, "lookbackHours": strategy.hours,
+                                          "threshold": strategy.threshold, "trailingStop": strategy.stop,
+                                          "profitTarget": strategy.target, "initialAllocation": MAX_INVESTED,
+                                          "annualShortCarry": hourly.SHORT_CARRY if strategy.direction < 0 else None}}
+                frame = hourly_frames.get(symbol)
+                decisions, message = ([], hourly_errors.get(symbol))
+                if frame is not None and not frame.empty and symbol not in hourly_errors:
+                    decisions, message = advance_hourly(state, frame, hour, strategy, hourly_values[symbol][strategy.hours, strategy.direction])
+                elif symbol in hourly_frames and not message:
+                    message = "Waiting for completed Coinbase hourly candles."
+            else:
+                label = STRATEGIES[strategy][0]
+                bars, error = feeds[symbol]
+                decisions, message = advance(state, bars, latest, strategy, dollar_bars) if not error else ([], error)
             if decisions:
                 db.executemany("INSERT INTO decisions VALUES (?, ?, ?)",
                                [(account, stamp, json.dumps(decision)) for stamp, decision in decisions])
                 db.execute("INSERT OR REPLACE INTO accounts VALUES (?, ?)", (account, json.dumps(state)))
             n_new += len(decisions)
             n_fills += sum(d["fill"] is not None for _, d in decisions)
-            accounts.append({"id": account, "symbol": symbol, "strategy": STRATEGIES[strategy][0], **state, "message": message,
-                             "totalReturn": state["equity"] / INITIAL - 1})
+            if account in candidates and state["last"] is not None:
+                quarter_bar = feeds[symbol][0].get(latest)
+                close_time = latest + INTERVAL
+                if quarter_bar and close_time % hourly.HOUR and close_time > state["last"] + hourly.HOUR:
+                    mark_price = quarter_bar[1]
+                    mark_equity = state["cash"] + strategy.direction * state["qty"] * mark_price
+                    details.update(markAt=iso(close_time), markPrice=mark_price, equity=mark_equity)
+                    db.execute("INSERT OR IGNORE INTO equity_marks VALUES (?, ?, ?)", (account, close_time, mark_equity))
+            accounts.append({"id": account, "symbol": symbol, "strategy": label, **state, **details, "message": message,
+                             "totalReturn": details.get("equity", state["equity"]) / INITIAL - 1})
         recent = db.execute("""SELECT account, payload FROM decisions
                                WHERE json_extract(payload, '$.fill') IS NOT NULL
                                ORDER BY candle DESC, account LIMIT 20""").fetchall()
         history = {account: {} for account in ACCOUNTS}
-        for account, candle, payload in db.execute("SELECT account, candle, payload FROM decisions WHERE candle >= ?",
+        for account, candle, payload in db.execute("SELECT account, candle, payload FROM decisions WHERE candle >= ? AND account BETWEEN 224 AND 231",
                                                    (latest - 30 * 86400,)):
             decision = json.loads(payload)
             if "equity" in decision:
@@ -232,11 +382,14 @@ def run(directory=PAPER_DIR, now=None, load=candles, load_dollar=dollar_candles)
                   "partial" if any(a["message"] for a in accounts) else "tracking",
                   "updatedAt": iso(now), "intervalMinutes": INTERVAL // 60, "initialEquity": INITIAL,
                   "fees": {"perSide": FEE, "slippage": SLIP}, "accounts": accounts,
-                  "recentFills": [{"account": i, "symbol": ACCOUNTS[i][0], **json.loads(payload)["fill"]}
-                                  for i, payload in recent],
+                  "recentFills": [{"account": i, "symbol": (ACCOUNTS | candidates)[i][0], **json.loads(payload)["fill"]}
+                                  for i, payload in recent if i in ACCOUNTS or i in candidates],
                   "dollar": {"symbol": "UUP", "lastBar": iso(max(dollar_bars) + 60) if dollar_bars else None,
                              "change": dollar_change(dollar_bars, latest + INTERVAL), "error": dollar_error},
                   "leaderboard": leaderboard(history), "replayLeaderboard": leaderboard(replay)}
+        study = directory / "crypto_candidate_study.json"
+        if study.is_file() and candidates:
+            status["candidateStudy"] = json.loads(study.read_text(encoding="utf-8"))
     # Serialize the status export as well so a late concurrent runner cannot publish an older ledger.
     with closing(sqlite3.connect(directory / "crypto_intraday.sqlite3", timeout=30)) as db, db:
         db.execute("BEGIN IMMEDIATE")
@@ -247,6 +400,11 @@ def run(directory=PAPER_DIR, now=None, load=candles, load_dollar=dollar_candles)
         path = directory / "crypto_intraday_status.json"
         if path.exists() and json.loads(path.read_text(encoding="utf8"))["updatedAt"] > status["updatedAt"]:
             return {**status, "message": "A newer intraday status was already published."}
+        write_json(directory / "crypto_intraday_replay.json", {
+            "updatedAt": status["updatedAt"],
+            "accounts": {i: [{k: d[k] for k in ("at", "equity", "signal", "dollarReturn")} for d in events.values()]
+                         for i, events in replay.items()},
+        })
         write_json(path, status)
     return {**status, "message": f"Crypto intraday: {n_new} new decision(s), {n_fills} paper fill(s)."}
 

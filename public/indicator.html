@@ -1,0 +1,10 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Indicator chart · Trading Model</title><link rel="stylesheet" href="/paper2.css"><link rel="stylesheet" href="/ops.css">
+<script src="/nav.js"></script><script src="/assets/chart.umd.js"></script><script type="module" src="/indicator.js"></script></head>
+<body><main class="ops"><section class="box indicator-view"><h1 id="indicator-name">Indicator chart</h1><p id="indicator-status" class="muted" role="status">Loading history…</p>
+<p id="indicator-release" role="status"></p><p id="indicator-next" class="muted"></p>
+<label for="indicator-range">Period</label> <select id="indicator-range"><option value="1">1 year</option><option value="5" selected>5 years</option><option value="10">10 years</option><option value="0">All history</option></select>
+<div class="indicator-plot"><canvas id="indicator-chart" aria-label="Indicator history" role="img"></canvas></div></section>
+<section class="box indicator-view" id="indicator-market" hidden><h2>Traded market proxy</h2><a id="indicator-market-link"></a>
+<p id="indicator-market-status" class="muted" role="status"></p><div class="indicator-market-plot"><canvas id="indicator-market-chart"
+ aria-label="Recent proxy quotes in dollars" role="img"></canvas></div></section></main></body></html>

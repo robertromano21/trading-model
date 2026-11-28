@@ -1,4 +1,5 @@
 // Our macro nowcasts (GDPNow-style, raw data only) with outside estimates shown beside them for comparison.
+import { chartJsCsv } from "./chart-csv.js";
 // Mounts into #nowcast-panel (macro.html and the paper page). Read-only: no orders, no keys.
 if (!document.querySelector('link[href^="/macro-nowcast.css"]')) {  // external stylesheet: the dashboard CSP blocks inline styles
   const link = document.createElement("link");
@@ -76,6 +77,7 @@ const charts = {};
 async function drawEvolution(root, target) {
   const hist = await getJson(`/api/macro/nowcast/history?target=${encodeURIComponent(target)}`);
   const C = Chart || (Chart = await loadChart());
+  if ($(".nc-target", root)?.value !== target || !$("#nc-track", root)) return;
   const periods = hist.backfilled || [];
   const labels = periods.map((p) => p.period.slice(0, 7));
   const finals = periods.map((p) => (p.path?.length ? p.path[p.path.length - 1].nowcast : null));
@@ -97,16 +99,24 @@ async function drawEvolution(root, target) {
     { label: "80% band high", data: pts.map((p) => p.hi), borderColor: "rgba(78,161,255,.3)", pointRadius: 0, fill: "-1", backgroundColor: "rgba(78,161,255,.08)" },
     ...outsideNames.map((k, i) => ({ label: `${k} (display only)`, data: pts.map((p) => p.out?.[k] ?? null), borderColor: ["#f2c14e", "#b98cff", "#7bd389"][i % 3], borderDash: [4, 3] })),
   ] }, options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { labels: { color: "#ccc" } } } } });
+  chartJsCsv(charts.track, `${target}-nowcast-history`, { anchor: charts.track.canvas.parentElement, label: "Download historical CSV" });
+  chartJsCsv(charts.live, `${target}-latest-nowcast`, { anchor: charts.live.canvas.parentElement, label: "Download evolution CSV" });
 }
 
+const snapshots = new WeakMap();
 export async function mountNowcast(root) {
   if (!root) return;
-  root.innerHTML = '<p class="muted">Loading our nowcasts…</p>';
+  if (!snapshots.has(root)) root.innerHTML = '<p class="muted">Loading our nowcasts…</p>';
   let data;
   try { data = await getJson("/api/macro/nowcast"); } catch (e) {
-    root.innerHTML = `<p class="muted">Nowcast route unavailable (${esc(e.message)}). Restart the dashboard once to load it.</p>`;
+    if (!snapshots.has(root)) root.innerHTML = `<p class="muted">Nowcast route unavailable (${esc(e.message)}).</p>`;
     return;
   }
+  const stamp = JSON.stringify([data.available, data.latest?.generatedAt, data.latest?.asof, data.running, data.fredKey?.set]);
+  if (snapshots.get(root) === stamp) return;
+  snapshots.set(root, stamp);
+  const currentTarget = $(".nc-target", root)?.value;
+  const accuracyOpen = Boolean($("details[open]", root));
   if (!data.available) {
     root.innerHTML = `<p class="muted">No nowcast yet. ${data.fredKey?.set ? "" : "Add a FRED API key on the Research &amp; data page, then "}press refresh.</p><button type="button" class="nc-refresh">Refresh now</button>`;
   } else {
@@ -123,15 +133,22 @@ export async function mountNowcast(root) {
       <div class="nc-charts">
         <div class="nc-chart"><canvas id="nc-track"></canvas></div><div class="nc-chart"><canvas id="nc-live"></canvas></div></div>`;
     const sel = $(".nc-target", root);
+    if (targets.includes(currentTarget)) sel.value = currentTarget;
+    if (accuracyOpen && $("details", root)) $("details", root).open = true;
     sel?.addEventListener("change", () => drawEvolution(root, sel.value).catch(() => {}));
-    if (targets.length) drawEvolution(root, targets[0]).catch((e) => { $("#nc-track", root)?.insertAdjacentText("afterend", e.message); });
+    if (targets.length) drawEvolution(root, sel.value).catch((e) => { $("#nc-track", root)?.insertAdjacentText("afterend", e.message); });
   }
   $(".nc-refresh", root)?.addEventListener("click", async (ev) => {
     ev.target.disabled = true;
-    try { await getJson("/api/macro/nowcast/refresh", { method: "POST" }); ev.target.textContent = "Refresh started (3–5 min)…"; setTimeout(() => mountNowcast(root), 240000); }
+    try { await getJson("/api/macro/nowcast/refresh", { method: "POST" }); void mountNowcast(root); }
     catch (e) { ev.target.textContent = e.message; }
   });
 }
 
 const auto = document.getElementById("nowcast-panel");
-if (auto) mountNowcast(auto);
+if (auto) {
+  const refresh = () => { if (!document.hidden) void mountNowcast(auto); };
+  refresh();
+  setInterval(refresh, 15_000);
+  document.addEventListener("visibilitychange", refresh);
+}

@@ -37,7 +37,7 @@ export const TASKS = {
     steps: [["schwab_daily.py", ["backfill", "--budget-minutes", "20", "--ok-if-auth-missing"]]] },
 };
 
-export function createAutopilot({ root, dataDir, python = "python", port = 3003, log = () => {}, env = process.env,
+export function createAutopilot({ root, dataDir, python = "python", port = 3003, log = () => {}, env = process.env, advanceExperiments = null,
   spawnImpl = spawn, now = () => Date.now(), syncPrices = null, fetchImpl = globalThis.fetch, sqlite = null, memoryIngest = null } = {}) {
   const engineDir = join(root, "engine");
   const settingsPath = join(dataDir, "Research", "autopilot.json");
@@ -112,7 +112,7 @@ export function createAutopilot({ root, dataDir, python = "python", port = 3003,
           record.targetCount = result.targetCount;
           record.swingTargets = result.swingTargets;
           if (result.warning) log("warn", "Stock watch used cached bars", { error: result.warning.split(" To fix:")[0].slice(0, 300) });
-          if (result.tradesThisRun?.length || result.swingTargets?.some((t) => t.signal === "STOP WATCH")) {
+          if (result.tradesThisRun?.length || result.swingTargets?.some((t) => ["STOP WATCH", "PROFIT WATCH"].includes(t.signal))) {
             const f = await feed(JSON.stringify(result));
             if (f.code !== 0) throw new Error("Could not update the stock decision log.");
           }
@@ -160,6 +160,14 @@ export function createAutopilot({ root, dataDir, python = "python", port = 3003,
         if (d.code !== 0) log("warn", "Drift monitor failed (paper run kept)", { task: name, code: d.code });
       }
       record.memory = await ingestMemory();
+      if (name === "swing" && String(env.TRADING_DOLLAR_PAPER ?? "").toLowerCase() !== "off") {
+        const dollarPaper = await runStep("dollar_paper.py", []);
+        if (dollarPaper.code !== 0) log("warn", "Dollar ETF paper refresh failed", { task: name, code: dollarPaper.code });
+      }
+      if (name === "swing" && advanceExperiments) {
+        try { record.experiments = await advanceExperiments(); }
+        catch (error) { log("warn", "Published paper strategies could not be advanced", { error: error.message }); }
+      }
       // Swarm forward mode (engine/swarm.py): advance the simulated $10k shadow accounts; never fails the paper run.
       if (name === "swing" && String(env.TRADING_SWARM ?? "").toLowerCase() !== "off") {
         const s = await runStep("swarm.py", ["forward"]);

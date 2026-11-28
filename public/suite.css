@@ -25,3 +25,12 @@
 .suite-dialog .row { display: flex; gap: 8px; margin-top: 10px; }
 .suite-dialog .muted { color: #8a9aa6; }
 .suite-dialog a { color: #7fd1b9; } .suite-dialog ol { padding-left: 20px; line-height: 1.5; } .suite-dialog ul.state { list-style: none; padding: 0; } .suite-dialog code { color: #ffd59a; }
+.chart-csv { margin: 6px 0 8px; }
+canvas[hidden] + .chart-csv, .chart-csv[hidden] { display: none !important; }
+.brief-copy { white-space: pre-wrap; overflow-wrap: anywhere; }
+#ticker-brief { margin: 10px 0; }
+#ticker-brief .answer { margin-top: .4rem; }
+.chart-reference { color: inherit; text-decoration: underline; text-decoration-color: #69c9b7; text-underline-offset: .18em; }
+.chart-reference:hover, .chart-reference:focus-visible { color: #89ecd6; }
+.indicator-plot { height: min(63vh, 650px); min-height: 250px; margin-block: 18px 10px; }
+.indicator-market-plot { height: 245px; margin-block: 10px; }

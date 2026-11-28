@@ -43,6 +43,9 @@ import macro_service as svc  # noqa: E402
 
 CPI_HTML = """
 <html><body>
+Transmission of material in this release is embargoed until
+8:30 a.m. (ET) Friday, November 13, 2026
+CONSUMER PRICE INDEX - OCTOBER 2026
 The all items index rose 0.3 percent in October before seasonal adjustment? Wait.
 The all items index rose 0.3 percent in October. The all items index increased 2.6 percent over the last 12 months.
 The index for all items less food and energy rose 0.2 percent in October.
@@ -277,9 +280,7 @@ class WatcherTests(unittest.TestCase):
         self.assertAlmostEqual(cpi["yoy"], 2.6)
         self.assertAlmostEqual(cpi["core_mom"], 0.2)
         emp = wat.parse_empsit_html(EMPSIT_HTML)
-        self.assertAlmostEqual(emp["nfp_change"], 227000 if emp["nfp_change"] > 1000 else 227)
-        # The regex captures "227,000" as 227000 or 227 — accept either thousands convention.
-        self.assertIn(emp["nfp_change"], {227, 227000})
+        self.assertAlmostEqual(emp["nfp_change"], 227)
         self.assertAlmostEqual(emp["unrate"], 4.1)
         fomc = wat.parse_fomc_statement(
             "The Committee decided to maintain the target range for the federal funds rate at 3-3/4 to 4 percent."
@@ -287,6 +288,26 @@ class WatcherTests(unittest.TestCase):
         self.assertAlmostEqual(fomc["lower"], 3.75)
         self.assertAlmostEqual(fomc["upper"], 4.0)
         self.assertAlmostEqual(fomc["mid"], 3.875)
+
+    def test_bea_publications_match_observation_periods_and_signed_changes(self):
+        gdp = ("EMBARGOED UNTIL RELEASE AT 8:30 a.m. EST, Wednesday, November 25, 2026. "
+               "GDP (Second Estimate), 3rd Quarter 2026. "
+               "Real gross domestic product (GDP) decreased at an annual rate of 1.2 percent.")
+        self.assertEqual(wat.publication_date(gdp), "2026-11-25")
+        self.assertEqual(wat.parse_bea_release("gdp", gdp), ({"qoq_saar": -1.2}, "2026-07-01"))
+        pce = ("Personal Income and Outlays, October 2026. From the preceding month, "
+               "the PCE price index for October increased 0.3 percent. "
+               "Excluding food and energy, the PCE price index also increased 0.2 percent.")
+        self.assertEqual(wat.parse_bea_release("pce", pce), ({"mom": .3}, "2026-10-01"))
+        self.assertEqual(wat.parse_bea_release("core_pce", pce), ({"mom": .2}, "2026-10-01"))
+
+    def test_bls_api_fallback_waits_for_the_expected_month(self):
+        row = {"id": "unrate", "bls": "LNS14000000", "date": "2026-12-04"}
+        series = {"seriesID": row["bls"], "data": [{"year": "2026", "period": "M10", "value": "4.1"}]}
+        result = {"status": "REQUEST_SUCCEEDED", "Results": {"series": [series]}}
+        self.assertEqual(wat.bls_api_headline(row, result), (None, None))
+        series["data"].append({"year": "2026", "period": "M11", "value": "4.2"})
+        self.assertEqual(wat.bls_api_headline(row, result), ({"unrate": 4.2}, "2026-11-01"))
 
     def test_mock_replay_latency(self):
         # Inject a 50ms "network" delay and confirm request-to-parse is measured and under 1s.
@@ -308,7 +329,7 @@ class WatcherTests(unittest.TestCase):
         # Build a calendar with a release a few seconds from 'now', poll with an opener, stop quickly.
         tmp = Path(tempfile.mkdtemp(prefix="watch-"))
         path = tmp / "calendar.json"
-        asof = datetime(2026, 11, 13, 8, 29, 45, tzinfo=ET)
+        asof = datetime(2026, 11, 13, 8, 30, 1, tzinfo=ET)
         ev = cal.event_by_id("cpi")
         row = cal._row(ev, date(2026, 11, 13), source="test", period="2026-10")
         cal.save_calendar({"events": [row], "eventCount": 1, "builtAt": cal.iso_et(asof)}, path)
@@ -317,13 +338,18 @@ class WatcherTests(unittest.TestCase):
             return CPI_HTML.encode("utf-8"), 200, {"Content-Type": "text/html"}
 
         with mock.patch.object(cal, "CALENDAR_PATH", path), mock.patch.object(wat, "CALENDAR_PATH", path), \
+             mock.patch.object(wat, "MACRO_DIR", tmp), mock.patch.object(wat, "RELEASES_PATH", tmp / "releases.jsonl"), \
              mock.patch.object(wat, "now_et", return_value=asof), \
              mock.patch.object(wat, "emit_macro_alert", return_value=({"text": "CPI is out at 0.3.", "type": "macro_release"}, True)), \
              mock.patch.object(wat, "post_chat_and_memory", return_value=[]), \
              mock.patch.object(wat, "_score", return_value={"eventId": "cpi", "actual": 0.3, "surpriseZ": 2.0}):
+            self.assertFalse(wat.poll_once(asof=asof - timedelta(seconds=2), opener=opener, before_sec=30, after_sec=900))
+            self.assertFalse(wat.fetch_and_parse(dict(row, date="2026-12-13"), opener=opener))
             results = wat.poll_once(asof=asof, opener=opener, before_sec=30, after_sec=900)
         self.assertTrue(any(r.get("parsed") or r.get("score") for r in results), results)
         printed = next(r for r in results if r.get("parsed"))
+        self.assertEqual(printed["observationDate"], "2026-10-01")
+        self.assertTrue((tmp / "official" / "cpi.json").exists())
         self.assertIn("latencyMsFromRequest", printed or {"latencyMsFromRequest": printed.get("parseMs")})
         self.assertLess(printed.get("parseMs") or printed.get("latencyMsFromRequest") or 0, 1000)
 

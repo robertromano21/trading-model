@@ -18,6 +18,7 @@ import re
 import sys
 import time
 from datetime import datetime, timedelta
+from html import unescape
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -50,6 +51,10 @@ CLAIMS_URLS = (
     "https://www.dol.gov/newsroom/releases",
 )
 FED_RSS = "https://www.federalreserve.gov/feeds/press_monetary.xml"
+BLS_API_FIELDS = {"unrate": "unrate", "nfp": "nfp_change", "cpi": "mom", "core_cpi": "core_mom", "ppi": "mom"}
+BLS_API_RETRY_SECONDS = 180
+_bls_api_attempts = {}
+_bls_web_blocked_until = 0.0
 
 
 def now_et():
@@ -82,14 +87,43 @@ def _pct(text):
         return None
 
 
+def publication_date(text):
+    header = re.search(r"embargoed until.{0,160}?([A-Z][a-z]+ \d{1,2}, \d{4})", text, re.IGNORECASE | re.DOTALL)
+    return datetime.strptime(header.group(1), "%B %d, %Y").date().isoformat() if header else None
+
+
+def bls_publication(text):
+    """Read the release day and observation month from the original BLS release body."""
+    period = re.search(r"(?:CONSUMER PRICE INDEX|THE EMPLOYMENT SITUATION|PRODUCER PRICE INDEX(?:ES)?)\s*[-–]\s*([a-z]+ \d{4})",
+                       text, re.IGNORECASE)
+    try:
+        published = publication_date(text)
+        month = datetime.strptime(period.group(1), "%B %Y").strftime("%Y-%m-01") if period else None
+    except ValueError:
+        return None, None
+    return published, month
+
+
+def plain_release(html):
+    return " ".join(unescape(re.sub(r"<[^>]+>", " ", html)).split())
+
+
+def signed_change(match):
+    if "unchanged" in match.group(0).lower():
+        return 0.0
+    value = _pct(match.group(1))
+    negative = re.search(r"\b(fell|decreased|declined)\b", match.group(0), re.IGNORECASE)
+    return -value if value is not None and negative else value
+
+
 def parse_cpi_html(text):
     """BLS CPI news-release page: all-items and core monthly / 12-month changes."""
     out = {}
     # Typical: "The all items index rose 0.2 percent in October"
-    m = re.search(r"all items index (?:rose|increased|fell|decreased|was unchanged(?: at)?)(?: by)?\s*(\d+\.\d+)?\s*percent",
+    m = re.search(r"(?:consumer price index for all urban consumers \(cpi-u\)|all items index) (?:rose|increased|fell|decreased|declined|was unchanged(?: at)?)(?: by)?\s*(\d+\.\d+)?(?:\s*percent|(?<=unchanged))",
                   text, re.IGNORECASE)
     if m:
-        out["mom"] = 0.0 if "unchanged" in m.group(0).lower() and not m.group(1) else _pct(m.group(1))
+        out["mom"] = signed_change(m)
     m = re.search(r"all items[^\.]{0,80}?(\d+\.\d+)\s*percent (?:over the last 12 months|increase over the last 12)",
                   text, re.IGNORECASE)
     if m:
@@ -97,7 +131,7 @@ def parse_cpi_html(text):
     m = re.search(r"(?:index for )?all items less food and energy[^\.]{0,80}?(?:rose|increased|fell|decreased|unchanged)(?: by)?\s*(\d+\.\d+)?\s*percent",
                   text, re.IGNORECASE)
     if m:
-        out["core_mom"] = 0.0 if "unchanged" in m.group(0).lower() and not m.group(1) else _pct(m.group(1))
+        out["core_mom"] = signed_change(m)
     m = re.search(r"all items less food and energy[^\.]{0,80}?(\d+\.\d+)\s*percent (?:over the last 12 months)",
                   text, re.IGNORECASE)
     if m:
@@ -116,7 +150,7 @@ def parse_empsit_html(text):
         if "unchanged" in m.group(0).lower() and not m.group(1):
             out["nfp_change"] = 0.0
         else:
-            out["nfp_change"] = signed * float(raw)
+            out["nfp_change"] = signed * float(raw) / (1000 if "," in (m.group(1) or "") else 1)
     m = re.search(r"unemployment rate[^\.]{0,60}?(\d+\.\d+)\s*percent", text, re.IGNORECASE)
     if m:
         out["unrate"] = _pct(m.group(1))
@@ -128,8 +162,77 @@ def parse_ppi_html(text):
     m = re.search(r"final demand[^\.]{0,80}?(?:increased|rose|decreased|fell|unchanged)(?: by)?\s*(\d+\.\d+)?\s*percent",
                   text, re.IGNORECASE)
     if m:
-        out["mom"] = 0.0 if "unchanged" in m.group(0).lower() and not m.group(1) else _pct(m.group(1))
+        out["mom"] = signed_change(m)
     return out or None
+
+
+def parse_bea_release(event_id, text):
+    direction = r"(?:increased|rose|decreased|fell|declined|was unchanged)"
+    number = r"(-?\d+(?:\.\d+)?)\s*percent"
+    if event_id == "gdp":
+        match = re.search(rf"Real gross domestic product \(GDP\) {direction} at an annual rate of {number}", text, re.IGNORECASE)
+        period = re.search(r"\b([1-4])(?:st|nd|rd|th)\s+Quarter\s+(20\d{2})", text, re.IGNORECASE)
+        month = f"{period.group(2)}-{3 * int(period.group(1)) - 2:02d}-01" if period else None
+        field = "qoq_saar"
+    else:
+        field = "mom"
+        pattern = (rf"excluding food and energy,\s*the PCE price index\s*(?:also\s*)?{direction}\s+{number}" if event_id == "core_pce"
+                   else rf"from the preceding month,\s*the PCE price index[^.0-9]{{0,80}}?{direction}\s+{number}")
+        match = re.search(pattern, text, re.IGNORECASE)
+        period = re.search(r"Personal Income and Outlays,\s*([A-Z][a-z]+\s+20\d{2})", text)
+        month = datetime.strptime(period.group(1), "%B %Y").strftime("%Y-%m-01") if period else None
+    return ({field: signed_change(match)} if match else None), month
+
+
+def bls_api_headline(row, payload):
+    """Accept the expected observation month only. The API can lag the release page."""
+    if payload.get("status") != "REQUEST_SUCCEEDED":
+        return None, None
+    [series, *_] = payload.get("Results", {}).get("series") or [{}]
+    if series.get("seriesID") != row.get("bls"):
+        return None, None
+    day = datetime.fromisoformat(row["date"]).date()
+    month = (day.replace(day=1) - timedelta(days=1)).replace(day=1)
+    previous = (month - timedelta(days=1)).replace(day=1)
+    points = {(item.get("year"), item.get("period")): _pct(item.get("value")) for item in series.get("data", [])}
+    value = points.get((str(month.year), f"M{month.month:02d}"))
+    prior = points.get((str(previous.year), f"M{previous.month:02d}"))
+    event = row["id"]
+    if value is None or (event != "unrate" and not prior):
+        return None, None
+    if event != "unrate":
+        value = value - prior if event == "nfp" else round((value / prior - 1) * 100, 1)
+    return {BLS_API_FIELDS[event]: value}, month.isoformat()
+
+
+def fetch_bls_release(row, opener=None):
+    """Prefer the dated headline HTML and fall back to official BLS series data."""
+    from macro_sources import BLS_API, FetchError, http_text
+
+    global _bls_web_blocked_until
+    source_url = BLS_PAGES[row["id"]]
+    stamp = time.monotonic()
+    if opener is not None or stamp >= _bls_web_blocked_until:
+        try:
+            body, _, _ = http_text(source_url, opener=opener, accept="text/html", timeout=8)
+            text = plain_release(body)
+            published, month = bls_publication(text)
+            _, parser, field = parser_for(row["id"])
+            parsed = parser(text) if published == row["date"] else None
+            if parsed and parsed.get(field) is not None:
+                return source_url, parsed, published, month, "BLS"
+        except FetchError as error:
+            if "HTTP 403" in str(error) and opener is None:
+                _bls_web_blocked_until = stamp + 30 * 60
+    event, series = row["id"], str(row.get("bls") or "")
+    if (opener is not None or event not in BLS_API_FIELDS or not re.fullmatch(r"[A-Z0-9]{5,30}", series) or
+            stamp < _bls_api_attempts.get(series, 0)):
+        return source_url, None, None, None, None
+    _bls_api_attempts[series] = stamp + BLS_API_RETRY_SECONDS
+    source_url = f"{BLS_API}{series}"
+    raw, _, _ = http_text(source_url, accept="application/json", timeout=8)
+    parsed, month = bls_api_headline(row, json.loads(raw))
+    return source_url, parsed, row["date"] if parsed else None, month, "BLS Public Data API"
 
 
 def parse_claims_text(text):
@@ -199,6 +302,7 @@ PARSERS = {
     "fomc_decision": ("text", parse_fomc_statement, "mid"),
     "fomc_minutes": ("text", (lambda t: {"released": True} if "minutes of the federal open market committee" in t.lower() else None), "released"),
 }
+BEA_EVENTS = {"gdp", "pce", "core_pce"}
 
 
 def parser_for(event_id):
@@ -207,20 +311,28 @@ def parser_for(event_id):
 
 def fetch_and_parse(row, opener=None, clock=None):
     """Hit the official source for one calendar row and try to parse a headline. Returns a record or None."""
-    from macro_sources import auction_results, http_text, parse_fed_rss, FED_MONETARY_RSS, FetchError
+    from macro_sources import auction_results, http_text, parse_fed_rss, FED_MONETARY_RSS, BEA_RELEASES, bea_release_link
 
     started = clock() if clock else time.perf_counter()
     event_id = row["id"]
     source_url = None
     body = None
     parsed = None
+    published_date, observation_date, release_source = None, None, None
     error = None
     try:
-        if event_id in BLS_PAGES:
-            source_url = BLS_PAGES[event_id]
-            body, _, _ = http_text(source_url, opener=opener, accept="text/html")
-            kind, fn, _field = parser_for(event_id)
-            parsed = fn(body)
+        if event_id in BLS_PAGES and parser_for(event_id):
+            source_url, parsed, published_date, observation_date, release_source = fetch_bls_release(row, opener)
+        elif event_id in BEA_EVENTS:
+            index, _, _ = http_text(BEA_RELEASES, opener=opener, accept="text/html")
+            source_url = bea_release_link(index, event_id, row["date"])
+            if source_url:
+                body, _, _ = http_text(source_url, opener=opener, accept="text/html")
+                text = plain_release(body)
+                published_date = publication_date(text)
+                if published_date == row["date"]:
+                    parsed, observation_date = parse_bea_release(event_id, text)
+                    release_source = "BEA"
         elif event_id == "claims":
             for url in CLAIMS_URLS:
                 source_url = url
@@ -271,6 +383,7 @@ def fetch_and_parse(row, opener=None, clock=None):
     return {
         "ok": True, "eventId": event_id, "key": row.get("key"), "url": source_url,
         "parsed": parsed, "parseMs": elapsed_ms, "fetchedAt": iso_et(now_et()),
+        "publishedDate": published_date, "observationDate": observation_date, "releaseSource": release_source,
     }
 
 
@@ -281,7 +394,7 @@ def _headline(event_id, parsed):
         field = PARSERS[event_id][2]
         if field in parsed:
             return parsed[field]
-    for key in ("value", "mom", "nfp_change", "unrate", "mid", "high_yield", "yoy"):
+    for key in ("value", "mom", "qoq_saar", "nfp_change", "unrate", "mid", "high_yield", "yoy"):
         if key in parsed and parsed[key] is not None:
             return parsed[key]
     return None
@@ -419,6 +532,8 @@ def handle_print(row, fetch_result, opener=None):
         "fetchedAt": fetch_result.get("fetchedAt"), "parseMs": fetch_result.get("parseMs"),
         "url": fetch_result.get("url"), "parsed": parsed, "score": score,
         "bigSurprise": big, "scheduledEt": row.get("datetimeEt"),
+        "publishedDate": fetch_result.get("publishedDate"), "observationDate": fetch_result.get("observationDate"),
+        "releaseSource": fetch_result.get("releaseSource"),
     }
     # Latency from the official time to a parsed number (seconds). Negative means we
     # parsed a number already on the page before the official timestamp (clock skew / early leak / replay).
@@ -438,15 +553,22 @@ def poll_once(asof=None, opener=None, before_sec=DEFAULT_BEFORE_SEC, after_sec=D
     """Poll every due release once. Returns a list of records (prints and misses)."""
     asof = asof or now_et()
     due = due_window(asof=asof, before_sec=before_sec, after_sec=after_sec)
-    results = []
+    ready, results = [], []
     for row in due:
+        if datetime.fromisoformat(row["datetimeEt"]) > asof:
+            continue
         fetched = fetch_and_parse(row, opener=opener, clock=clock)
         if fetched and fetched.get("ok"):
-            results.append(handle_print(row, fetched, opener=opener))
+            if fetched.get("publishedDate"):
+                target = MACRO_DIR / "official" / f"{row['id']}.json"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                snapshot = {**fetched, "scheduledEt": row["datetimeEt"]}
+                write_atomically(target, json.dumps(snapshot, indent=2).encode("utf-8"))
+            ready.append((row, fetched))
         else:
             results.append({"key": row.get("key"), "eventId": row["id"], "ok": False,
                             "error": (fetched or {}).get("error") or "not_yet"})
-    return results
+    return results + [handle_print(row, fetched, opener=opener) for row, fetched in ready]
 
 
 def watch(poll_idle=IDLE_SLEEP, poll_tight=TIGHT_SLEEP, opener=None, once=False,

@@ -207,7 +207,7 @@ def target_weights(spec, close, drivers):
 
 
 # ====================================================================== simulator
-def simulate(close, W, start, end=None, fee=FEE, slip=SLIP, band=0.05, rebalance="daily", initial=INITIAL):
+def simulate(close, W, start, end=None, fee=FEE, slip=SLIP, band=0.05, rebalance="daily", initial=INITIAL, paper_policy=False):
     """Path-dependent long-only simulator with a rebalance band. Returns (equity Series, stats dict)."""
     idx = close.index
     s = idx.searchsorted(pd.Timestamp(start))
@@ -223,21 +223,47 @@ def simulate(close, W, start, end=None, fee=FEE, slip=SLIP, band=0.05, rebalance
     eq = np.empty(e - s)
     traded, fees = 0.0, 0.0
     weekly = rebalance == "weekly"
+    from paper_cash import FORWARD_START, MAX_INVESTED, PROFIT_FRACTION, PROFIT_TRIGGER
+    basis = np.zeros(P.shape[1])
+    locked = np.zeros(P.shape[1], dtype=bool)
+    recent = []
     for j, t in enumerate(range(s, e)):
         if j:
             vals *= 1.0 + R[t]
         total = cash + vals.sum()
         tgt_w = np.where(tradable[t], Wn[t], 0.0)
         cur_w = vals / total if total > 0 else np.zeros_like(vals)
+        use_policy = paper_policy and idx[t] >= pd.Timestamp(FORWARD_START)
+        trim = np.zeros_like(locked)
+        if use_policy:
+            if tgt_w.sum() > MAX_INVESTED:
+                tgt_w *= MAX_INVESTED / tgt_w.sum()
+            trim = (tgt_w > 0) & (vals > 0) & (basis > 0) & ~locked & (P[t] * (1 - c) >= basis * (1 + PROFIT_TRIGGER))
+            tgt_w = np.where(trim, np.minimum(tgt_w, cur_w * (1 - PROFIT_FRACTION)), tgt_w)
+            tgt_w = np.where(locked, np.minimum(tgt_w, cur_w), tgt_w)
         diff = tgt_w - cur_w
         exits = (tgt_w <= 1e-9) & (vals > 0)
         rebal_day = (not weekly) or idx[t].weekday() == 0 or j == 0
-        mask = exits | (rebal_day & (np.abs(diff) > band)) | ((j == 0) & (tgt_w > 0))
+        mask = exits | trim | (rebal_day & (np.abs(diff) > band)) | ((j == 0) & (tgt_w > 0))
         if mask.any():
             dv = np.where(mask, tgt_w * total * (1 - c) - vals, 0.0)
             dv[exits] = -vals[exits]
             dv[np.abs(dv) < MIN_TRADE] = 0.0
             dv[exits] = -vals[exits]
+            if paper_policy:
+                for col in np.flatnonzero((dv != 0) & tradable[t]):
+                    recent.append({"date": idx[t].date().isoformat(), "ticker": close.columns[col],
+                                   "side": "buy" if dv[col] > 0 else "sell", "quantity": abs(float(dv[col] / P[t, col])),
+                                   "price": float(P[t, col]), "fee": abs(float(dv[col])) * c,
+                                   "reason": "Profit trim" if trim[col] else "Signal or rebalance"})
+                buy = dv > 0
+                new_qty = np.divide(dv, P[t], out=np.zeros_like(dv), where=buy & tradable[t])
+                qty = np.divide(vals, P[t], out=np.zeros_like(vals), where=tradable[t])
+                basis = np.where(buy, np.divide(qty * basis + new_qty * P[t] * (1 + c), qty + new_qty,
+                                               out=basis.copy(), where=(qty + new_qty) > 0), basis)
+                locked |= trim & (dv < 0)
+                locked[exits] = False
+                basis[exits] = 0.0
             cost = np.abs(dv).sum() * c
             vals += dv
             cash -= dv.sum() + cost
@@ -246,8 +272,13 @@ def simulate(close, W, start, end=None, fee=FEE, slip=SLIP, band=0.05, rebalance
         eq[j] = cash + vals.sum()
     equity = pd.Series(eq, index=idx[s:e])
     years = max(len(equity) / PPY, 1e-9)
-    return equity, {"turnoverPerYear": traded / max(equity.mean(), 1e-9) / years,
-                    "costPerYear": fees / max(equity.mean(), 1e-9) / years}
+    stats = {"turnoverPerYear": traded / max(equity.mean(), 1e-9) / years,
+             "costPerYear": fees / max(equity.mean(), 1e-9) / years}
+    if paper_policy and len(equity):
+        stats.update(cashBalance=float(cash), recent=recent[-60:][::-1], positions=[
+            {"ticker": close.columns[col], "quantity": float(vals[col] / P[e-1, col]), "last": float(P[e-1, col])}
+            for col in np.flatnonzero((vals > 0) & tradable[e - 1])])
+    return equity, stats
 
 
 def returns_from_equity(equity, initial=INITIAL):

@@ -1,0 +1,31 @@
+.strategy-lab { max-width: 1600px; margin: auto; padding: 28px clamp(14px, 3vw, 46px); color: #e8eff6; }
+.lab-heading { display: flex; align-items: end; justify-content: space-between; gap: 18px; margin-bottom: 22px; }
+.lab-heading h1 { font-size: clamp(2rem, 4.5vw, 3.15rem); letter-spacing: -.045em; margin: 7px 0 2px; }
+.lab-heading p, .lab-caption { color: #a6bac9; margin: 7px 0 0; }
+.lab-grid { display: grid; grid-template-columns: minmax(270px, .85fr) minmax(0, 1.8fr); gap: 16px; align-items: start; }
+.lab-panel { background: #161f28; border: 1px solid #2e414f; border-radius: 14px; padding: 18px; min-width: 0; box-shadow: 0 6px 22px #0002; }
+.lab-panel header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 13px; }
+.lab-panel h2 { font-size: 1.1rem; margin: 0; }
+.lab-panel label { display: grid; gap: 4px; margin-bottom: 10px; font-size: .88rem; color: #bbccd9; }
+.lab-panel fieldset { border: 1px solid #334754; border-radius: 10px; margin: 10px 0; padding: 12px; }
+.lab-panel .lab-toggle { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+.lab-panel input:not([type=checkbox]), .lab-panel select { width: 100%; box-sizing: border-box; padding: 8px 9px; border: 1px solid #374c59; border-radius: 6px; color: #e7f1f7; background: #10171f; font: inherit; }
+.lab-panel header select { width: auto; }
+.lab-fields { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 0 10px; }
+.lab-fields[hidden], .lab-plot[hidden] { display: none; }
+.lab-panel button, .lab-actions button { border-radius: 7px; padding: 8px 12px; }
+.lab-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.lab-actions .lab-primary { background: #8ce5cd; color: #081914; border: 1px solid #8ce5cd; font-weight: 700; }
+.lab-results { min-height: 260px; }
+.lab-results #lab-status { color: #93d9c7; font-size: .85rem; }
+.lab-metrics { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 8px; }
+.lab-metric { border-radius: 9px; background: #101920; padding: 12px; min-width: 0; }
+.lab-metric small { display: block; color: #a6bac9; }
+.lab-metric b { font-size: 1.4rem; }
+.lab-plot { height: 270px; margin: 13px 0 5px; }
+#lab-placement { margin: 10px 0; color: #a6bac9; }
+#lab-runs { overflow-x: auto; }
+#lab-runs table { width: 100%; margin-top: 10px; white-space: nowrap; }
+#lab-runs button[aria-pressed=true] { border-color: #77d3be; color: #99efd8; }
+@media (max-width: 870px) { .lab-grid { grid-template-columns: minmax(0,1fr); } .lab-heading { display: block; } .lab-actions { margin-top: 12px; } }
+@media (max-width: 490px) { .lab-metrics { grid-template-columns: repeat(2,minmax(0,1fr)); } }

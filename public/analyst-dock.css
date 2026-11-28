@@ -97,6 +97,11 @@
 #tm-console .tmc-body button { max-width: 100%; font-size: .92em; line-height: 1.35; white-space: normal; overflow-wrap: anywhere; }
 #tm-console .tmc-body details { margin: 2px 0; color: #bbb; }
 #tm-console .tmc-body summary { cursor: pointer; color: var(--c); }
+#tm-console .tmc-tool-logs { margin-block: 6px; }
+#tm-console .tmc-tool-log { margin-inline-start: 12px; min-width: 0; }
+#tm-console .tmc-tool-log summary span { color: #a5a5a5; font-size: .88em; }
+#tm-console .tmc-body .tmc-tool-output { padding: 6px; max-height: 15em; overflow: auto; overflow-wrap: anywhere;
+  border: 1px solid var(--tmc-border); background: #111; color: #e6e6e6; }
 #tm-console .tmc-meta { color: #aaa; margin-bottom: 3px; }
 #tm-console .tmc-b { border: 1px solid #666; padding: 0 4px; }
 #tm-console .tmc-b.fb { border-color: #a66; }

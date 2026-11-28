@@ -41,6 +41,14 @@ button:disabled, select:disabled { opacity: .47; cursor: default; }
 .tabs a:hover { color: #edf4f7; }
 .tabs a[aria-current] { color: var(--mint); border-color: var(--mint); }
 .page-heading { margin: 1.75rem 0 1.4rem; }
+.overview-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.overview-card { display: flex; flex-direction: column; padding: clamp(1rem, 2vw, 1.65rem); gap: .55rem; }
+.overview-card:hover { border-color: var(--mint); background: #192832; }
+.overview-card span { color: var(--mint); font-size: .9rem; margin-top: .4rem; }
+.overview-feature { background: #172a2c; border-color: #345a52; }
+.overview-links { display: flex; flex-wrap: wrap; margin: 1.25rem 0; gap: .85rem 1.3rem; color: var(--muted); }
+.overview-links a:hover { text-decoration: underline; color: var(--mint); }
+@media (max-width: 620px) { .overview-grid { grid-template-columns: 1fr; } }
 h1 { font-size: clamp(1.9rem, 4vw, 2.55rem); letter-spacing: -.045em; line-height: 1.14; margin: 0 0 .45rem; }
 h2 { font-size: 1.2rem; letter-spacing: -.015em; margin: 0; }
 p { margin: 0; color: var(--muted); line-height: 1.5; }

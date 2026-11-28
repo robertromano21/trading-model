@@ -29,6 +29,7 @@ import pandas as pd
 from costs import CostModel
 from fetch_and_model import DATA_DIR, write_atomically
 from market_data import load_panel
+from paper_cash import FORWARD_START, MAX_INVESTED, PROFIT_TRIGGER, deployment, profit_size
 from portfolio_sim import DECISION_COLUMNS, simulate
 from risk import CircuitBreaker
 from regime_hmm import write_regime_state
@@ -232,13 +233,18 @@ class PaperTrader:
         return notional
 
     # ---------------------------------------------------------------- one session
+    def _profit_booked(self, ticker, entry_date):
+        return self.db.execute("""SELECT 1 FROM decision_log WHERE account=? AND ticker=? AND reason='profit_take'
+            AND fill_date>=? AND status='filled' LIMIT 1""", (self.account, ticker, entry_date)).fetchone()
+
     def process_session(self, run_id, day, weights, stops, breaker):
         s = self.settings
         i = self.row[day]
         date = str(day.date())
         # 1. Fill pending next-open orders decided before today.
         pending = self.db.execute("""SELECT * FROM orders WHERE account=? AND status='pending' AND decision_date < ?
-                                     ORDER BY order_id""", (self.account, date)).fetchall()
+                                     ORDER BY CASE WHEN ? AND side='sell' THEN 0 ELSE 1 END, order_id""",
+                                  (self.account, date, date >= FORWARD_START)).fetchall()
         for order in pending:
             ticker = order["ticker"]
             price = self._price(self.panel.open, day, ticker)
@@ -252,10 +258,26 @@ class PaperTrader:
             if order["side"] == "sell":
                 held = self._positions().get(ticker, {}).get("shares", 0.0)
                 shares = -min(order["shares"], held)
-                if shares == 0:
-                    self.db.execute("UPDATE orders SET status='cancelled', status_date=? WHERE order_id=?",
-                                    (date, order["order_id"]))
-                    continue
+            elif date >= FORWARD_START:
+                positions = self._positions()
+                cash = self._cash()
+                marked = cash
+                for symbol, position in positions.items():
+                    opening = self._price(self.panel.open, day, symbol)
+                    if not math.isfinite(opening):
+                        opening = position["last_price"] or position["avg_cost"]
+                    marked += position["shares"] * opening
+                budget = deployment(cash, marked)
+                ref_day = self.dates[max(i - 1, 0)]
+                bps = self.cost_model.cost_bps(shares * price, self._price(self.adv, ref_day, ticker),
+                                               self._price(self.daily_vol, ref_day, ticker), "buy", price)
+                shares = min(shares, budget / (price * (1 + bps / 1e4)))
+                if s["whole_shares"]:
+                    shares = math.floor(shares)
+            if shares == 0:
+                self.db.execute("UPDATE orders SET status='cancelled', status_date=? WHERE order_id=?",
+                                (date, order["order_id"]))
+                continue
             self._trade(run_id, day, ticker, shares, price, order["reason"], order["order_id"], order["ref_price"],
                         order["decision_date"], order["sleeve"], order["target_weight"], order["current_weight"])
             self.db.execute("UPDATE orders SET status='filled', status_date=? WHERE order_id=?", (date, order["order_id"]))
@@ -288,6 +310,12 @@ class PaperTrader:
                                    reason="corporate_action", ref_price=before, shares=0.0, notional=adjustment,
                                    cost_bps=0.0, status="booked")
             close = self._price(self.panel.close, day, ticker)
+            if date >= FORWARD_START and p["entry_date"] < date and not self._profit_booked(ticker, p["entry_date"]):
+                high = self._price(self.panel.high, day, ticker)
+                trim = profit_size(p["shares"], high, p["avg_cost"], whole=s["whole_shares"])
+                if trim and trim < p["shares"]:
+                    limit = p["avg_cost"] * (1 + PROFIT_TRIGGER)
+                    self._trade(run_id, day, ticker, -trim, limit, "profit_take", ref_price=limit)
             if math.isfinite(close):
                 self.db.execute("""UPDATE positions SET last_price=?, last_price_date=?, stale_sessions=0
                                    WHERE account=? AND ticker=?""", (close, date, self.account, ticker))
@@ -380,6 +408,9 @@ class PaperTrader:
     def _make_orders(self, run_id, day, target, equity, breaker):
         s = self.settings
         date = str(day.date())
+        use_policy = date >= FORWARD_START
+        if use_policy and target.abs().sum() > MAX_INVESTED:
+            target = target * (MAX_INVESTED / target.abs().sum())
         positions = self._positions()
         names = sorted(set(positions) | set(target.index))
         planned = []
@@ -390,6 +421,18 @@ class PaperTrader:
                 continue
             current = positions.get(ticker, {}).get("shares", 0.0)
             current_weight = current * price / equity if equity else 0.0
+            trim = 0
+            if use_policy and current > 0 and weight > 0:
+                position = positions[ticker]
+                booked = self.db.execute("""SELECT 1 FROM orders WHERE account=? AND ticker=? AND reason='profit_take'
+                    AND decision_date>=? AND status IN ('pending','filled') LIMIT 1""",
+                    (self.account, ticker, position["entry_date"])).fetchone()
+                if booked or self._profit_booked(ticker, position["entry_date"]):
+                    weight = min(weight, current_weight)
+                else:
+                    trim = profit_size(current, price, position["avg_cost"], whole=s["whole_shares"])
+                    if trim:
+                        weight = min(weight, (current - trim) * price / equity)
             desired = weight * equity / price
             if s["whole_shares"]:
                 desired = math.floor(desired)
@@ -399,20 +442,20 @@ class PaperTrader:
                                    ref_price=price, shares=0.0, status="skipped")
                     continue
             delta = desired - current
-            if abs(delta) < 1e-9 or (abs(weight - current_weight) < s["min_trade_weight"] and not (weight == 0 and current)):
+            if abs(delta) < 1e-9 or (abs(weight - current_weight) < s["min_trade_weight"] and not trim and not (weight == 0 and current)):
                 continue
-            if abs(delta) * price < s.get("min_order_value", 0.0) and not (weight == 0 and current):
+            if abs(delta) * price < s.get("min_order_value", 0.0) and not trim and not (weight == 0 and current):
                 if weight and not current:
                     self._decision(run_id, decision_date=day, ticker=ticker, sleeve=self._sleeve(day, ticker),
                                    action="buy", reason="below_min_order", target_weight=weight,
                                    current_weight=current_weight, ref_price=price, shares=delta, status="skipped")
                 continue
-            planned.append((ticker, weight, current_weight, price, delta))
+            planned.append((ticker, weight, current_weight, price, delta, trim))
         # Independent hard guard on the strategy's intended book (the strategy already applies these caps).
         target_gross = float(target.abs().sum())
         book_breach = target_gross > s["max_gross"] + 0.01 or int(target.ne(0).sum()) > s["max_positions"]
-        for ticker, weight, current_weight, price, delta in planned:
-            reason = "exit" if weight == 0 else ("entry" if current_weight == 0 else "rebalance")
+        for ticker, weight, current_weight, price, delta, trim in planned:
+            reason = "profit_take" if trim and delta < 0 else "exit" if weight == 0 else ("entry" if current_weight == 0 else "rebalance")
             status = "pending"
             verdict = self._verdicts.get(ticker) if delta > 0 else None
             if verdict is not None:

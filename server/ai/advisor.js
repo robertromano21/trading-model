@@ -10,6 +10,7 @@ import { ANSWER_TASK, VERDICT_TASK, systemPrompt, toolTask } from "./prompts.js"
 import { renderMaster } from "./strategyCard.js";
 import { MAX_CALLS_PER_STEP } from "./tools.js";
 import { buildContext, researchFallbackText } from "./context.js";
+import { interpreterEvidence } from "./code-interpreter.js";
 import { computeFeatures, diversification, loadHmmRegime, marketRegime, paperBook } from "./features.js";
 import { converse } from "./runtime.js";
 import { annotateFinancials, applyDilutionToVerdict } from "./dilution.js";
@@ -395,20 +396,22 @@ export function createAdvisor({ dataDir, models, store, sources, prices, memory 
   // ---- tool loop: the model picks tools via the Retort enums (analystToolStep), the server runs them, results are fed
   // back as [TOOL_RESULTS]; bounded by steps, calls per step and a wall-clock budget. Any model or tool failure ends
   // the loop and the answer is produced with whatever evidence exists (never an exception to the caller).
-  async function toolLoop({ sys, context, question, modelId }) {
+  async function toolLoop({ sys, context, question, modelId, interpreterInput, scope }) {
     const runs = [], seen = new Set(), steps = [];
     if (!tools || maxToolSteps === 0 || !canCallModel(modelId)) return { runs, steps };
-    const deadline = Date.now() + toolBudgetMs;
-    for (let step = 1; step <= maxToolSteps && Date.now() < deadline; step++) {
+    const limit = Math.min(maxToolSteps, scope ? 2 : maxToolSteps);
+    const deadline = Date.now() + Math.min(toolBudgetMs, scope ? 95_000 : toolBudgetMs);
+    const catalog = tools.catalog(scope?.tools);
+    for (let step = 1; step <= limit && Date.now() < deadline; step++) {
       let result;
       try {
         result = await converse(($) => {
           $.system`${sys}`;
           $.user`${context}`;
           if (runs.length) $.user`${toolResultsBlock(runs)}`;
-          $.user`${toolTask({ catalog: tools.catalog(), stepsLeft: maxToolSteps - step + 1, maxCalls: MAX_CALLS_PER_STEP })}\nToday (US Eastern): ${easternDate()}.\nQuestion: ${question}`;
+          $.user`${toolTask({ catalog, stepsLeft: limit - step + 1, maxCalls: MAX_CALLS_PER_STEP })}\nToday (US Eastern): ${easternDate()}.\nQuestion: ${question}`;
         }, { models, modelId, name: "analystToolStep", description: "Choose server-side tools to run before answering, or ANSWER.",
-          parameters: TOOL_STEP, temperature: 0.1, fetchImpl, sleep, log: (e) => log("ai-model", e) });
+          parameters: TOOL_STEP, temperature: 0.1, timeoutMs: scope ? 20_000 : undefined, fetchImpl, sleep, log: (e) => log("ai-model", e) });
       } catch (error) {
         steps.push({ step, status: "failed", error: `${error.code || ""} ${error.message}`.trim() });
         store.log({ kind: "tool-step", model: modelId || models.current().id, status: "failed", input: { question, step }, error: `${error.code || ""} ${error.message}` });
@@ -419,13 +422,20 @@ export function createAdvisor({ dataDir, models, store, sources, prices, memory 
       steps.push({ step, decision: value.decision, reasoning: value.reasoning, calls: value.calls.length });
       if (value.decision !== "CALL_TOOLS" || !value.calls.length) break;
       const fresh = [];
-      for (const call of value.calls.slice(0, MAX_CALLS_PER_STEP)) {
-        const key = JSON.stringify([call.tool, call.method, call.family, [...call.tickers].sort(), call.start, call.end, call.horizonDays, call.options, call.query]);
+      for (const planned of value.calls.slice(0, MAX_CALLS_PER_STEP)) {
+        if (scope && !scope.tools.includes(planned.tool)) continue;
+        const call = scope && !["CALCULATOR", "CODE_INTERPRETER", "SAVED_FORMULAS"].includes(planned.tool)
+          ? { ...planned, end: planned.end && planned.end < scope.cutoff ? planned.end : scope.cutoff } : planned;
+        const key = call.tool === "CODE_INTERPRETER" ? call.tool
+          : JSON.stringify([call.tool, call.method, call.family, [...call.tickers].sort(), call.start, call.end, call.horizonDays, call.options, call.query]);
         if (!seen.has(key)) { seen.add(key); fresh.push(call); }
       }
       if (!fresh.length) break;                       // only repeats: nothing new to learn
       const perResult = Math.max(1200, Math.floor(16000 / Math.max(1, runs.length + fresh.length)));
-      for (const call of fresh) runs.push({ step, purpose: call.purpose, ...(await tools.execute(call, { deadline, promptChars: perResult })) });
+      for (const call of [...fresh.filter((r) => r.tool !== "CODE_INTERPRETER"), ...fresh.filter((r) => r.tool === "CODE_INTERPRETER")]) {
+        runs.push({ step, purpose: call.purpose, ...(await tools.execute(call, { deadline, promptChars: perResult, modelId, historicalDraft: Boolean(scope),
+          ...(call.tool === "CODE_INTERPRETER" ? { interpreterInput, interpreterMetrics: interpreterEvidence(runs) } : {}) })) });
+      }
     }
     return { runs, steps };
   }
@@ -434,11 +444,23 @@ export function createAdvisor({ dataDir, models, store, sources, prices, memory 
       `#${i + 1} ${r.tool}${r.method && r.method !== "DEFAULT" ? "/" + r.method : ""}${r.family ? " " + r.family : ""} ${JSON.stringify(r.args)}` +
       `${r.purpose ? ` — ${r.purpose}` : ""}\n${r.ok ? "OK" : "FAILED"} (${r.ms} ms${r.cached ? ", cached" : ""}): ${r.summary}`).join("\n\n");
   }
+  const summarizeRuns = (runs) => runs.map((r) => ({ tool: r.tool, method: r.method, family: r.family, args: r.args, ok: r.ok, ms: r.ms, cached: r.cached,
+    runtime: r.runtime, op: r.op, logId: r.logId, error: r.ok ? undefined : r.error, summary: r.summary }));
 
-  async function ask(question, tickers, { modelId, refresh = false, useTools = true, conversation } = {}) {
+  async function studyStrategy({ question, context, cutoff, reservePercent, modelId }) {
+    const scope = { cutoff, tools: ["CALCULATOR", "CALCULUS", "STATS", "ECONOMETRICS", "VOL_FORECAST", "INDICATORS",
+      "RISK", "SIZING", "PORTFOLIO_OPT", "RUN_BACKTEST", "SAVED_FORMULAS", "CODE_INTERPRETER"] };
+    const sys = "You are the Strategy lab analyst planning a long-only stock or ETF paper backtest. Use the draft and saved runs as data. For a new or vague strategy, choose a relevant check on the draft assets or the user's stated symbols to help form a concrete first test. Use portfolio optimization to obtain an aggregate covariance matrix for weight comparisons. For custom math, weights or sensitivity use Code Interpreter when available and send it relevant results from local tools. For follow-ups where the existing evidence is enough, answer without redundant tools. Only plan pre-holdout research. Coding and formula prototypes do not change the strategy engine.";
+    const interpreterInput = `${question}\nStrategy lab policy for illustrative portfolios: long-only, total weights including cash equal 100%, cash at least ${reservePercent}% for this draft. Compare choices within those limits. If covariance estimates are provided, use them to calculate risk. Describe comparisons using assumptions you chose as illustrative, and as historical risk estimates when computed from historical covariance.`;
+    const { runs } = await toolLoop({ sys, context, question, modelId, interpreterInput, scope });
+    return { toolEvidence: runs.length ? toolResultsBlock(runs) : "", tools: summarizeRuns(runs) };
+  }
+
+  async function ask(question, tickers, { modelId, refresh = false, useTools = true, conversation, modelEvidence, interpreterInput = question } = {}) {
     const names = (tickers || []).map((t) => String(t).toUpperCase()).filter(Boolean).slice(0, 4);
     const list = names.length ? await Promise.all(names.map((t) => research(t, { refresh }))) : [];
     let context = buildContext(list, { regime: regime(), book: list[0]?.book || paperBook(dataDir), dataDir, question });
+    if (modelEvidence) context += "\n\n[SELECTED_PAPER_MODEL] Read-only research evidence.\n" + modelEvidence;
     const prior = names.length ? store.latestVerdicts(names).filter((v) => v.source === "LLM")
       .map((v) => `[PRIOR_VERDICT] ${v.ticker} ${v.createdAt}: ${v.flag}/${v.conviction}, action ${v.action}, band ${v.entryLow}-${v.entryHigh}, stop ${v.stop}. ${v.summary}`) : [];
     if (prior.length) context += "\n\n" + prior.join("\n");
@@ -446,9 +468,8 @@ export function createAdvisor({ dataDir, models, store, sources, prices, memory 
     if (memoryText) context += "\n\n" + memoryText;
     if (conversation) context += "\n\n" + conversation;
     const sys = await system();
-    const { runs, steps } = useTools ? await toolLoop({ sys, context, question, modelId }) : { runs: [], steps: [] };
-    const toolSummary = runs.map((r) => ({ tool: r.tool, method: r.method, family: r.family, args: r.args, ok: r.ok, ms: r.ms, cached: r.cached,
-      purpose: r.purpose, error: r.ok ? undefined : r.error, summary: r.summary }));
+    const { runs, steps } = useTools ? await toolLoop({ sys, context, question, modelId, interpreterInput }) : { runs: [], steps: [] };
+    const toolSummary = summarizeRuns(runs);
     const dataAsOf = list.map((r) => ({ ticker: r.ticker, lastBar: r.features?.lastBarDate, price: r.features?.priceAsOf, news: r.news?.fetchedAt, gaps: r.gaps }));
     try {
       const result = await converse(($) => {
@@ -466,7 +487,11 @@ export function createAdvisor({ dataDir, models, store, sources, prices, memory 
         systemChars: sys.length, tools: toolSummary, toolSteps: steps, dataAsOf };
     } catch (error) {
       store.log({ kind: "ask", model: modelId || models.current().id, status: "fallback", input: { question, tickers: names }, error: `${error.code || ""} ${error.message}`, attempts: error.attempts });
-      const toolText = runs.length ? "\n\n### Tool results\n" + runs.map((r) => `- ${r.tool}${r.method !== "DEFAULT" ? "/" + r.method : ""}: ${r.ok ? r.summary.slice(0, 600) : "failed — " + r.error?.message}`).join("\n") : "";
+      const toolText = runs.length ? "\n\n### How I checked\n" + runs.map((r) => {
+        if (r.tool === "CALCULATOR" && r.ok) return `- Evaluating \`${r.result.expression}\` gives ${r.result.value}.`;
+        const method = [r.tool, r.method === "DEFAULT" ? "" : r.method].filter(Boolean).join(" / ");
+        return `- ${method}: ${r.ok ? r.summary.slice(0, 600) : "the check failed. " + r.error?.message}`;
+      }).join("\n") : "";
       return { source: "FALLBACK", model: null, tickers: names, answer: fallbackAnswer(list, `${error.code || "ERROR"}: ${error.message}`, question) + toolText,
         stance: "YELLOW", conviction: "LOW", keyPoints: [], levels: [], citations: [], followUps: [], error: error.message,
         tools: toolSummary, toolSteps: steps, dataAsOf };
@@ -479,5 +504,5 @@ export function createAdvisor({ dataDir, models, store, sources, prices, memory 
     return tools.execute({ tool: "STATS", method: "DEFAULT", family: "NONE", tickers: [], start: "", end: "", horizonDays: null, options: [], query: "", purpose: "direct", ...call }, options);
   }
 
-  return { research, verdict, flagTargets, exportAdvisory, decision, decisionSync, ask, runTool, system, targets, regime, advisoryPath, memory };
+  return { research, verdict, flagTargets, exportAdvisory, decision, decisionSync, ask, runTool, studyStrategy, system, targets, regime, advisoryPath, memory };
 }

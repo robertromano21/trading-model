@@ -4,6 +4,7 @@ import { readFileSync, statSync, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { cryptoBlock, isCryptoQuestion } from "./crypto.js";
+import { macroCalculus } from "./calculus.js";
 const massiveDir = (dataDir) => dataDir || process.env.PRICES_DATA_DIR || fileURLToPath(new URL("../../Massive", import.meta.url));
 const readJsonSafe = (path) => { try { return JSON.parse(readFileSync(path, "utf8")); } catch { return null; } };
 const pct = (x, d = 1) => (x == null ? "n/a" : (x * 100).toFixed(d) + "%");
@@ -24,6 +25,25 @@ export function priceBlock(t, f) {
     `Range: 52w high ${num(f.high252)} (${pct(f.fromHigh252)} from it), 52w low ${num(f.low252)}; max drawdown 1y ${pct(f.maxDrawdown252)}. Donchian20 ${f.donchian20 ? num(f.donchian20.low) + "-" + num(f.donchian20.high) : "n/a"}, Donchian55 ${f.donchian55 ? num(f.donchian55.low) + "-" + num(f.donchian55.high) : "n/a"}.`,
     `Momentum signs: TSMOM50 ${f.tsmom50}, TSMOM100 ${f.tsmom100}; relative strength vs SPY 60d ${pct(f.rs60VsSpy)}, 120d ${pct(f.rs120VsSpy)}; beta ${num(f.beta120)}, corr ${num(f.corrSpy120)}.`,
     `Liquidity / gap risk: 20d avg dollar volume ${big(f.dollarVolume20)}, last volume vs 20d avg ${num(f.volumeRatio)}x; overnight gaps > 3 sd in last year: ${f.bigGaps252}, worst gap ${pct(f.worstGap252)}.`].join("\n");
+}
+
+function priceCalculusBlock(ticker, stats) {
+  if (!stats) return null;
+  return `[PRICE_CALCULUS] ${ticker}, completed bars through ${stats.asOf}. 50-session log momentum ${pct(stats.momentum50, 2)}. `
+    + `20-session log return ${pct(stats.velocity20, 2)}. Change versus the previous 20 sessions ${pct(stats.acceleration20, 2)}. `
+    + `20-session trapezoidal average of the gap to the 50-session moving average ${pct(stats.meanTrendGap20, 2)}. These are descriptive features.`;
+}
+
+const CALCULUS_QUESTION = /\b(calculus|accelerat\w*|derivative|integrat\w*|area under|velocity)\b/i;
+function macroCalculusBlock(dataDir) {
+  const report = macroCalculus(massiveDir(dataDir));
+  if (!report) return null;
+  const dollar = report.series[0];
+  return `[MACRO_CALCULUS] ${report.passed} of ${report.tested} macro indicators passed the adjusted walk-forward screen.`
+    + (dollar ? ` Broad dollar (${dollar.symbol}), ${dollar.horizon} business-day horizon and ${dollar.observations} tests through ${dollar.asOf}. `
+      + `Normalized RMSE flat ${num(dollar.score.flat.rmse, 3)}, momentum ${num(dollar.score.momentum.rmse, 3)}, `
+      + `calculus ${num(dollar.score.calculus.rmse, 3)}, calculus with peers ${num(dollar.score.withPeers.rmse, 3)}.` : "")
+    + " Use CALCULUS for exact series and the saved price study comparisons.";
 }
 
 export function quoteBlock(t, q, fetchedAt) {
@@ -279,6 +299,7 @@ export function nowcastBlock(dataDir, maxChars = 900) {
 }
 
 const RESEARCH_TOPICS = [
+  { id: "calculus", re: CALCULUS_QUESTION, load: macroCalculusBlock },
   { id: "regime_allocation", re: /\b(over-?extension|overextended|allocation|hedge|state[- ]dependent|stretch|vol(?:atility)?[- ]target)\b/i, load: allocationBlock },
   { id: "black_swan", re: /\b(black[- ]swan|geopolit|shock|war|sanction|invasion|crisis)\b/i, load: blackSwanContextBlock },
   { id: "macro_nowcast", re: /\b(nowcast|economy|economic|recession|gdp|cpi|inflation|pce|payrolls?|jobs report|unemployment|macro)\b/i, load: nowcastBlock },
@@ -305,6 +326,7 @@ export function buildContext(researchList, { budgetChars = Number(process.env.TR
   const root = massiveDir(dataDir);
   const reserved = Math.min(8000, Math.max(1200, Math.floor(budgetChars * 0.35)));
   const globals = fitBlocks([
+    CALCULUS_QUESTION.test(question) ? macroCalculusBlock(dataDir) : null,
     isCryptoQuestion(question) ? cryptoBlock(dataDir) : null,   // crypto questions: market + paper accounts first
     dollarStudyBlock(dataDir),
     regimeBlock(regime),
@@ -322,6 +344,7 @@ export function buildContext(researchList, { budgetChars = Number(process.env.TR
   const blocks = globals ? [globals] : [];
   for (const r of list) {
     const fixed = [priceBlock(r.ticker, r.features), quoteBlock(r.ticker, r.quote?.value, r.quote?.fetchedAt),
+      priceCalculusBlock(r.ticker, r.features?.calculus),
       financialBlock(r.ticker, r.financials?.value, r.financials?.fetchedAt), detailsBlock(r.ticker, r.details?.value),
       eventsBlock(r.ticker, r.dividends?.value, r.splits?.value), bookBlock(book, r.diversification),
       r.gaps.length ? `[DATA_GAPS] ${r.ticker}: ${r.gaps.join("; ")}` : null].filter(Boolean).join("\n");

@@ -200,7 +200,7 @@ def run(fetch=False):
     for a in accts:
         W = cr.target_weights(a["spec"], close, drivers)
         eq, st = cr.simulate(close, W, FORWARD_START, fee=cr.FEE, slip=cr.SLIP, band=a["spec"].get("band", 0.05),
-                             rebalance=a["spec"].get("rebalance", "daily"))
+                             rebalance=a["spec"].get("rebalance", "daily"), paper_policy=True)
         equities[a["id"]] = eq
         last_w = W.iloc[-1]
         rid = design.get(cr._key({k: v for k, v in a["spec"].items()}))
@@ -217,6 +217,7 @@ def run(fetch=False):
                       "sharpe": cr.sharpe(rets) if len(rets) >= 20 else None,
                       "targetWeights": {c: round(float(w), 4) for c, w in last_w.items() if w > 1e-4},
                       "cash": round(float(max(0.0, 1 - last_w.sum())), 4), "feesPaidPctPerYear": st["costPerYear"],
+                      "cashBalance": st.get("cashBalance"), "positions": st.get("positions"), "recent": st.get("recent"),
                       "preHoldoutBacktest": pre})
     table.extend(_short_accounts())
     eq_frame = pd.DataFrame(equities)

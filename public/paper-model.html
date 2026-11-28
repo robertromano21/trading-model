@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Paper model · Trading Model</title>
+  <link rel="stylesheet" href="/paper2.css">
+  <link rel="stylesheet" href="/paper-model.css">
+  <script src="/nav.js"></script>
+  <script src="/assets/chart.umd.js" defer></script>
+  <script type="module" src="/paper-model.js"></script>
+</head>
+<body>
+  <main class="model-sheet">
+    <a href="/paper2.html#model-leaderboard">← Paper trading leaderboard</a>
+    <header class="model-head">
+      <p class="muted" id="model-meta"></p>
+      <h1 id="model-name">Loading paper model…</h1>
+      <div class="cards" id="model-metrics"></div>
+    </header>
+    <p id="model-refresh-error" class="error" role="status"></p>
+    <p id="model-error" class="error" role="status"></p>
+    <div class="model-grid" hidden>
+      <div class="model-main">
+        <section class="model-box"><h2>Current positions</h2><p id="model-cash" class="muted"></p><div id="model-positions" class="model-scroll"></div></section>
+        <section class="model-box"><h2>Trading history</h2><p id="model-trade-summary" class="muted"></p><div id="model-trades" class="model-scroll"></div></section>
+        <section class="model-box"><h2>Strategy rules</h2><ul id="model-rules"></ul></section>
+        <section class="model-box">
+          <h2>Backtests and forward results</h2>
+          <div id="model-periods" class="model-scroll"></div>
+          <div id="model-chart-controls" hidden>
+            <label>Chart series <select id="model-series"></select></label>
+            <div class="model-chart"><canvas id="model-chart" aria-label="Paper model equity history" role="img"></canvas></div>
+          </div>
+        </section>
+        <section id="model-facts-section" class="model-box" hidden><h2>Targets and decisions</h2><div id="model-facts" class="model-scroll"></div><div id="model-activity" class="model-scroll"></div></section>
+      </div>
+      <aside>
+        <section class="model-box"><h2>Analyst review</h2><div id="model-brief"></div></section>
+        <section class="model-box"><h2>Research and CSV downloads</h2><ul id="model-downloads"></ul><dl id="model-evidence"></dl></section>
+        <section class="model-box"><h2>Configuration</h2><pre id="model-config"></pre></section>
+      </aside>
+    </div>
+  </main>
+</body>
+</html>

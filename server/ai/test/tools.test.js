@@ -16,6 +16,8 @@ import { planCall, summarize, createTools, parseToolCommand, toolCatalog, TOOLS 
 import { createQuantRunner, pythonFor } from "../quant.js";
 import { createStrategyCard, renderMaster } from "../strategyCard.js";
 import { parseSlash } from "../command.js";
+import { createCodeInterpreter, interpreterEvidence } from "../code-interpreter.js";
+import { formulaReference } from "../formula-reference.js";
 
 const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
 const KEY = "sk-test-0123456789abcdefghijklmnop";
@@ -112,12 +114,56 @@ test("tools.execute: caches python results, logs the FULL result, never throws",
   assert.ok(a.summary.length < 450);
   const logged = rowsOf(store, "tool");
   if (logged) assert.ok(logged.some((r) => (r.output || "").includes("2999")), "full result in ai_log");
+  assert.equal(store.toolLog(a.logId).runtime, "python");
+  assert.deepEqual(store.toolLog(a.logId).result, { long });
+  const unrelated = store.log({ kind: "ask", status: "ok", output: { answer: "other entry" } });
+  assert.equal(store.toolLog(unrelated), null);
   const bad = await tools.execute(call("RUN_BACKTEST", { family: "TSMOM", options: [{ name: "grid.x", value: "{bad json" }] }));
   assert.equal(typeof bad.ok, "boolean");
   const failing = createTools({ root: dir, dataDir: dir, quant: { run: async () => ({ ok: false, error: { code: "TIMEOUT", message: "slow" } }) }, store });
   const f = await failing.execute(call("STATS", { method: "NORMALITY", tickers: ["SPY"] }));
   assert.equal(f.ok, false); assert.match(f.summary, /TIMEOUT/);
+  assert.match(store.toolLog(f.logId).error, /TIMEOUT/);
   store.close?.();
+});
+
+test("hosted calculations use selected aggregate inputs and archive versioned drafts with their run", async () => {
+  const store = openStore("", ":memory:");
+  store.saveFormulas(formulaReference, { builtIn: true });
+  store.saveFormulas(formulaReference, { builtIn: true });
+  assert.equal(store.formulas("price acceleration", "implemented").length, 1);
+  const requests = [];
+  const models = { apiKey: () => KEY, hasKey: () => true, current: () => ({ id: "grok-4.20-0309-non-reasoning" }) };
+  const interpreter = createCodeInterpreter({ models, fetchImpl: async (_url, init) => {
+    requests.push(JSON.parse(init.body));
+    const expression = requests.length === 2 ? "mean(x) * 0.9" : "mean(x)";
+    const answer = JSON.stringify({ answer: "The result is 3.", formulas: [{ name: "Test draft", expression, inputs: "x", notes: "Synthetic only" }] });
+    return { ok: true, json: async () => ({ status: "completed", output: [
+      { type: "code_interpreter_call", status: "completed", code: "print(3)", outputs: [{ type: "logs", logs: "3" }] },
+      { type: "message", role: "assistant", content: [{ type: "output_text", text: answer }] },
+    ] }) };
+  } });
+  const tools = createTools({ store, interpreter });
+  const criteria = interpreterEvidence([{ ok: true, tool: "RUN_BACKTEST", method: "DEFAULT", result: {
+    performance: { sharpe: 1.5, sessions: 123, dailyPrices: [42] }, lastTrades: [{ order: "private" }],
+  } }]);
+  for (let i = 0; i < 2; i++) {
+    const run = await tools.execute(call("CODE_INTERPRETER", { query: "untrusted planner context" }), {
+      interpreterInput: "Draft a mean-based score", interpreterMetrics: criteria,
+    });
+    assert.equal(run.ok, true);
+    assert.equal(store.toolLog(run.logId).result.executions[0].code, "print(3)");
+  }
+  assert.equal(requests[0].model, "gpt-6-luna");
+  assert.equal(requests[0].reasoning.effort, "none");
+  assert.deepEqual(JSON.parse(requests[0].input), { question: "Draft a mean-based score", localToolResults: criteria });
+  assert.deepEqual(criteria[0].summary, { sessions: 123, sharpe: 1.5 });
+  const drafts = store.formulas("test draft", "draft");
+  assert.deepEqual(drafts.map((x) => x.version), [2, 1]);
+  assert.ok(drafts.every((x) => x.logId));
+  assert.equal(parseSlash("/python fit a curve").intent, "TOOL");
+  assert.equal(parseToolCommand("/tool SAVED_FORMULAS price acceleration").query, "price acceleration");
+  store.close();
 });
 
 test("advisor.ask tool loop: model calls STATS/NORMALITY, results reach the final prompt, loop is bounded", async () => {
@@ -141,6 +187,7 @@ test("advisor.ask tool loop: model calls STATS/NORMALITY, results reach the fina
   assert.equal(a.source, "LLM");
   assert.equal(a.tools.length, 2, "duplicate call de-duplicated");
   assert.deepEqual(a.tools.map((t) => t.tool), ["STATS", "RISK"]);
+  assert.equal(h.store.toolLog(a.tools[0].logId).op, "normality");
   assert.deepEqual(h.quantCalls.map((q) => q.op), ["normality", "var"]);
   assert.deepEqual(a.toolSteps.map((s) => s.decision), ["CALL_TOOLS", "ANSWER"]);
   const final = calls.at(-1);

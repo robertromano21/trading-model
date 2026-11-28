@@ -34,10 +34,12 @@ export function dayBefore(date) {
 const etNow = (now) => new Date(now).toLocaleString("sv-SE", { timeZone: "America/New_York" });
 
 export function createExperiments({ dataDir, quant = null, priceOf = async () => null, memory = null, log = () => {},
+  ranked = () => [], suggestWizard = null,
   env = process.env, now = () => Date.now() } = {}) {
   const dir = join(dataDir, "Research", "experiments");
   const file = join(dir, "accounts.json");
   const registry = join(dir, "trial_registry.jsonl");
+  const wizardFile = join(dir, "wizard-runs.json");
   const cap = Math.max(1, Number(env.TM_MAX_USER_ACCOUNTS) || 200);
   let backtestSlots = Math.max(1, Number(env.TM_MAX_EXPERIMENT_BACKTESTS) || 2);
   const waiting = [];
@@ -116,16 +118,106 @@ export function createExperiments({ dataDir, quant = null, priceOf = async () =>
 
   async function baselineFor(a) {
     if (!quant || a.strategy === "manual") return null;
-    const end = dayBefore(holdoutStartOf(dataDir));
+    const end = a.end || dayBefore(holdoutStartOf(dataDir));
+    const warmup = a.start ? new Date(Date.parse(a.start) - 850 * 86400000).toISOString().slice(0, 10) : null;
     await slot();
     try {
-      const out = await quant.run("backtest", { family: a.strategy, params: engineParams(a.strategy, a.params), ...(a.tickers.length ? { tickers: a.tickers } : {}), end }, { timeoutMs: 300000 });
+      const out = await quant.run("backtest", { family: a.strategy, params: engineParams(a.strategy, a.params), ...(a.tickers.length ? { tickers: a.tickers } : {}), end,
+        ...(a.wizard ? { wizard: true, initial_equity: a.equity, allocations: a.allocations,
+          ...(warmup ? { start: warmup, evaluation_start: a.start } : {}) } : {}) }, { timeoutMs: 300000 });
       if (!out.ok) return { ok: false, error: out.error?.message || "backtest failed", end };
       const r = out.result || {}, perf = r.performance || {};
-      return { ok: true, end, evaluationStart: r.evaluationStart, sharpe: perf.sharpe ?? null, cagr: perf.cagr ?? null,
+      if (r.waiting) return { ok: false, error: "There are no completed price bars in this test window.", end };
+      return { ok: true, end: perf.end || end, evaluationStart: r.evaluationStart, sharpe: perf.sharpe ?? null, cagr: perf.cagr ?? null,
         totalReturn: perf.totalReturn ?? null, maxDrawdown: perf.maxDrawdown ?? null, vol: perf.volatility ?? perf.vol ?? null,
-        trades: perf.trades ?? null, benchmarkSPY: r.benchmarkSPY ? { sharpe: r.benchmarkSPY.sharpe ?? null, totalReturn: r.benchmarkSPY.totalReturn ?? null } : null };
+        trades: r.tradeStats?.trades ?? null, sessions: perf.sessions ?? null, monthlyEquity: r.monthlyEquity || {},
+        benchmarkSPY: r.benchmarkSPY ? { sharpe: r.benchmarkSPY.sharpe ?? null, totalReturn: r.benchmarkSPY.totalReturn ?? null } : null };
     } finally { release(); }
+  }
+
+  const readRuns = () => { try { return JSON.parse(readFileSync(wizardFile, "utf8")); } catch { return []; } };
+  const writeRuns = (runs) => { mkdirSync(dir, { recursive: true }); writeFileSync(wizardFile + ".tmp", JSON.stringify(runs)); renameSync(wizardFile + ".tmp", wizardFile); };
+  const rank = (baseline, ignore) => {
+    const peers = ranked().filter((entry) => !entry.archived && !(entry.family === "experiments" && entry.id === ignore) && Number.isFinite(entry.walkForward));
+    return Number.isFinite(baseline.sharpe) ? { rank: 1 + peers.filter((entry) => entry.walkForward > baseline.sharpe).length, total: peers.length + 1 } : null;
+  };
+  function wizardDesign(body) {
+    const { name, strategy, equity, tickers, params } = cleanCreate({ ...body, count: 1, sweep: null });
+    if (strategy === "manual") throw err(400, "Choose at least one strategy sleeve to backtest.");
+    const max = Number(params.gross_cap ?? 0.75);
+    if (!Number.isFinite(max) || max < 0.05 - 1e-9 || max > 0.75) throw err(400, "Leave a 25% to 95% cash reserve.");
+    params.gross_cap = max;
+    const perName = Number(params.per_name_cap ?? max);
+    if (params.per_name_cap != null && !(perName >= 0.01 && perName <= 0.75)) throw err(400, "Use a position cap between 1% and 75%.");
+    let allocations = null;
+    if (body?.allocationMode === "fixed") {
+      const entries = Object.entries(body.allocations ?? {}).filter(([, v]) => Number(v) !== 0).map(([ticker, v]) => [ticker, Number(v)]);
+      if (!entries.length || entries.some(([ticker, weight]) => !tickers.includes(ticker) || !(weight > 0 && weight <= Math.min(max, perName))) ||
+          entries.reduce((sum, [, value]) => sum + value, 0) > max + 1e-10) throw err(400, "Assign positive weights to selected tickers within the investment limit.");
+      allocations = Object.fromEntries(entries);
+    }
+    const isoDay = (key) => {
+      const value = body?.[key];
+      if (!value) return null;
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || !Number.isFinite(Date.parse(value)) || new Date(value).toISOString().slice(0, 10) !== value)
+        throw err(400, "Use valid start and end dates.");
+      return value;
+    };
+    const start = isoDay("start"), end = isoDay("end"), cutoff = dayBefore(holdoutStartOf(dataDir));
+    if (start && start >= (end || cutoff) || end && end > cutoff) throw err(400, `Use a start before the end, with an end on or before ${cutoff}.`);
+    return { name, strategy, equity, tickers, params, allocations, allocationMode: allocations ? "fixed" : "model", start, end, wizard: true };
+  }
+  async function wizardBacktest(body) {
+    const design = wizardDesign(body);
+    const configHashValue = configHash(design.strategy, design.tickers, { ...design.params, allocations: design.allocations, start: design.start, end: design.end });
+    trial({ kind: "strategy", origin: "user_ui", strategy: design.strategy, tickers: design.tickers, params: design.params,
+      configHash: configHashValue, holdoutLook: false, workflow: "wizard" });
+    const baseline = await baselineFor(design);
+    if (!baseline?.ok) throw err(422, baseline?.error || "Backtest unavailable.");
+    const run = { id: randomUUID(), design, baseline, createdAt: new Date(now()).toISOString() };
+    writeRuns([run, ...readRuns()].slice(0, 100));
+    return { ...run, placement: rank(baseline) };
+  }
+  function publishRun(id) {
+    const run = readRuns().find((entry) => entry.id === id);
+    if (!run) throw err(404, "Saved backtest not found.");
+    const doc = load();
+    const prior = doc.accounts.find((entry) => entry.publishedRun === run.id);
+    if (prior) return { account: view(prior), placement: rank(run.baseline, prior.id) };
+    if (doc.accounts.filter((account) => account.status === "active").length >= cap) throw err(409, "The active paper account limit has been reached.");
+    const [accountId] = nextIds(doc, 1);
+    const { name, strategy, equity, tickers, params, allocations } = run.design;
+    const entry = { id: accountId, name: name || `Strategy ${accountId}`, strategy, params, tickers, equity0: equity, cash: equity,
+      orders: [], positions: {}, status: "active", origin: "user_ui", createdAt: new Date(now()).toISOString(), baseline: run.baseline, publishedRun: id, allocations };
+    doc.accounts.push(entry);
+    save(doc);
+    trial({ kind: "published", account: accountId, origin: "user_ui", holdoutLook: false, configHash: configHash(strategy, tickers, params) });
+    return { account: view(entry), placement: rank(run.baseline, accountId) };
+  }
+
+  async function advancePublished(asOf) {
+    const entries = load().accounts.filter((a) => a.publishedRun && a.status === "active" && (!asOf || a.forward?.asOf !== asOf));
+    if (!quant || !entries.length) return { checked: 0 };
+    for (const a of entries) {
+      const inception = new Date(`${etNow(Date.parse(a.createdAt)).slice(0, 10)}T12:00:00Z`);
+      inception.setUTCDate(inception.getUTCDate() + 1);
+      const start = new Date(inception.getTime() - 850 * 86400000).toISOString().slice(0, 10);
+      await slot();
+      try {
+        const out = await quant.run("backtest", { family: a.strategy, params: a.params, tickers: a.tickers, start,
+          wizard: true, initial_equity: a.equity0, allocations: a.allocations, forward_start: inception.toISOString().slice(0, 10) }, { timeoutMs: 300000 });
+        const doc = load(), current = doc.accounts.find((row) => row.id === a.id && row.publishedRun === a.publishedRun && row.status === "active");
+        if (!current) continue;
+        if (!out.ok) { current.forward = { ...current.forward, error: out.error?.message }; }
+        else {
+          const r = out.result;
+          current.forward = r.waiting ? { asOf: r.lastDate, waiting: true, start: r.evaluationStart }
+            : { asOf: r.lastDate, totalReturn: r.equity / a.equity0 - 1, equity: r.equity, cash: r.cash, positions: r.positions, recent: r.fills, start: r.evaluationStart };
+        }
+        save(doc);
+      } finally { release(); }
+    }
+    return { checked: entries.length };
   }
 
   function create(body, origin) {
@@ -190,10 +282,13 @@ export function createExperiments({ dataDir, quant = null, priceOf = async () =>
     const fill = round(px.price * (1 + (side === "buy" ? 1 : -1) * SLIPPAGE_BPS / 10000));
     const pos = a.positions[ticker] || { qty: 0, avgPrice: 0 };
     if (side === "buy") {
-      if (fill * qty > a.cash + 1e-9) throw err(409, `Not enough cash: ${qty} ${ticker} at ${fill} needs $${round(fill * qty)}, account has $${round(a.cash)}.`);
+      const cushion = 0.25 * view(a).equity;
+      const available = Math.max(0, a.cash - cushion - (a.profitCash ?? 0));
+      if (fill * qty > available + 1e-9) throw err(409, `This paper order needs $${round(fill * qty)}. $${round(available)} is available after cash reserves.`);
       pos.avgPrice = round((pos.avgPrice * pos.qty + fill * qty) / (pos.qty + qty)); pos.qty += qty; a.cash -= fill * qty;
     } else {
       if (qty > pos.qty) throw err(409, `Account ${id} holds ${pos.qty} ${ticker}; paper accounts cannot short.`);
+      a.profitCash = (a.profitCash ?? 0) + Math.max(0, (fill - pos.avgPrice) * qty) / 2;
       pos.qty -= qty; a.cash += fill * qty;
     }
     pos.last = px.price;
@@ -271,6 +366,30 @@ export function createExperiments({ dataDir, quant = null, priceOf = async () =>
   const send = (response, fn) => Promise.resolve().then(fn).then((v) => response.json(v)).catch((e) => response.status(e.status || 500).json({ error: e.message }));
   function mount(app) {
     app.get("/api/experiments", (_q, r) => send(r, () => list()));
+    app.get("/api/experiments/wizard/runs", (_q, r) => send(r, () => ({ runs: readRuns().slice(0, 20) })));
+    app.post("/api/experiments/wizard/backtest", (q, r) => send(r, () => wizardBacktest(q.body)));
+    app.post("/api/experiments/wizard/publish", (q, r) => send(r, () => publishRun(q.body?.runId)));
+    app.post("/api/experiments/wizard/analyst", (q, r) => send(r, () => {
+      const question = typeof q.body?.question === "string" ? q.body.question.trim().slice(0, 2500) : "";
+      if (!question) throw err(400, "Enter an idea to test.");
+      if (!suggestWizard) throw err(503, "Analyst unavailable.");
+      const draft = q.body.design ?? {};
+      if (JSON.stringify(draft).length > 12000) throw err(400, "The strategy draft is too large.");
+      let design;
+      try { design = wizardDesign(draft); }
+      catch (error) {
+        if (error.status !== 400) throw error;
+        design = { draft, validationIssue: error.message };
+      }
+      const runs = readRuns();
+      const evidenceOf = ({ design, baseline: { monthlyEquity, ...metrics } }) => ({ design, metrics });
+      const selected = runs.find(({ id }) => id === q.body.runId);
+      const holdoutEnd = dayBefore(holdoutStartOf(dataDir));
+      const cutoff = design.end && design.end < holdoutEnd ? design.end : holdoutEnd;
+      return suggestWizard({ question, design, cutoff, history: q.body.history,
+        modelId: typeof q.body.model === "string" ? q.body.model : undefined,
+        recent: runs.slice(0, 3).map(evidenceOf), selectedRun: selected && evidenceOf(selected) });
+    }));
     app.post("/api/experiments", (q, r) => send(r, () => create(q.body, originOf(q))));
     app.post("/api/experiments/holdout-look", (q, r) => send(r, () => holdoutLook(q.body, originOf(q))));
     app.post("/api/experiments/:id/order", (q, r) => send(r, () => order(idOf(q), q.body, originOf(q))));
@@ -280,6 +399,6 @@ export function createExperiments({ dataDir, quant = null, priceOf = async () =>
     return api;
   }
   const recordTrial = (entry) => trial(entry);
-  const api = { mount, list, create, order, advance, retire, remove, holdoutLook, trials, trialCount, recordTrial, cap };
+  const api = { mount, list, create, order, advance, advancePublished, retire, remove, holdoutLook, trials, trialCount, recordTrial, cap };
   return api;
 }

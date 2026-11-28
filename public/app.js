@@ -4,6 +4,7 @@ import { createAdxSummary } from "./adx-summary.js";
 import { createPapertrade } from "./papertrade.js";
 
 const byId = (id) => document.getElementById(id);
+const overviewSection = byId("overview");
 const marketSection = byId("prices");
 const historySection = byId("history");
 const modelSection = byId("model");
@@ -348,8 +349,8 @@ function showSection() {
     location.replace("/paper2.html");
     return;
   }
-  const sections = [marketSection, historySection, adxSummarySection, papertradeSection, modelSection, backtestSection, logSection];
-  const current = sections.find((section) => `#${section.id}` === location.hash) || marketSection;
+  const sections = [overviewSection, marketSection, historySection, adxSummarySection, papertradeSection, modelSection, backtestSection, logSection];
+  const current = sections.find((section) => `#${section.id}` === location.hash) || overviewSection;
   const activeTab = current === papertradeSection ? adxSummarySection : current;
   for (const section of sections) {
     section.hidden = section !== current;
@@ -539,6 +540,8 @@ form.addEventListener("submit", async (event) => {
 async function refreshServer() {
   try {
     serverConfig = await api("/api/status");
+    byId("overview-data").textContent = serverConfig.latestLocalDate
+      ? `Latest saved market session ${serverConfig.latestLocalDate}` : "Waiting for the first saved market session.";
     if (!startDate.value && serverConfig.latestLocalDate) {
       startDate.value = serverConfig.latestLocalDate;
       endDate.min = startDate.value;
@@ -549,6 +552,7 @@ async function refreshServer() {
     void refreshMarketDates().catch(storageError);
   } catch {
     serverConfig = undefined;
+    byId("overview-data").textContent = "The local market data service is unavailable.";
   }
   refreshControls();
 }

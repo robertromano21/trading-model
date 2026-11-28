@@ -47,3 +47,15 @@ a { color: #9cc9ff; }
 
 /* paper2-macro.js dollar-outlook alert line */
 .p2m-alert { color: #b45309; }
+.crypto-window-table {
+  overflow-x: auto;
+}
+
+.crypto-window-table th button {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+}

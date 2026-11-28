@@ -2,6 +2,9 @@
 // paper-trade markers, AI verdict levels, fundamentals/news (AI layer), and the manual Buy/Sell ticket (live.js).
 const LWC = window.LightweightCharts;
 const $ = (id) => document.getElementById(id);
+import { mountBrief } from "./analyst-brief.js";
+import { chartCsv } from "./chart-csv.js";
+
 const params = new URLSearchParams(location.search);
 const symbol = (params.get("symbol") || "SPY").toUpperCase().replace(/[^A-Z0-9.\-]/g, "").slice(0, 10) || "SPY";
 // ?asset=crypto: the coin (Coinbase candles via /api/crypto/chart), not a same-symbol stock/ETF. Chosen in the nav picker.
@@ -28,6 +31,8 @@ const PANES = [
   ["z", "Z-score 20 / mean-rev 10", [["z20", "#8bd3dd"], ["z10_meanrev", "#ff8a80"]]],
   ["rs", "Relative strength vs SPY", [["rs_spy", "#6fd08c"], ["rs_spy_sma50", "#9aa5b1"]]],
   ["tsmom", "TSMOM signal (daily)", [["tsmom_signal", "#f2c14e"]]],
+  ["rsi2", "RSI 2", [["rsi2", "#fdba74"]]], ["adx", "ADX 14", [["adx14", "#73b3ed"]]],
+  ["macd", "MACD 12/26/9", [["macd", "#83d9c3"], ["macd_signal", "#fdba74"]]],
   ["dxy", "DXY proxy (dollar index, not ICE futures)", [["dxy_proxy", "#7aa2f7"]]],
   ["exh", "Exhaustion score (daily)", [["exhaustion", "#ff8a80"], ["exhaustion_up", "#f2c14e"], ["exhaustion_down", "#6fd08c"]]],
 ];
@@ -46,10 +51,17 @@ let tf = store(TF_KEY, "1d");
 if (isCrypto ? !["1d", "1h"].includes(tf) : !["1d", "5m", "1m"].includes(tf)) tf = "1d";
 let overlays = store("overlays", { sma50: true, sma200: true, bb20: false, trades: true, ai: true, levels: true, vwap: true, exhMarks: true });
 let panes = store("panes", { volume: true, rsi: true, z: false, rs: false, atr: false, rvol: false, tsmom: false, dxy: false, exh: false });
+const indicator = params.get("indicator");
+if (OVERLAYS.some(([key]) => key === indicator)) overlays[indicator] = true;
+if (PANES.some(([key]) => key === indicator)) panes[indicator] = true;
+if (indicator === "vwap" && !isCrypto && tf === "1d") tf = "5m";
 if (overlays.exhMarks === undefined) overlays.exhMarks = true;
 let range = store(rangeKey(tf), defaultRange(tf));
 let data = null, chart = null, candles = null, volumeSeries = null, markerApi = null;
 let verdict = null, lastQuote = null, schwab = null, pollTimer = null, barTimer = null;
+let quotePending = false, loadVersion = 0, chartTf;
+const tradeClock = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", hourCycle: "h23",
+  year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
 
 // ------------------------------------------------------------------ controls
 function buildControls() {
@@ -87,18 +99,21 @@ async function getJson(url, body) {
   return payload;
 }
 async function load(refresh = false) {
+  const version = ++loadVersion;
+  const requestTf = tf;
   $("chart-note").textContent = "Loading…";
   try {
-    if (isCrypto) data = await getJson(`/api/crypto/chart/${encodeURIComponent(symbol)}?tf=${tf}${refresh ? "&refresh=1" : ""}`);
-    else {
-      const sessions = tf === "1d" ? "" : `&sessions=${range}`;
-      data = await getJson(`/api/chart/${encodeURIComponent(symbol)}?tf=${tf}${sessions}${refresh ? "&refresh=1" : ""}`);
-      schwab = data.schwab;
-    }
+    const sessions = isCrypto || requestTf === "1d" ? "" : `&sessions=${range}`;
+    const base = isCrypto ? "/api/crypto/chart" : "/api/chart";
+    const payload = await getJson(`${base}/${encodeURIComponent(symbol)}?tf=${requestTf}${sessions}${refresh ? "&refresh=1" : ""}`);
+    if (version !== loadVersion) return;
+    data = payload;
+    if (!isCrypto) schwab = data.schwab;
+    chartTf = requestTf;
     render();
     renderSide();
   } catch (error) {
-    $("chart-note").textContent = `Chart unavailable: ${error.message}`;
+    if (version === loadVersion) $("chart-note").textContent = `Chart unavailable: ${error.message}`;
   }
 }
 
@@ -149,11 +164,65 @@ function intradayTime(date, minute) {
   return dayStart(date) + Math.floor(minute / f) * f * 60;
 }
 
+function addTechnicalSeries() {
+  const bars = data.bars;
+  if (!bars?.length) return;
+  data.indicators ??= {};
+  const set = (key, values) => { if (!data.indicators[key]?.length) data.indicators[key] = values.flatMap((value, i) => Number.isFinite(value) ? [{ time: bars[i].time, value }] : []); };
+  const delta = bars.map((b, i) => i ? b.close - bars[i - 1].close : null);
+  function average(values, n, alpha = 1 / n) {
+    let sum = 0, count = 0, mean = null;
+    return values.map((v) => {
+      if (!Number.isFinite(v)) return null;
+      if (count < n) { sum += v; count++; if (count === n) mean = sum / n; }
+      else mean += alpha * (v - mean);
+      return mean;
+    });
+  }
+  if (panes.rsi2) {
+    const gains = average(delta.map((v) => v == null ? null : Math.max(0, v)), 2);
+    const losses = average(delta.map((v) => v == null ? null : Math.max(0, -v)), 2);
+    set("rsi2", gains.map((g, i) => g == null || losses[i] == null ? null : losses[i] ? 100 - 100 / (1 + g / losses[i]) : g ? 100 : 50));
+  }
+  if (panes.adx) {
+    const changes = bars.map((b, i) => {
+      if (!i) return [null, null, null];
+      const prev = bars[i - 1], up = b.high - prev.high, down = prev.low - b.low;
+      return [Math.max(b.high - b.low, Math.abs(b.high - prev.close), Math.abs(b.low - prev.close)),
+        up > down && up > 0 ? up : 0, down > up && down > 0 ? down : 0];
+    });
+    const [tr, plus, minus] = [0, 1, 2].map((col) => average(changes.map((r) => r[col]), 14));
+    const dx = tr.map((t, i) => t == null ? null : plus[i] + minus[i] ? 100 * Math.abs(plus[i] - minus[i]) / (plus[i] + minus[i]) : 0);
+    set("adx14", average(dx, 14));
+  }
+  if (panes.macd) {
+    const close = bars.map((b) => b.close);
+    const fast = average(close, 12, 2 / 13), slow = average(close, 26, 2 / 27);
+    const macd = fast.map((v, i) => v == null || slow[i] == null ? null : v - slow[i]);
+    set("macd", macd);
+    set("macd_signal", average(macd, 9, 2 / 10));
+  }
+}
+
 function render() {
   if (!data) return;
+  addTechnicalSeries();
   const el = $("chart");
   if (chart) { chart.remove(); chart = null; }
   const notes = [...(data.warnings ?? []), ...(data.notes ?? [])];
+  chartCsv(el, `${symbol}-${tf}-chart`, () => {
+    const fields = [...OVERLAYS.filter(([key]) => overlays[key]).flatMap(([, , , names]) => names),
+      ...PANES.filter(([key]) => panes[key]).flatMap(([, , series]) => (series ?? []).map(([name]) => name))]
+      .filter((name, index, names) => names.indexOf(name) === index && data.indicators?.[name]?.length);
+    const byTime = fields.map((name) => new Map(data.indicators[name].map((p) => [p.time, p.value])));
+    const volume = new Map((data.volume ?? []).map((p) => [p.time, p.value]));
+    const mark = new Map();
+    for (const p of buildMarkers()) mark.set(p.time, [mark.get(p.time), p.text].filter(Boolean).join(" | "));
+    const stamp = (time) => typeof time === "number"
+      ? new Date(time * 1000).toISOString().replace(/Z$/, isCrypto ? "Z" : "") : time;
+    return [[tf === "1d" ? "date" : isCrypto ? "time_utc" : "time_eastern", "open", "high", "low", "close", "volume", ...fields, "markers"],
+      data.bars.map((b) => [stamp(b.time), b.open, b.high, b.low, b.close, volume.get(b.time), ...byTime.map((s) => s.get(b.time)), mark.get(b.time)])];
+  }, { empty: !data.bars?.length });
   if (!data.bars?.length) { $("chart-note").textContent = notes.join(" ") || "No data."; return; }
   chart = LWC.createChart(el, {
     autoSize: true,
@@ -296,65 +365,64 @@ function applyQuote(q, updateChart = true) {
   const ch = q.change, pct = q.changePct;
   $("change").textContent = ch == null ? "" : `${ch >= 0 ? "+" : ""}${fmt(ch)} (${pct >= 0 ? "+" : ""}${fmt(pct)}%)`;
   $("change").className = ch >= 0 ? "pos" : "neg";
-  const when = q.tradeTime ? new Date(q.tradeTime).toLocaleTimeString("en-US", { timeZone: "America/New_York" }) + " ET" : "";
-  $("quote-meta").textContent = `bid ${fmt(q.bid)} × ask ${fmt(q.ask)} · vol ${fmt(q.volume, 0)} · ${when} · Schwab${q.ageSeconds ? ` (${q.ageSeconds}s old)` : ""}`;
+  const stamp = q.tradeTime || q.quoteTime;
+  const when = Number.isFinite(stamp) ? new Date(stamp).toLocaleTimeString("en-US", { timeZone: "America/New_York" }) + " ET" : "";
+  $("quote-meta").textContent = `bid ${fmt(q.bid)} × ask ${fmt(q.ask)} · ${isCrypto ? "24h vol" : "vol"} ${fmt(q.volume, 0)} · ${when} · ${isCrypto ? "Coinbase" : "Schwab"}${q.delayed ? " (delayed)" : ""}`;
   if (q.description && !$("name").textContent) $("name").textContent = q.description;
-  if (!updateChart || !candles || !data?.bars?.length || q.last == null) return;
-  const market = lastQuote?.market;
-  if (!market?.weekday) return;
+  if (!updateChart || !candles || chartTf !== tf || !data?.bars?.length || !Number.isFinite(q.last) || !Number.isFinite(stamp)) return;
+  const market = q.market;
+  if (!isCrypto && !(market?.regular || market?.extended)) return;
   const bars = data.bars;
   const last = bars[bars.length - 1];
-  let time;
-  if (tf === "1d") {
-    if (!(market.regular || market.extended)) return;
-    time = market.date;
-  } else {
-    if (!market.regular) return;
-    time = intradayTime(market.date, market.minute);
-  }
+  const parts = Object.fromEntries(tradeClock.formatToParts(stamp).map((part) => [part.type, part.value]));
+  const day = `${parts.year}-${parts.month}-${parts.day}`;
+  if (!isCrypto && day !== market.date) return;
+  const minute = Number(parts.hour) * 60 + Number(parts.minute);
+  const time = tf === "1d" ? (isCrypto ? new Date(stamp).toISOString().slice(0, 10) : day)
+    : tf === "1h" ? dayStart(day) + Number(parts.hour) * 3600 : intradayTime(day, minute);
   const lastKey = typeof last.time === "string" ? last.time : Number(last.time);
   if (time === lastKey) {
     last.high = Math.max(last.high, q.last); last.low = Math.min(last.low, q.last); last.close = q.last;
     candles.update(last);
   } else if (time > lastKey) {
-    const bar = tf === "1d"
+    const bar = tf === "1d" && !isCrypto
       ? { time, open: q.open ?? q.last, high: Math.max(q.high ?? q.last, q.last), low: Math.min(q.low ?? q.last, q.last), close: q.last }
       : { time, open: q.last, high: q.last, low: q.last, close: q.last };
     bars.push(bar);
     candles.update(bar);
   }
 }
-async function pollCrypto() {
-  // Crypto trades 24/7: reload the cached Coinbase chart every minute (server tops candles up every ~5 min).
-  clearTimeout(pollTimer);
-  if ($("live").checked) {
-    const range0 = chart?.timeScale().getVisibleLogicalRange();
-    await load();
-    if (range0) chart?.timeScale().setVisibleLogicalRange(range0);
-    $("quote-live-state").textContent = "Live: Coinbase candles (24/7), checking every 60s";
-  } else $("quote-live-state").textContent = "Live: paused";
-  pollTimer = setTimeout(pollCrypto, 60_000);
-}
 async function pollQuote() {
-  if (isCrypto) return pollCrypto();
   clearTimeout(pollTimer);
+  if (quotePending || document.hidden) return;
   let delay = 60_000;
+  quotePending = true;
   if ($("live").checked) {
     try {
-      const r = await getJson(`/api/market/quotes?symbols=${encodeURIComponent(symbol)}`);
-      const q = r.quotes?.[symbol];
-      if (q) { lastQuote = { ...q, market: r.market }; applyQuote(lastQuote); }
-      schwab = r.schwab;
-      const active = Boolean(r.market?.regular || r.market?.extended);
-      delay = r.schwab?.usable && active ? 5_000 : 60_000;
-      $("quote-live-state").textContent = !r.schwab?.usable ? "Live: off (Schwab unavailable)"
-        : active ? `Live: polling every 5s (${r.market?.regular ? "regular" : "extended"} hours)` : "Live: market closed (checking every 60s)";
-      banner();
+      if (isCrypto) {
+        const quote = await getJson(`/api/crypto/quote/${encodeURIComponent(symbol)}`);
+        if ($("live").checked) { lastQuote = quote; applyQuote(lastQuote); }
+        delay = 5000;
+        $("quote-live-state").textContent = "Coinbase quotes · every 5s · 24/7";
+      } else {
+        const r = await getJson(`/api/market/quotes?symbols=${encodeURIComponent(symbol)}`);
+        const q = r.quotes?.[symbol];
+        if (q && $("live").checked) { lastQuote = { ...q, market: r.market }; applyQuote(lastQuote, r.schwab?.usable); }
+        schwab = r.schwab;
+        const active = Boolean(r.market?.regular || r.market?.extended);
+        delay = schwab?.usable && active ? 5000 : 60_000;
+        $("quote-live-state").textContent = !schwab?.usable ? "Schwab unavailable · showing last available data"
+          : active ? `Schwab ${q?.delayed ? "delayed" : "quotes"} · every 5s · ${r.market?.regular ? "regular" : "extended"} hours`
+            : "Market closed · checking every 60s";
+        banner();
+      }
     } catch (error) {
-      $("quote-live-state").textContent = `Live: ${error.message}`;
+      $("quote-live-state").textContent = error.message;
     }
-  } else $("quote-live-state").textContent = "Live: paused";
-  pollTimer = setTimeout(pollQuote, delay);
+  }
+  quotePending = false;
+  if (!$("live").checked) $("quote-live-state").textContent = "Live updates paused";
+  else if (!document.hidden) pollTimer = setTimeout(pollQuote, delay);
 }
 function banner() {
   const el = $("data-banner");
@@ -368,9 +436,14 @@ function banner() {
 function scheduleBarRefresh() {
   clearInterval(barTimer);
   barTimer = setInterval(() => {
-    if (!isCrypto && $("live").checked && tf !== "1d" && schwab?.usable && lastQuote?.market?.regular) {
+    if (!document.hidden && $("live").checked && (isCrypto || (tf !== "1d" && schwab?.usable && lastQuote?.market?.regular))) {
       const range0 = chart?.timeScale().getVisibleLogicalRange();
-      load(true).then(() => range0 && chart?.timeScale().setVisibleLogicalRange(range0));
+      const frame = tf;
+      load(!isCrypto).then(() => {
+        if (tf !== frame) return;
+        if (range0) chart?.timeScale().setVisibleLogicalRange(range0);
+        if (lastQuote) applyQuote(lastQuote);
+      });
     }
   }, 60_000);
 }
@@ -609,8 +682,15 @@ if (!isCrypto) {   // crypto: paper only, no order ticket, no stock verdict
 }
 $("ask-form").addEventListener("submit", ask);
 $("live").onchange = pollQuote;
+document.addEventListener("visibilitychange", pollQuote);
 window.addEventListener("schwab-status", (e) => { schwab = { ...e.detail }; banner(); });
 buildControls();
-load().then(() => { pollQuote(); scheduleBarRefresh(); maybeFetchHistory(); });
+if (!isCrypto && params.get("symbol")) {
+  const brief = $("ticker-brief");
+  brief.hidden = false;
+  mountBrief(brief.querySelector(".brief-content"), { kind: "ticker", symbol }, symbol);
+}
+void pollQuote();
+load().then(() => { scheduleBarRefresh(); maybeFetchHistory(); });
 if (isCrypto) loadCrypto();
 else { loadVerdict(); loadResearch(); }

@@ -12,23 +12,51 @@
   <script src="/nav.js"></script>
   <header class="topbar">
     <div class="topbar-inner">
-      <a class="brand" href="#prices" aria-label="Prices Dashboard">
+      <a class="brand" href="#overview" aria-label="Trading Dashboard">
         <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
-        Prices Dashboard
+        Trading Dashboard
       </a>
       <span class="connection" id="connection" data-state="offline" role="status">Connecting</span>
     </div>
   </header>
   <main class="shell">
     <nav class="tabs" aria-label="Dashboard sections">
-      <a href="#prices" id="prices-tab" aria-current="page">Market data</a>
+      <a href="#overview" id="overview-tab" aria-current="page">Overview</a>
+      <a href="#prices" id="prices-tab">Market data</a>
       <a href="#history" id="history-tab">History</a>
       <a href="#adx-summary" id="adx-summary-tab">ADX Summary</a>
       <a href="#model" id="model-tab">Model</a>
-      <a href="#backtest" id="backtest-tab">Backtester</a>
+      <a href="/paper-wizard.html">Strategy lab</a>
     </nav>
 
-    <section id="prices" aria-labelledby="prices-title">
+    <section id="overview" aria-labelledby="overview-title">
+      <div class="page-heading">
+        <h1 id="overview-title">Trading overview</h1>
+        <p id="overview-data" role="status">Checking the latest saved market session…</p>
+      </div>
+      <div class="overview-grid">
+        <a class="card overview-card overview-feature" href="/paper2.html#model-leaderboard">
+          <h2>Paper trading</h2>
+          <p>Compare daily returns and backtests. Open any strategy for its rules, analyst review, and CSVs.</p>
+          <span id="overview-paper">Open strategy leaderboard →</span>
+        </a>
+        <a class="card overview-card" href="/ticker.html"><h2>Charts</h2>
+          <p>Open a ticker from the chart picker for price history, indicators, and the analyst’s current take.</p>
+          <span>Open charts →</span></a>
+        <a class="card overview-card" href="/macro.html#dollar"><h2>Macro and dollar</h2>
+          <p>Track the dollar, market relationships, and forecasts for imports and exports.</p>
+          <span>Open macro research →</span></a>
+        <a class="card overview-card" href="/paper-wizard.html"><h2>Strategy lab</h2>
+          <p>Build a paper strategy, run backtests, and publish your chosen run to the leaderboard.</p>
+          <span>Open Strategy lab →</span></a>
+      </div>
+      <div class="overview-links">
+        <a href="#prices">Price updates</a><a href="#history">History</a><a href="#adx-summary">ADX signals</a>
+        <a href="/ops.html">Research and data jobs</a><a href="/ops.html#logs">System logs</a>
+      </div>
+    </section>
+
+    <section id="prices" aria-labelledby="prices-title" hidden>
       <div class="page-heading">
         <h1 id="prices-title">Market data</h1>
         <p>Load daily stock prices from JSON or Massive and sync them to Excel.</p>

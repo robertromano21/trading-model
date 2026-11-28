@@ -18,6 +18,11 @@ CREATE INDEX IF NOT EXISTS ai_verdicts_latest ON ai_verdicts (ticker, created_at
 CREATE TABLE IF NOT EXISTS ai_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, kind TEXT NOT NULL, model TEXT, status TEXT NOT NULL,
   input TEXT, output TEXT, error TEXT, attempts INTEGER, prompt_tokens INTEGER, completion_tokens INTEGER);
+CREATE TABLE IF NOT EXISTS ai_formulas (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT COLLATE NOCASE NOT NULL,
+  expression TEXT NOT NULL, inputs TEXT NOT NULL, notes TEXT NOT NULL, source TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('implemented', 'draft')), log_id INTEGER REFERENCES ai_log(id),
+  created_at TEXT NOT NULL, UNIQUE(name, expression, status));
 `;
 
 export function openStore(dataDir, file = "ai_research.sqlite3") {
@@ -69,10 +74,36 @@ export function openStore(dataDir, file = "ai_research.sqlite3") {
     return tickers ? all.filter((v) => tickers.includes(v.ticker)) : all;
   }
   function log(entry) {
-    db.prepare(`INSERT INTO ai_log (at, kind, model, status, input, output, error, attempts, prompt_tokens, completion_tokens)
+    return Number(db.prepare(`INSERT INTO ai_log (at, kind, model, status, input, output, error, attempts, prompt_tokens, completion_tokens)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(nowIso(), entry.kind, entry.model ?? null, entry.status,
       entry.input == null ? null : JSON.stringify(entry.input), entry.output == null ? null : JSON.stringify(entry.output),
-      entry.error ?? null, entry.attempts ?? null, entry.usage?.prompt_tokens ?? null, entry.usage?.completion_tokens ?? null);
+      entry.error ?? null, entry.attempts ?? null, entry.usage?.prompt_tokens ?? null, entry.usage?.completion_tokens ?? null).lastInsertRowid);
   }
-  return { db, path, cacheGet, cachePut, cached, saveVerdict, latestVerdicts, log, close: () => db.close() };
+  function toolLog(id) {
+    const row = db.prepare("SELECT at, status, input, output, error FROM ai_log WHERE id=? AND kind='tool'").get(id);
+    if (!row) return null;
+    const { tool, method, op, runtime, args } = JSON.parse(row.input || "{}");
+    return { at: row.at, status: row.status, tool, method, op, runtime, inputs: args,
+      ...(row.error ? { error: row.error } : { result: JSON.parse(row.output || "null") }) };
+  }
+  function saveFormulas(formulas, { builtIn = false, logId = null } = {}) {
+    const add = db.prepare(`INSERT OR IGNORE INTO ai_formulas
+      (name, expression, inputs, notes, source, status, log_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+    for (const formula of formulas) {
+      const field = (key, max) => typeof formula?.[key] === "string" ? formula[key].trim().slice(0, max) : "";
+      const name = field("name", 120), expression = field("expression", 6000);
+      if (!name || !expression) continue;
+      add.run(name, expression, field("inputs", 1500), field("notes", 2000), builtIn ? field("source", 300) : "OpenAI Code Interpreter",
+        builtIn ? "implemented" : "draft", logId, nowIso());
+    }
+  }
+  function formulas(query = "", status = "") {
+    const term = String(query).trim().toLowerCase().slice(0, 100);
+    return db.prepare(`WITH versions AS (
+      SELECT id, name, expression, inputs, notes, source, status, log_id AS logId, created_at AS createdAt,
+        ROW_NUMBER() OVER (PARTITION BY name, status ORDER BY id) AS version FROM ai_formulas
+      ) SELECT * FROM versions WHERE (?='' OR status=?) AND (?='' OR instr(lower(name || ' ' || notes || ' ' || expression), ?) > 0)
+      ORDER BY id DESC LIMIT 60`).all(status, status, term, term);
+  }
+  return { db, path, cacheGet, cachePut, cached, saveVerdict, latestVerdicts, log, toolLog, saveFormulas, formulas, close: () => db.close() };
 }

@@ -246,14 +246,17 @@ def ingest_watch(path, chat_path=CHAT_DB):
                                    f"INTRADAY SIGNAL (provisional) {t.get('symbol')}"),
                              rationale=RATIONALE["orb_entry"] + " Provisional: the session is booked after the close.", data=t)
         for t in doc.get("swingTargets") or []:
-            if t.get("signal") != "STOP WATCH":
+            signal = t.get("signal")
+            if signal not in ("STOP WATCH", "PROFIT WATCH"):
                 continue
             session = doc.get("session")
-            added += _insert(chat, f"swing-watch:{session}:{t['account']}:{t['ticker']}", kind="watch",
+            stop_watch = signal == "STOP WATCH"
+            trigger = f"an intraday bar reached the {_money(t['stop'])} stop" if stop_watch else "the price reached the partial-profit threshold"
+            added += _insert(chat, f"swing-watch:{session}:{t['account']}:{t['ticker']}:{signal}", kind="watch",
                              account=t["account"], ticker=t["ticker"], side="sell", price=t["price"],
                              decision_date=session,
-                             text=f"SWING STOP WATCH {t['ticker']}: an intraday bar reached the {_money(t['stop'])} stop.",
-                             rationale="The swing simulator checks this stop when it processes the daily bar.", data=t)
+                             text=f"SWING {signal} {t['ticker']}: {trigger}.",
+                             rationale="The swing simulator checks this level when it processes the daily bar.", data=t)
         for t in doc.get("recentFills") or []:
             added += _insert(chat, f"crypto-intraday:{t['account']}:{t['at']}", kind="fill",
                              account=str(t["account"]), ticker=t["symbol"], side=t["side"].lower(),

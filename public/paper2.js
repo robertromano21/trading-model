@@ -1,3 +1,5 @@
+import { chartCsv } from "./chart-csv.js";
+
 const $ = (id) => document.getElementById(id);
 const pct = (x, d = 2) => (x === null || x === undefined ? "–" : `${(x * 100).toFixed(d)}%`);
 const num = (x, d = 2) => (x === null || x === undefined ? "–" : Number(x).toLocaleString(undefined, { maximumFractionDigits: d, minimumFractionDigits: d }));
@@ -43,6 +45,8 @@ function card(label, value) {
 
 function drawEquity(history) {
   const canvas = $("equity");
+  chartCsv(canvas, "swing-paper-equity", () => [["date", "equity"], (history ?? []).map((row) => [row.date, row.equity])],
+    { empty: !history?.length });
   const context = canvas.getContext("2d");
   context.clearRect(0, 0, canvas.width, canvas.height);
   if (!history || history.length < 2) return;

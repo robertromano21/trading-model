@@ -116,10 +116,11 @@ export function withRemote(result, remote) {
 
 /** Express routes: GET /api/symbols/lookup?q=[&remote=1], GET|POST /api/symbols/fetch/:ticker,
  *  GET /api/crypto/chart/:coin?tf=1d|1h&refresh=1 */
-export function mountCryptoChart(app, { root, dataDir, python, log = () => {} } = {}) {
+export function mountCryptoChart(app, { root, dataDir, python, log = () => {}, fetchImpl = globalThis.fetch } = {}) {
   const stocks = createStockIndex(dataDir);
   const charts = new Map();
   const running = new Map();
+  const quotes = new Map();
   const exe = python || (process.platform === "win32" ? join(root, ".venv", "Scripts", "python.exe") : "python3");
   const runChart = (coin, tf, refresh) => {
     const key = `${coin}|${tf}|${refresh ? 1 : 0}`;
@@ -206,6 +207,27 @@ export function mountCryptoChart(app, { root, dataDir, python, log = () => {} } 
     } catch (error) { response.status(error.status || 500).json({ error: error.message }); }
   });
   app.get("/api/crypto/universe", (_request, response) => response.json({ coins: CRYPTO_UNIVERSE }));
+  app.get("/api/crypto/quote/:coin", async (request, response) => {
+    const coin = cleanQuery(request.params.coin);
+    if (!CRYPTO_UNIVERSE.some((c) => c.symbol === coin)) return response.status(400).json({ error: "Unknown coin." });
+    const cached = quotes.get(coin);
+    let job = cached?.job;
+    if (!job) {
+      job = (async () => {
+        const upstream = await fetchImpl(`https://api.exchange.coinbase.com/products/${coin}-USD/ticker`,
+          { signal: AbortSignal.timeout(4000), headers: { Accept: "application/json", "User-Agent": "Trading-Model" } });
+        if (!upstream.ok) throw new Error(`Coinbase quote HTTP ${upstream.status}`);
+        const tick = await upstream.json();
+        const last = Number(tick.price), tradeTime = Date.parse(tick.time);
+        if (!(last > 0) || !Number.isFinite(tradeTime)) throw new Error("Coinbase returned an incomplete quote.");
+        return { last, tradeTime, bid: Number(tick.bid), ask: Number(tick.ask), volume: Number(tick.volume), source: "Coinbase" };
+      })();
+      quotes.set(coin, { job });
+      setTimeout(() => { if (quotes.get(coin)?.job === job) quotes.delete(coin); }, 4000).unref?.();
+    }
+    try { response.json(await job); }
+    catch (error) { response.status(502).json({ error: error.message }); }
+  });
   app.get("/api/crypto/chart/:coin", async (request, response) => {
     try {
       const coin = cleanQuery(request.params.coin);

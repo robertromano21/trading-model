@@ -38,6 +38,35 @@ function render(doc) {
 }
 
 const dateTime = (value) => value ? new Date(value).toLocaleString() : "—";
+const cryptoModel = (id) => `/paper-model.html?family=intraday&id=${encodeURIComponent(id)}`;
+const horizons = [["24h", "24 hours"], ["7d", "7 days"], ["1m", "1 month"], ["1y", "1 year"]];
+let cryptoSort = "1y", cryptoDescending = true;
+
+function candidateLeaderboard(study) {
+  if (!study?.accounts?.length) return "";
+  const metric = (account, key) => account.windows?.[key]?.totalReturn;
+  const sorted = study.accounts.slice().sort((a, b) => {
+    const av = metric(a, cryptoSort), bv = metric(b, cryptoSort);
+    if (av == null || bv == null) return Number(bv != null) - Number(av != null) || a.id - b.id;
+    return (cryptoDescending ? bv - av : av - bv) || a.id - b.id;
+  });
+  const rows = sorted.map((a) => `<tr><td><a href="${cryptoModel(a.id)}">#${a.id} ${esc(a.symbol)} · ${esc(a.strategy)}</a>
+    ${a.retrospective ? '<small class="model-cell-note muted">Retrospective pick</small>' : ""}</td>
+    ${horizons.map(([key]) => `<td class="${cls(metric(a, key))}" title="Before modeled costs, same fills: ${pct(a.windows?.[key]?.grossReturn, 2)}">${pct(metric(a, key), 2)}</td>`).join("")}
+    <td>${pct(a.evaluation?.maxDrawdown, 2)}</td><td>${a.evaluation?.fills ?? "—"}</td></tr>`).join("");
+  const baselines = Object.entries(study.baselines || {}).map(([symbol, row]) =>
+    `<tr><td>${esc(symbol)} buy and hold with cash reserve</td>${horizons.map(([key]) =>
+      `<td class="${cls(row[key])}">${pct(row[key], 2)}</td>`).join("")}<td colspan="2">—</td></tr>`).join("");
+  return `<h4>Hourly crypto strategy backtests</h4>
+    <p>${study.candidateCount} BTC and ETH configurations tested. Most rules were selected before
+      ${esc(dateTime(study.trainingEnd))}. Retrospective picks used the replay results for selection. Net returns through ${esc(dateTime(study.asOf))}.
+      Synthetic shorts include ${pct(study.fees.annualShortCarry, 0)} modeled annual financing.</p>
+    <div class="crypto-window-table"><table><thead><tr><th scope="col">Paper model</th>${horizons.map(([key, label]) =>
+      `<th scope="col"${cryptoSort === key ? ` aria-sort="${cryptoDescending ? "descending" : "ascending"}"` : ""}>
+      <button type="button" data-crypto-window="${key}">${label}${cryptoSort === key ? cryptoDescending ? " ↓" : " ↑" : ""}</button></th>`).join("")}
+      <th scope="col">Year drawdown</th><th scope="col">Year fills</th></tr></thead><tbody>${rows}</tbody>
+      <tfoot>${baselines}</tfoot></table></div>`;
+}
 
 function ranked(board) {
   if (!board || board.bars < 2) return "<p>Waiting for shared trading data to rank the strategies.</p>";
@@ -61,26 +90,37 @@ async function renderIntraday() {
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     const doc = await r.json();
     const opened = new Set([...box.querySelectorAll("details[open]")].map((el) => el.id));
-    const rows = doc.accounts.map((a) => `<tr><td>${a.id}</td><td>${esc(a.symbol)}</td><td>${esc(a.strategy)}</td><td>${money(a.equity)}</td>
-      <td class="${cls(a.totalReturn)}">${pct(a.totalReturn, 2)}</td><td>${num(a.qty, 5)}</td>
+    const rows = doc.accounts.map((a) => `<tr><td><a href="${cryptoModel(a.id)}">${a.id}</a></td><td>${esc(a.symbol)}</td><td>${esc(a.strategy)}</td><td>${money(a.equity)}</td>
+      <td class="${cls(a.totalReturn)}">${pct(a.totalReturn, 2)}</td><td>${num(a.positionSide === "short" ? -a.qty : a.qty, 5)}</td>
       <td>${esc(a.message || a.decision?.signal || "Waiting")}</td><td>${esc(a.decision?.reason)}</td>
       <td>${esc(dateTime(a.decision?.at))}</td></tr>`).join("");
     const fills = doc.recentFills.map((f) => `<tr><td>${esc(dateTime(f.at))}</td><td>${f.account}</td>
       <td>${esc(f.symbol)}</td><td>${esc(f.side)}</td><td>${num(f.qty, 5)}</td><td>${num(f.price)}</td>
       <td>${num(f.fee)}</td></tr>`).join("");
-    box.innerHTML = `<p>Checked ${esc(dateTime(doc.updatedAt))}. Decisions use completed ${doc.intervalMinutes}-minute Coinbase bars.
+    box.innerHTML = `<p>Checked ${esc(dateTime(doc.updatedAt))}. Decisions use completed Coinbase candles.
       Paper fills include ${pct(doc.fees.perSide, 2)} fees per side and ${pct(doc.fees.slippage, 2)} slippage.</p>
-      <h4>Intraday strategy leaderboard</h4>
+      <div data-crypto-backtests>${candidateLeaderboard(doc.candidateStudy)}</div>
+      <h4>${doc.intervalMinutes}-minute strategy leaderboard</h4>
       <p>Equal BTC and ETH weighting over shared bars, ranked after costs. The dollar comparison uses one-minute UUP prices when available.${doc.dollar?.lastBar ?
         ` Last UUP bar ${esc(dateTime(doc.dollar.lastBar))}.` : ""}</p>
       ${ranked(doc.leaderboard)}
       <details id="crypto-replay" ${opened.has("crypto-replay") ? "open" : ""}><summary>Recent historical replay</summary>
         <p>A short replay of recent prices. Results are preliminary.</p>${ranked(doc.replayLeaderboard)}</details>
       <details id="crypto-accounts" ${opened.has("crypto-accounts") ? "open" : ""}><summary>Accounts and latest decisions</summary>
-        <table><tr><th>Acct</th><th>Coin</th><th>Strategy</th><th>Equity</th><th>Return</th><th>Position</th><th>Decision</th>
+        <table><tr><th>Acct</th><th>Coin</th><th>Strategy</th><th>Equity</th><th>Forward return</th><th>Position</th><th>Decision</th>
         <th>Reason</th><th>Bar close</th></tr>${rows}</table></details>
       ${fills ? `<details id="crypto-fills" ${opened.has("crypto-fills") ? "open" : ""}><summary>Recent paper fills</summary><table><tr><th>Time</th><th>Acct</th><th>Coin</th>
         <th>Side</th><th>Quantity</th><th>Price</th><th>Fee</th></tr>${fills}</table></details>` : "<p>No intraday fills yet.</p>"}`;
+    const backtests = box.querySelector("[data-crypto-backtests]");
+    backtests.addEventListener("click", (event) => {
+      const button = event.target.closest("[data-crypto-window]");
+      if (!button) return;
+      const key = button.dataset.cryptoWindow;
+      cryptoDescending = cryptoSort === key ? !cryptoDescending : true;
+      cryptoSort = key;
+      backtests.innerHTML = candidateLeaderboard(doc.candidateStudy);
+      backtests.querySelector(`[data-crypto-window="${key}"]`)?.focus();
+    });
   } catch (error) {
     box.textContent = `Crypto intraday status unavailable (${error.message}).`;
   }

@@ -14,9 +14,11 @@ an order or write to the paper ledgers. Output: {"ok": true, "op", "result", "se
 Libraries: numpy, pandas, scipy, statsmodels, arch (GARCH; EWMA fallback when missing).
 """
 
+import ast
 import inspect
 import json
 import math
+import operator
 import sys
 import time
 import warnings
@@ -819,11 +821,15 @@ def op_portfolio_opt(args):
     w = w / w.sum()
     rc = w * (cov @ w) / vol(w)
     target_vol = args.get("target_vol")
-    return {"info": info, "method": method, "perNameCap": cap, "covariance": f"Ledoit-Wolf shrinkage ({shrink:.2f})",
+    details = {"info": info, "method": method, "perNameCap": cap, "covariance": f"Ledoit-Wolf shrinkage ({shrink:.2f})",
             "weights": dict(zip(names, w)), "expectedReturn": float(w @ mu), "volatility": vol(w),
             "sharpe": float((w @ mu - rf) / vol(w)), "riskContribution": dict(zip(names, rc / vol(w))),
             "volTargetScale": min(1.0, float(target_vol) / vol(w)) if target_vol else None,
             "note": "Expected returns from ~2 years of history are very noisy; risk parity / min variance are more robust."}
+    if n <= 8:
+        details["riskModel"] = {"symbols": names, "sessions": len(frame),
+                                "annualizedCovariance": cov.tolist(), "historicalAnnualizedMeans": mu.tolist()}
+    return details
 
 
 # ------------------------------------------------------------------ indicators
@@ -890,6 +896,9 @@ def _panel_for_family(family, args):
     start, end = _date(args.get("start")), _date(args.get("end"))
     tickers = _tickers(args, required=False, maximum=600)
     if tickers:
+        if args.get("wizard"):
+            panel = load_panel(start, end, tickers=sorted(set(tickers) | {"SPY"}), min_avg_dollar_volume=0, min_avg_price=0)
+            return panel, "restricted to the given tickers, with SPY for the benchmark"
         return fast_panel(tickers, start, end), "restricted to the given tickers"
     if family == "tsmom":
         return fast_panel(list(CORE_ETFS), start, end), "CORE_ETFS (the tsmom universe)"
@@ -916,6 +925,43 @@ def op_backtest(args):
     family = _choice(args, "family", "combined", {"tsmom", "meanrev", "combined"})
     params = _strategy_params(family, args.get("params"))
     panel, universe = _panel_for_family(family, args)
+    if args.get("wizard"):
+        from costs import CostModel
+        equity = _num(args, "initial_equity", 10000, 1000, 1e6)
+        allocations = args.get("allocations") or None
+        selection = _tickers(args, required=False, maximum=600)
+        if allocations and (not isinstance(allocations, dict) or any(t not in panel.close or not isinstance(w, (float, int)) or not 0 < w <= .75 for t, w in allocations.items())
+                            or sum(allocations.values()) > .750001):
+            bad("fixed allocations must use available tickers and total no more than 75%")
+        requested_start = args.get("forward_start") or args.get("evaluation_start")
+        if requested_start:
+            eval_start = pd.Timestamp(_date(requested_start))
+            if panel.dates[-1] < eval_start:
+                return {"waiting": True, "evaluationStart": str(eval_start.date()), "lastDate": str(panel.dates[-1].date())}
+            if len(panel.dates[panel.dates < eval_start]) < R.WARMUP:
+                bad("not enough warm-up data before paper inception")
+            seed_date = panel.dates[panel.dates < eval_start][-1]
+        else:
+            if len(panel.dates) <= R.WARMUP + 20:
+                bad(f"need more than {R.WARMUP + 20} sessions (including warm-up)")
+            eval_start, seed_date = panel.dates[R.WARMUP], panel.dates[R.WARMUP - 1]
+        strategy = R.make_strategy(family, params)
+        weights = strategy.target_weights(panel)
+        if selection:
+            weights.loc[:, ~weights.columns.isin(selection)] = 0
+        if allocations:
+            weights = weights.gt(0).mul(pd.Series(allocations).reindex(weights.columns).fillna(0), axis=1)
+        result = simulate(panel, weights, strategy.stops(panel), sleeve_of=getattr(strategy, "sleeve_of", None), start=seed_date,
+                                     initial_equity=equity, whole_shares=True, cost_model=CostModel.for_broker("schwab"))
+        benchmark = None
+        if "SPY" in panel.close.columns and not args.get("forward_start"):
+            benchmark = summarize(simulate(panel, R.benchmark_weights(panel, "spy"), start=seed_date, initial_equity=equity), eval_start)["performance"]
+        details = {**summarize(result, eval_start), "evaluationStart": str(eval_start.date()), "benchmarkSPY": benchmark,
+                   "monthlyEquity": _monthly(result.equity.loc[eval_start:]), "cash": result.final_cash,
+                   "lastDate": str(panel.dates[-1].date()), "equity": float(result.equity.iloc[-1]),
+                   "positions": [{"ticker": t, "shares": q, "last": float(panel.close[t].dropna().iloc[-1])} for t, q in result.final_positions.items()]}
+        details["fills"] = _records(result.decisions[result.decisions.status == "filled"].dropna(subset=["fill_date"]), 60)
+        return details
     if len(panel.dates) <= R.WARMUP + 20:
         raise ToolError("NO_DATA", f"need more than {R.WARMUP + 20} sessions (warm-up {R.WARMUP})")
     strategy = R.make_strategy(family, params)
@@ -1246,7 +1292,47 @@ def op_prob_forecast(args):
     return prob_walkforward.latest_for_tool(args)
 
 
+def op_calculate(args):
+    expression = args.get("expression")
+    if not isinstance(expression, str) or not expression.strip() or len(expression) > 400:
+        bad("expression must be a numeric expression of 1 to 400 characters")
+    binary = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
+              ast.Div: operator.truediv, ast.Mod: operator.mod, ast.Pow: operator.pow}
+    functions = {"sqrt": math.sqrt, "exp": math.exp, "ln": math.log, "log10": math.log10,
+                 "abs": abs, "sin": math.sin, "cos": math.cos, "tan": math.tan}
+    constants = {"pi": math.pi, "e": math.e}
+
+    def number(node):
+        if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+            value = float(node.value)
+        elif isinstance(node, ast.Name) and node.id in constants:
+            value = constants[node.id]
+        elif isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+            value = number(node.operand) * (-1 if isinstance(node.op, ast.USub) else 1)
+        elif isinstance(node, ast.BinOp) and type(node.op) in binary:
+            left, right = number(node.left), number(node.right)
+            if isinstance(node.op, ast.Pow) and abs(right) > 1000:
+                bad("exponent must be between -1000 and 1000")
+            value = binary[type(node.op)](left, right)
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in functions
+              and len(node.args) == 1 and not node.keywords):
+            value = functions[node.func.id](number(node.args[0]))
+        else:
+            bad("use numbers, arithmetic, parentheses, or one of: " + ", ".join(functions))
+        if not isinstance(value, (int, float)) or not math.isfinite(value):
+            bad("result is outside the finite real-number range")
+        return value
+
+    try:
+        parsed = ast.parse(expression.strip(), mode="eval")
+        result = number(parsed.body)
+    except (SyntaxError, ValueError, OverflowError, ZeroDivisionError):
+        bad("invalid expression or value outside the operation's domain")
+    return {"expression": expression, "value": result}
+
+
 OPS = {
+    "calculate": op_calculate,
     "describe": op_describe, "normality": op_normality, "bootstrap": op_bootstrap, "t_test": op_t_test,
     "correlation": op_correlation, "sharpe_inference": op_sharpe_inference,
     "ols": op_ols, "rolling_ols": op_rolling_ols, "factor_betas": op_factor_betas, "adf_kpss": op_adf_kpss,
@@ -1282,7 +1368,8 @@ def run(request):
             warnings.simplefilter("ignore")
             with np.errstate(all="ignore"):
                 result = OPS[op](args)
-        return {"ok": True, "op": op, "result": clean(result), "seconds": round(time.time() - started, 2)}
+        return {"ok": True, "op": op, "result": result if op == "calculate" else clean(result),
+                "seconds": round(time.time() - started, 2)}
     except ToolError as error:
         return {"ok": False, "op": op, "error": {"code": error.code, "message": str(error)}}
     except SystemExit as error:   # engine helpers raise SystemExit for missing caches

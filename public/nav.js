@@ -3,7 +3,11 @@
 (() => {
   if (document.querySelector(".suite-nav")) return;
   // Bump on UI changes: injected scripts/styles get ?v=<this> so browsers fetch the new copy.
-  const V = (window.__tmAssetVersion = "202611261010");
+  const V = (window.__tmAssetVersion = "202611280150");
+  const references = document.createElement("script");
+  references.type = "module";
+  references.src = `/chart-references.js?v=${V}`;
+  document.head.appendChild(references);
   if (!window.__tmClientLog) {
     const logger = document.createElement("script");
     logger.src = "/client-log.js?v=" + V;
@@ -45,9 +49,10 @@
   document.head.appendChild(pickerCss);
 
   const pages = [
-    ["/", "Dashboard", "Market data, history, ADX, strategy scanner and backtester"],
+    ["/", "Dashboard", "Market data, history, ADX and strategy scanner"],
     ["/ticker.html", "Charts", "Per-ticker chart, indicators, AI verdict, fundamentals/news, Buy/Sell"],
     ["/paper2.html", "Paper trading", "Swing + day-trading paper accounts, risk state, live trading panel"],
+    ["/paper-wizard.html", "Strategy lab", "Create, backtest, and publish a paper strategy"],
     ["/ops.html", "Research & data", "Backtests, walk-forward, normality, run jobs, data health, Schwab"],
     ["/ai.html", "AI analyst", "Command prompt, flags, verdicts, model and API keys, paper-trader decision chat"],
     ["/ops.html#logs", "Logs", "Server, browser and engine logs with filters"],
@@ -69,7 +74,8 @@
   });
   function updateActivePage() {
     const path = location.pathname === "/index.html" ? "/" : location.pathname;
-    const here = path === "/ops.html" && location.hash === "#logs" ? "/ops.html#logs" : path;
+    const here = path === "/ops.html" && location.hash === "#logs" ? "/ops.html#logs" :
+      path === "/paper-model.html" ? "/paper2.html" : path === "/indicator.html" ? "/ticker.html" : path;
     for (const link of pageLinks) {
       const active = link.getAttribute("href") === here;
       link.classList.toggle("active", active);

@@ -1,6 +1,7 @@
 // Swarm leaderboard for /paper2: 50 simulated $10k shadow accounts (engine/swarm.py; no orders, ever).
 // Shows the top variants by out-of-sample risk-adjusted return, the overfitting statistics and the distribution
 // across all accounts. Promoting a variant to the real paper account is a recommendation only.
+import { chartCsv } from "./chart-csv.js";
 if (!document.querySelector('link[href^="/swarm-panel.css"]')) {  // external stylesheet: the dashboard CSP blocks inline styles
   const link = document.createElement("link");
   link.rel = "stylesheet";
@@ -12,20 +13,6 @@ const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<
 const num = (x, d = 2) => (x == null || !Number.isFinite(Number(x)) ? "–" : Number(x).toFixed(d));
 const pct = (x, d = 1) => (x == null || !Number.isFinite(Number(x)) ? "–" : `${(Number(x) * 100).toFixed(d)}%`);
 const cls = (x) => (x == null ? "muted" : Number(x) > 0 ? "pos" : Number(x) < 0 ? "neg" : "muted");
-let sortKey = "wfOos";
-
-function describe(s) {
-  if (!s) return "?";
-  if (s.family === "production") return "production config (real paper account)";
-  if (s.family === "tsmom_baseline") return "TSMOM baseline 50/100";
-  const parts = [`TSMOM ${s.horizons?.join("/")}`, `vol ${s.target_vol}`, `max ${s.max_positions}`, s.rebalance,
-    `band ${s.band}`, `regime ${s.regime}`];
-  if (s.overlay) parts.push(`MR z${s.mr_entry_z}/${s.mr_lookback}d hold ${s.mr_max_hold}`);
-  if (s.trail_atr) parts.push(`trail ${s.trail_atr}ATR`);
-  if (s.tax_aware) parts.push("tax-aware");
-  return parts.join(", ");
-}
-
 function hist(h, label) {
   if (!h || !h.counts?.length) return "";
   const max = Math.max(...h.counts, 1);
@@ -44,18 +31,11 @@ function testRow(name, t) {
     <td>${t.significantHolm?.length ?? 0}</td><td>${t.significantBH?.length ?? 0}</td><td>${num(t.championP, 3)}</td></tr>`;
 }
 
-function value(row, key) {
-  if (key === "rank") return -(row.selectionRank ?? 1e9);
-  if (key === "holdout") return row.holdout?.sharpe ?? -1e9;
-  return row.wfOos?.sharpe ?? -1e9;
-}
-
 function render(doc) {
   const box = $("swarm-panel");
   const sw = doc.swing || {}, dt = doc.daytrade || {}, b = doc.benchmarks || {}, dist = doc.distribution || {};
   const champ = (doc.leaderboard || []).find((r) => r.id === sw.champion);
   const verdict = doc.verdict || {};
-  const rows = (doc.leaderboard || []).filter((r) => r.ok).sort((a, c) => value(c, sortKey) - value(a, sortKey)).slice(0, 15);
   const dsr = sw.deflatedSharpePre || {}, pbo = sw.pboPre || {};
   const t = sw.tests || {}, dtt = dt.tests || {};
   const fw = doc.forward || {};
@@ -82,21 +62,6 @@ function render(doc) {
     <table><tr><th>benchmark : period</th><th>bench Sharpe</th><th>White RC p</th><th>Hansen SPA p</th><th>Holm sig.</th><th>BH sig.</th><th>champion p</th></tr>
       ${testRow("TSMOM baseline : holdout", t["tsmom_baseline:holdout"])}${testRow("SPY : holdout", t["spy:holdout"])}
       ${testRow("TSMOM baseline : pre-holdout", t["tsmom_baseline:preHoldout"])}${testRow("SPY : pre-holdout", t["spy:preHoldout"])}</table>
-    <h3>Leaderboard (top 15)
-      <select id="swarm-sort">
-        <option value="wfOos" ${sortKey === "wfOos" ? "selected" : ""}>by walk-forward out-of-sample Sharpe</option>
-        <option value="rank" ${sortKey === "rank" ? "selected" : ""}>by selection rank (pre-holdout)</option>
-        <option value="holdout" ${sortKey === "holdout" ? "selected" : ""}>by holdout Sharpe (look only — choosing on this is overfitting)</option>
-      </select></h3>
-    <table><tr><th>acct</th><th>rank</th><th>config</th><th>WF OOS Sharpe</th><th>holdout Sharpe</th><th>holdout return</th><th>holdout maxDD</th>
-      <th>after-tax Sharpe</th><th>turnover/yr</th><th>p vs TSMOM (Holm)</th><th>p vs SPY (Holm)</th><th>day-trade holdout Sharpe</th></tr>
-      ${rows.map((r) => `<tr${r.id === sw.champion ? ' class="sw-champ"' : ""}><td>${r.id}${r.eligible ? "" : ' <span class="neg" title="PDT breach: disqualified">PDT</span>'}</td>
-        <td>${r.selectionRank ?? "–"}</td><td class="sw-cfg">${esc(describe(r.swing))}</td>
-        <td class="${cls(r.wfOos?.sharpe)}">${num(r.wfOos?.sharpe)}</td><td class="${cls(r.holdout?.sharpe)}">${num(r.holdout?.sharpe)}</td>
-        <td class="${cls(r.holdout?.totalReturn)}">${pct(r.holdout?.totalReturn)}</td><td>${pct(r.holdout?.maxDrawdown)}</td>
-        <td>${num(r.holdout?.afterTaxSharpe)}</td><td>${num(r.turnoverAnnual, 1)}×</td>
-        <td>${num(r.holdoutVsTsmom?.p, 3)} (${num(r.holdoutVsTsmom?.holm, 2)})</td><td>${num(r.holdoutVsSpy?.p, 3)} (${num(r.holdoutVsSpy?.holm, 2)})</td>
-        <td class="${cls(r.orbHoldout?.sharpe)}">${num(r.orbHoldout?.sharpe)}</td></tr>`).join("")}</table>
     <h3>Distribution across all accounts</h3>
     <p class="muted">Holdout Sharpe median ${num(dist.holdoutSharpe?.median)} (p10 ${num(dist.holdoutSharpe?.p10)}, p90 ${num(dist.holdoutSharpe?.p90)}) ·
       beat TSMOM on the holdout: ${pct(dist.shareBeatingTsmomHoldout, 0)} · beat SPY: ${pct(dist.shareBeatingSpyHoldout, 0)} ·
@@ -111,7 +76,12 @@ function render(doc) {
   // Histogram sizes are data: set them through the DOM (allowed by the CSP) instead of style="" attributes.
   box.querySelectorAll(".sw-bin[data-w]").forEach((el) => { el.style.width = el.dataset.w + "%"; });
   box.querySelectorAll(".sw-bar[data-h]").forEach((el) => { el.style.height = el.dataset.h + "px"; });
-  $("swarm-sort")?.addEventListener("change", (e) => { sortKey = e.target.value; render(doc); });
+  box.querySelectorAll(".sw-hist").forEach((el, index) => {
+    const charts = [dist.preSharpeHistogram, dist.holdoutSharpeHistogram].filter((h) => h?.counts?.length);
+    const h = charts[index];
+    chartCsv(el, `swarm-sharpe-histogram-${index + 1}`,
+      () => [["lower_sharpe", "upper_sharpe", "strategies"], h.counts.map((count, i) => [h.edges[i], h.edges[i + 1], count])]);
+  });
 }
 
 async function renderSwarm() {

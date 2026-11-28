@@ -46,6 +46,8 @@ ALFREDGRAPH = "https://alfred.stlouisfed.org/graph/alfredgraph.csv"
 FRED_API = "https://api.stlouisfed.org/fred"
 BLS_API = "https://api.bls.gov/publicAPI/v2/timeseries/data/"
 BLS_ICS = "https://www.bls.gov/schedule/news_release/bls.ics"
+BEA_SCHEDULE = "https://www.bea.gov/news/schedule/full"
+BEA_RELEASES = "https://www.bea.gov/news/current-releases"
 FED_MONETARY_RSS = "https://www.federalreserve.gov/feeds/press_monetary.xml"
 FED_CALENDAR = "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
 FISCAL_UPCOMING = "https://api.fiscaldata.treasury.gov/services/api/fiscal_service/v1/accounting/od/upcoming_auctions"
@@ -537,6 +539,41 @@ BLS_ICS_TO_EVENTS = {
     "eci": ("eci",),
 }
 
+def bea_event_ids(title):
+    if re.match(r"Personal Income and Outlays\b", title, re.IGNORECASE):
+        return ("pce", "core_pce")
+    if re.match(r"(?:GDP\s*\(|Gross Domestic Product,)", title, re.IGNORECASE) and "quarter" in title.lower():
+        return ("gdp",)
+    return ()
+
+
+def bea_release_link(html, event_id, release_day):
+    """Find a published release for the exact day in BEA's current releases table."""
+    published = date.fromisoformat(release_day)
+    expected = published.strftime("%B") + f" {published.day}, {published.year}"
+    for row in re.findall(r"<tr\b[^>]*>.*?</tr>", html, re.IGNORECASE | re.DOTALL):
+        link = re.search(r'href=["\'](/news/20\d{2}/[a-z0-9-]+)["\'][^>]*>(.*?)</a>', row, re.IGNORECASE | re.DOTALL)
+        if link and event_id in bea_event_ids(_strip_tags(link.group(2))) and expected in _strip_tags(row):
+            return "https://www.bea.gov" + link.group(1)
+    return None
+
+
+def parse_bea_schedule(html, year):
+    for row in re.findall(r"<tr\b[^>]*>.*?</tr>", html, re.IGNORECASE | re.DOTALL):
+        cells = [_strip_tags(cell) for cell in re.findall(r"<td\b[^>]*>(.*?)</td>", row, re.IGNORECASE | re.DOTALL)]
+        if len(cells) < 3:
+            continue
+        when = re.search(r"([A-Z][a-z]+ \d{1,2})\s+(\d{1,2}:\d{2}\s*[AP]M)", cells[0].replace("&nbsp;", " "))
+        if not when:
+            continue
+        try:
+            day = datetime.strptime(f"{when.group(1)} {year}", "%B %d %Y").date()
+            clock = datetime.strptime(when.group(2), "%I:%M %p").strftime("%H:%M")
+        except ValueError:
+            continue
+        for event_id in bea_event_ids(cells[2]):
+            yield event_id, day, clock
+
 
 def fetch_official_schedules(start, end, opener=None):
     """Pull official calendars and return (rows, notes, source_names).
@@ -577,6 +614,19 @@ def fetch_official_schedules(start, end, opener=None):
         notes.append(f"BLS ICS: {n} dated releases in window.")
     except Exception as error:  # noqa: BLE001
         notes.append(f"BLS ICS unavailable: {error}")
+
+    try:
+        text, _, _ = grab(BEA_SCHEDULE, accept="text/html")
+        year = datetime.now(ET).year
+        dated = [(event_id, day, clock) for event_id, day, clock in parse_bea_schedule(text, year) if start <= day <= end]
+        for event_id, day, clock in dated:
+            event = dict(event_by_id(event_id), time=clock)
+            rows.append(_row(event, day, source="bea_schedule", period=day.isoformat()[:7]))
+        if dated:
+            used.append("bea_schedule")
+        notes.append(f"BEA schedule: {len(dated)} national GDP and PCE releases.")
+    except Exception as error:
+        notes.append(f"BEA schedule unavailable: {error}")
 
     # Fed calendar HTML + published dates already in the fallback.
     try:

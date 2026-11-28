@@ -1,0 +1,23 @@
+.model-sheet { max-width: 1500px; margin: 0 auto; }
+.model-head { padding: 18px 0 0; }
+.model-head h1 { font-size: clamp(1.6rem, 3vw, 2.35rem); margin-bottom: 16px; }
+.model-head p { margin: 0 0 6px; }
+.model-grid:not([hidden]) { display: grid; grid-template-columns: minmax(0, 1.85fr) minmax(18rem, 1fr); gap: 14px; }
+.model-grid aside, .model-main { min-width: 0; }
+.model-box { border: 1px solid #2a323c; border-radius: 10px; background: #131b22; padding: 13px 16px; margin-bottom: 12px; }
+.model-box h2 { margin: 0 0 10px; }
+.model-box li { margin: .35em 0; }
+.model-box dt { font-size: .82rem; color: #a5b0bd; margin-top: .55em; }
+.model-box dd { margin: 2px 0 0; }
+.model-box pre, .brief-copy { white-space: pre-wrap; overflow-wrap: anywhere; }
+.model-chart { height: 235px; margin: 12px 0 4px; }
+.model-chart canvas { max-width: none; }
+.model-scroll { overflow-x: auto; max-width: 100%; }
+.model-toolbar { display: flex; gap: 10px 18px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
+.model-toolbar :is(input, select), #model-series { color: inherit; background: #161e26; border: 1px solid #3a444f; padding: 5px 7px; border-radius: 5px; }
+.model-table th button { padding: 4px 6px; background: transparent; border: 0; font: inherit; color: #d1dce7; }
+.model-table td:nth-child(2), .model-table th:nth-child(2) { text-align: left; min-width: 14rem; white-space: normal; }
+.model-cell-note { display: block; font-size: 11px; }
+.chart-csv { margin: 5px 0 8px; }
+@media (max-width: 820px) { .model-grid:not([hidden]) { grid-template-columns: 1fr; } }
+#model-trades { max-height: 29rem; overflow: auto; }

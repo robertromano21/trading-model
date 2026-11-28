@@ -1,0 +1,45 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Strategy lab · Paper Trading</title><link rel="stylesheet" href="/paper2.css"><link rel="stylesheet" href="/paper-wizard.css">
+<script src="/nav.js"></script><script src="/assets/chart.umd.js"></script><script type="module" src="/paper-wizard.js"></script></head>
+<body><main class="strategy-lab">
+<header class="lab-heading"><div><a href="/paper2.html#model-leaderboard">Paper trading</a><h1>Strategy lab</h1><p>Build a paper strategy, compare tests, and publish the run you want on the leaderboard.</p></div><div class="lab-actions"><button type="button" id="lab-analyst" disabled>Ask the analyst</button><button type="submit" form="strategy-design" class="lab-primary">Run backtest</button><button type="button" id="lab-publish" disabled>Publish selected run</button></div></header>
+<div class="lab-grid">
+<form id="strategy-design" class="lab-panel">
+  <header><h2>Strategy design</h2><select id="lab-preset" aria-label="Load preset"><option value="">Load preset</option><option value="momentum">ETF momentum</option><option value="reversal">Stock reversal</option><option value="currency">Currency rotation</option><option value="mixed">Balanced sleeves</option></select></header>
+  <label>Name<input name="name" value="My paper strategy" maxlength="60"></label>
+  <label>Universe<input name="tickers" value="SPY, QQQ, IWM, TLT, GLD" placeholder="SPY, TLT, GLD" maxlength="900"></label>
+  <label>Eligible assets<select name="universeType"><option value="default">Strategy defaults</option><option value="etf">Core ETFs</option><option value="stocks">Stocks</option><option value="all">Stocks and ETFs</option></select></label>
+  <div class="lab-fields"><label>Starting equity ($)<input name="equity" type="number" required min="1000" max="1000000" value="10000"></label><label>Cash reserve (%)<input name="reserve" type="number" required min="25" max="95" step="any" value="25"></label></div>
+  <label>Allocation<select name="allocationMode"><option value="model">Let the model decide</option><option value="fixed">Set investment weights</option></select></label>
+  <div id="lab-allocations" hidden><div id="lab-weight-fields" class="lab-fields"></div><p id="lab-weight-total" class="lab-caption" aria-live="polite"></p></div>
+  <fieldset><legend>Strategy sleeves</legend>
+    <label class="lab-toggle"><input type="checkbox" name="trend" checked> Trend following</label>
+    <div class="lab-fields" id="momentum-fields">
+      <label>Fast lookback<input name="fast" type="number" required min="5" max="300" value="50"></label>
+      <label>Slow lookback<input name="slow" type="number" required min="10" max="400" value="100"></label>
+      <label>Target volatility (%)<input name="momentumVol" type="number" required min="1" max="50" step="any" value="10"></label>
+      <label>Volatility lookback (days)<input name="volWindow" type="number" min="20" max="200" placeholder="60"></label>
+      <label>Rebalance<select name="frequency"><option value="W-FRI">Weekly</option><option value="D">Daily</option><option value="ME">Monthly</option></select></label>
+    </div>
+    <label class="lab-toggle"><input type="checkbox" name="reversal"> Mean reversion</label>
+    <div class="lab-fields" id="reversal-fields" hidden>
+      <label>Lookback<input name="lookback" type="number" required min="5" max="125" value="10"></label>
+      <label>Entry z-score<input name="entryZ" type="number" required min="-5" max="-0.5" step="any" value="-2"></label>
+      <label>Exit z-score<input name="exitZ" type="number" min="-1" max="2" step="any" placeholder="0"></label>
+      <label>Fixed regime volatility percentile<input name="regimePercentile" type="number" min="5" max="95" step="any" placeholder="60"></label>
+      <label>Maximum hold (days)<input name="hold" type="number" required min="1" max="60" value="10"></label>
+      <label>Stop (ATR multiple)<input name="atr" type="number" required min="0.5" max="8" step="any" value="3"></label>
+    </div>
+    <label class="lab-toggle"><input type="checkbox" name="bonds" disabled> Bond sleeve</label>
+    <label class="lab-toggle"><input type="checkbox" name="regime" disabled> HMM regime filter</label>
+  </fieldset>
+  <div class="lab-fields"><label>Maximum positions<input name="positions" type="number" required min="1" max="20" value="5"></label>
+  <label>Position cap (% of equity)<input name="positionCap" type="number" min="1" max="75" step="any" placeholder="Strategy default"></label></div>
+  <details><summary>Backtest dates</summary><div class="lab-fields"><label>First evaluation date<input name="start" type="date"></label><label>Last evaluation date<input name="end" type="date"></label></div></details>
+  <p class="lab-caption">Bond and regime settings are available with both strategy sleeves enabled.</p>
+</form>
+<section class="lab-panel lab-results"><header><h2>Backtest results</h2><span id="lab-status" role="status" aria-live="polite"></span></header>
+  <div id="lab-metrics" class="lab-metrics"></div><div class="lab-plot" id="lab-chart-wrap" hidden><canvas id="lab-chart" role="img" aria-label="Monthly backtest equity"></canvas></div>
+  <div id="lab-placement"></div><div id="lab-runs"></div>
+</section>
+</div></main></body></html>

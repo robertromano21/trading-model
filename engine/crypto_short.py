@@ -301,7 +301,7 @@ def make_design():
 
 
 # ====================================================================== simulator (hourly grid, vectorised over variants)
-def simulate(P, decide_idx, WL, ES, stops, instrument, masks, nav=None, k=-1.0, start_i=0, end_i=None):
+def simulate(P, decide_idx, WL, ES, stops, instrument, masks, nav=None, k=-1.0, start_i=0, end_i=None, paper_policy=False):
     """P: hourly prices (BTC, ETH). decide_idx[d]: grid index of day d's UTC close; WL (D x V x 2) long weights and
     ES (D x V) short exposure (in -1x units) decided at that close. Returns daily equity (D x V) at the decision hours.
     instrument: etf | etf_ext | cme | perp. ETF value follows `nav` (k-x daily reset); others are linear shorts."""
@@ -314,6 +314,10 @@ def simulate(P, decide_idx, WL, ES, stops, instrument, masks, nav=None, k=-1.0, 
     qL = np.zeros((V, 2))
     u = np.zeros(V)            # ETF units (etf) or BTC units short (linear)
     entry = np.full(V, np.nan)
+    entry_nav = np.full(V, np.nan)
+    profit_taken = np.zeros(V, bool)
+    spot_basis = np.zeros((V, 2))
+    spot_trimmed = np.zeros((V, 2), bool)
     pend = np.full(V, np.nan)  # pending short exposure target
     lock = np.zeros(V, bool)
     etf = instrument.startswith("etf")
@@ -323,6 +327,8 @@ def simulate(P, decide_idx, WL, ES, stops, instrument, masks, nav=None, k=-1.0, 
     eq_out = np.full((D, V), np.nan)
     day_at = {int(i): d for d, i in enumerate(decide_idx)}
     traded_short = np.zeros(V)
+    from paper_cash import FORWARD_START, MAX_INVESTED, PROFIT_FRACTION, PROFIT_TRIGGER
+    policy_start = pd.Timestamp(FORWARD_START, tz=P.index.tz)
 
     def equity(i):
         ev = cash + qL @ PX[i]
@@ -331,37 +337,61 @@ def simulate(P, decide_idx, WL, ES, stops, instrument, masks, nav=None, k=-1.0, 
     for i in range(start_i, end_i):
         if not np.isfinite(B[i]):
             continue
+        use_policy = paper_policy and P.index[i] >= policy_start
+        if use_policy:
+            trim = (qL > 0) & ~spot_trimmed & (PX[i] >= spot_basis * (1 + PROFIT_TRIGGER))
+            sale = np.where(trim, qL * PROFIT_FRACTION, 0)
+            qL -= sale
+            cash += np.nansum(sale * PX[i], axis=1) * (1 - SPOT_COST)
+            spot_trimmed |= trim
         d = day_at.get(i)
         if d is not None:
             eq = equity(i)
             eq_out[d] = eq
             # long leg: spot BTC/ETH trades 24/7 at the UTC close (Schwab Crypto cost), 5% band
             tgt = WL[d] * (ES[d] <= 0)[:, None]
+            if use_policy:
+                tgt = tgt * np.minimum(1.0, MAX_INVESTED / np.maximum(tgt.sum(axis=1), 1e-9))[:, None]
             cur = (qL * PX[i]) / np.where(eq > 0, eq, np.nan)[:, None]
+            if use_policy:
+                tgt = np.where(spot_trimmed, np.minimum(tgt, cur), tgt)
             diff = np.nan_to_num(tgt - cur)
             mask = (np.abs(diff) > 0.05) | ((tgt <= 1e-9) & (qL > 0))
             dv = np.where(mask, diff * eq[:, None], 0.0)
             dv = np.where((tgt <= 1e-9) & (qL > 0), -qL * PX[i], dv)
             dv[np.abs(dv) < cr.MIN_TRADE] = 0.0
+            if paper_policy:
+                spot_basis = np.where((qL <= 1e-9) & (dv > 0), PX[i], spot_basis)
             qL += dv / PX[i]
+            spot_trimmed &= qL > 1e-9
             cash -= dv.sum(axis=1) + np.abs(dv).sum(axis=1) * SPOT_COST
             # short leg: new target becomes a pending order for the next allowed fill
             lock &= ES[d] > 0
             pend = np.where(lock, 0.0, ES[d])
+            if use_policy and etf:
+                pend = np.minimum(pend, MAX_INVESTED * abs(k))
         # stops: BTC +X% over the short entry, only seen on allowed hours
         if allowed[i]:
-            hold = (u > 0) & np.isfinite(stop_arr)
-            if hold.any():
-                hit = hold & (B[i] >= entry * (1 + stop_arr))
-                if hit.any():
-                    pend = np.where(hit, 0.0, pend)
-                    lock |= hit
+            hit = (u > 0) & np.isfinite(stop_arr) & (B[i] >= entry * (1 + stop_arr))
+            if hit.any():
+                pend = np.where(hit, 0.0, pend)
+                lock |= hit
+            if use_policy and etf:
+                reduce = (u > 0) & ~profit_taken & ~hit & (N[i] >= entry_nav * (1 + PROFIT_TRIGGER)) & (pend != 0)
+                if reduce.any():
+                    proceeds = np.where(reduce, u * PROFIT_FRACTION * N[i], 0)
+                    traded_short += proceeds / np.maximum(equity(i), 1e-9)
+                    cash += proceeds * (1 - cost)
+                    u = np.where(reduce, u * (1 - PROFIT_FRACTION), u)
+                    profit_taken |= reduce
             todo = np.isfinite(pend)
             if todo.any():
                 eq = equity(i)
                 price = N[i] if etf else B[i]
                 cur_x = (u * N[i]) * abs(k) / np.where(eq > 0, eq, np.nan) if etf else (u * B[i]) / np.where(eq > 0, eq, np.nan)
                 cur_x = np.nan_to_num(cur_x)
+                if use_policy:
+                    pend = np.where(profit_taken, np.minimum(pend, cur_x), pend)
                 change = todo & ((np.abs(pend - cur_x) > 0.05) | ((pend <= 1e-9) & (u > 0)) | ((pend > 0) & (u <= 0)))
                 if change.any():
                     tgt_units = np.where(pend > 0, pend * eq / (abs(k) if etf else 1.0) / price, 0.0)
@@ -373,7 +403,10 @@ def simulate(P, decide_idx, WL, ES, stops, instrument, masks, nav=None, k=-1.0, 
                         cash += du * price - notional * cost      # selling short adds proceeds
                     opened = change & (u <= 0) & (tgt_units > 0)
                     entry = np.where(opened, B[i], np.where(tgt_units <= 0, np.nan, entry))
+                    if etf and paper_policy:
+                        entry_nav = np.where(opened, price, entry_nav)
                     u = np.where(change, tgt_units, u)
+                    profit_taken &= u > 0
                     traded_short += notional / np.maximum(eq, 1e-9)
                 pend = np.where(todo, np.nan, pend)
     return eq_out, traded_short
@@ -630,7 +663,8 @@ def paper(write=True):
         dates_f, decide_f = dates[keep], decide[keep]
         WL, ES, f = build_inputs(specs, close, drivers, dates_f)
         nav = synthetic_nav(P["BTC"], masks["reset"], -2.0, ER)
-        eq, _ = simulate(P, decide_f, WL, ES, [s["stop"] for s in specs], "etf", masks, nav=nav, k=-2.0, start_i=int(decide_f[0]))
+        eq, _ = simulate(P, decide_f, WL, ES, [s["stop"] for s in specs], "etf", masks, nav=nav, k=-2.0,
+                         start_i=int(decide_f[0]), paper_policy=True)
         last = eq[-1]
         for j, s in enumerate(specs):
             short_on = ES[-1, j] > 0

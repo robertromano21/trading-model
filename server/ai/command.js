@@ -71,7 +71,7 @@ export function parseSlash(text) {
   const args = m[2].split(/[\s,]+/).filter(Boolean).map((a) => a.toUpperCase());
   const map = { ask: "ASK_STOCK", flag: "FLAG_TICKERS", decide: "DECISION", decision: "DECISION", data: "DATA",
     portfolio: "PORTFOLIO", market: "MARKET", help: "HELP", compare: "COMPARE", verdicts: "VERDICTS",
-    note: "NOTE", memory: "MEMORY", recall: "MEMORY", tool: "TOOL", run: "TOOL" };
+    note: "NOTE", memory: "MEMORY", recall: "MEMORY", tool: "TOOL", run: "TOOL", python: "TOOL" };
   const intent = map[m[1].toLowerCase()] || "HELP";
   if (intent === "TOOL") return { intent, tickers: [], question: text.trim(), source: "slash" };
   if (intent === "NOTE" || intent === "MEMORY") return { intent, tickers: args.filter((a) => /^[A-Z]{1,5}(\.[A-Z])?$/.test(a)), question: text.trim(), source: "slash" };
@@ -128,6 +128,8 @@ Commands:
   /verdicts               latest stored verdicts
   /note NVDA <text>       save a note to the analyst's memory (ticker optional)
   /memory NVDA <query>    show what the analyst remembers (MiniLM recall, fixed budget)
+  /python <task>         run a custom calculation or formula prototype in hosted Python
+  /tool SAVED_FORMULAS <term>   find the app's implemented formulas and saved drafts
   /tool TOOL[/METHOD] TICKERS key=value   run a computation directly, e.g. /tool STATS/NORMALITY NVDA horizons=[1,5,20],
                           /tool RUN_BACKTEST/TSMOM max_positions=5, /tool RISK NVDA horizon=5, /tool VOL_FORECAST NVDA
                           (tools: RUN_BACKTEST WALK_FORWARD DAYTRADE_BACKTEST RULE_STUDY PAPER_STATUS STATS ECONOMETRICS

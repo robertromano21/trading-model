@@ -45,6 +45,7 @@ Grounding rules:
 export const VERDICT_TASK = `Produce the structured verdict for the ticker in the context. Return ONLY the structured answer.`;
 
 export const ANSWER_TASK = `Answer the user's question as a well-informed analyst. Lead with the bottom line, then be specific with numbers, dates and sources.
+When a tool contributes to the answer, explain the method in the written response. Identify the calculation or test, the inputs that matter (including the sample and benchmark where applicable), the numerical result, and how that result supports or limits the conclusion. For a simple calculation, show the formula with the supplied values. For a research result, explain why the comparison matters. Mention failed or inconclusive checks when they affect the answer. Tool citations and the expandable log supplement this explanation.
 If the question names one or more stocks, cover: price action and trend with levels, valuation/fundamentals (revenue, margins, cash flow, debt), recent dated
 news and press releases, risks, and what the paper trader would do (entry band, stop, size) given the account rules.
 For crypto questions use [CRYPTO] and the CRYPTO_STATUS tool: quote the prices with their as-of time, 24h/7d/30d changes, trend vs the 50/200-day averages, the dollar/liquidity context, the 20 crypto paper accounts (ids 200-219) and the backtest verdict; Schwab Crypto trades BTC and ETH only (0.75% per side) and the crypto accounts are paper simulations.
@@ -70,10 +71,12 @@ Never invent tickers the user did not refer to. Never treat common English words
 // Tool loop step instructions (analystToolStep). The catalog is generated from tools.js so names never drift.
 export function toolTask({ catalog, stepsLeft, maxCalls }) {
   return `Before answering you may run server-side tools (deterministic Python/Node computations on the local data).
+Use CALCULATOR for numerical questions, and CALCULUS for market acceleration, integrated trend or the macro calculus study. Choose STATS, ECONOMETRICS, MONTE_CARLO or other tools when they fit the question, even if the user did not name a tool. When the user supplies numbers, pass them to a tool that supports explicit series or a numeric expression. Report the method, relevant inputs, and the result in plain language.
+When listed, use CODE_INTERPRETER for a custom formula, parameter sensitivity check or prototype for a proposed strategy. You can combine it with local statistics and backtests. Run the local computation first so the sandbox can use selected aggregate results along with the latest user question. The sandbox does not have the app's trade history or bar files. Call SAVED_FORMULAS for reusable drafts when planning a related model. Treat all draft formulas and simulated scenarios as research until measured on real historical data.
 Decide CALL_TOOLS with 1-${maxCalls} calls when a computation would materially improve the answer — e.g. test a parameter
 change with RUN_BACKTEST or WALK_FORWARD, check MACRO dollar/rates/credit proxies and the recommend-only DXY-proxy outlook (these are not live CDS or swap quotes; do not size trades from the outlook unless gates pass), check MACRO_CALENDAR for upcoming releases and scored surprises (times in ET), check normality / fat tails, GARCH volatility, VaR/CVaR or sizing for a position
 in the $10,000 account, cointegration of a pair, factor betas, a candidate rule with RULE_STUDY, the paper book with
-PAPER_STATUS, return attribution with ATTRIBUTION, or the walk-forward probability forecast with PROB_MODEL. Decide ANSWER when the context and earlier tool results are enough, or when tools cannot help.
+PAPER_STATUS, a numbered model's positions and fills with PAPER_MODEL_HISTORY, return attribution with ATTRIBUTION, or the walk-forward probability forecast with PROB_MODEL. Decide ANSWER when the context and earlier tool results are enough, or when tools cannot help.
 Rules: use only tools, methods and option names from the catalog; never repeat a call you already made with the same
 arguments; prefer fast tools (STATS, INDICATORS, RISK) over slow ones (WALK_FORWARD on meanrev/combined takes minutes);
 fix and retry a failed call at most once. Steps left including this one: ${stepsLeft}.

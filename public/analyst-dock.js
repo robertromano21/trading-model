@@ -115,7 +115,8 @@
   function conversation() {
     return chat.entries.filter((entry) => entry.type === "user" || (entry.type === "analyst" && entry.v?.kind !== "confirm"))
       .slice(-8).map((entry) => entry.type === "user" ? { role: "user", content: entry.text }
-        : { role: "assistant", content: [entry.v?.explanation, entry.v?.answer || entry.v?.text || entry.v?.prompt].filter(Boolean).join("\n").slice(0, 2000) })
+        : { role: "assistant", content: [entry.v?.explanation, entry.v?.answer || entry.v?.text || entry.v?.prompt,
+          entry.v?.changes?.map(({ field, value }) => `${field} = ${value}`).join("; ")].filter(Boolean).join("\n").slice(0, 2000) })
       .filter((message) => message.content);
   }
   function loadLogLayout() {
@@ -136,6 +137,17 @@
   }
 
   // Keep only what the renderer needs (no raw research blobs in storage).
+  function compactTools(reply) {
+    const runs = Array.isArray(reply.tools) ? reply.tools : reply.run ? [reply.run] : [];
+    return runs.slice(0, 12).filter((r) => r?.tool).map((r) => ({
+      tool: String(r.tool).slice(0, 60), method: String(r.method ?? "").slice(0, 60),
+      runtime: { python: "Python", node: "Node.js", "hosted-python": "OpenAI Code Interpreter" }[r.runtime] || "",
+      ms: Number.isFinite(r.ms) ? r.ms : null, ok: r.ok === true, cached: r.cached === true,
+      logId: Number.isSafeInteger(r.logId) && r.logId > 0 ? r.logId : null,
+      summary: String(r.summary ?? r.error?.message ?? "").slice(0, 800),
+    }));
+  }
+
   function compact(v) {
     if (!v || typeof v !== "object") return { kind: "text", text: String(v ?? "") };
     if (v.type === "choice" || v.kind === "choice") {  // e.g. BTC: crypto or the stock? -> clickable options
@@ -152,13 +164,19 @@
     }
     if (v.kind === "action" || v.kind === "clarify" || v.kind === "manual" || v.kind === "cancelled" || (v.kind === "error" && v.text)) {
       const keep = { kind: v.kind, label: String(v.label || "").slice(0, 200), text: String(v.answer || v.text || "").slice(0, 8000),
-        explanation: String(v.explanation || "").slice(0, 4000) };
+        explanation: String(v.explanation || "").slice(0, 4000), tools: compactTools(v) };
       if (v.table && Array.isArray(v.table.columns) && Array.isArray(v.table.rows)) {
         keep.table = { columns: v.table.columns.slice(0, 8).map((c) => String(c).slice(0, 40)), rows: v.table.rows.slice(0, 12).map((r) => (Array.isArray(r) ? r : []).slice(0, 8).map((c) => String(c ?? "").slice(0, 60))) };
       }
       return keep;
     }
     const keep = { kind: v.kind || v.type || "answer" };
+    keep.tools = compactTools(v);
+    if (keep.kind === "strategy-lab" && Array.isArray(v.changes) && v.changes.length) {
+      keep.changes = v.changes.slice(0, 24).map(({ field, value, label }) =>
+        ({ field: String(field).slice(0, 40), value: String(value).slice(0, 2000), label: String(label || field).slice(0, 120) }));
+      keep.draft = String(v.draft || "").slice(0, 16000);
+    }
     for (const k of ["answer", "text", "explanation", "message", "prompt", "stance", "conviction", "source", "model", "error"]) if (v[k] != null) keep[k] = String(v[k]).slice(0, 12000);
     if (Array.isArray(v.followUps)) keep.followUps = v.followUps.slice(0, 4).map((x) => String(x).slice(0, 200));
     if (Array.isArray(v.levels)) keep.levels = v.levels.slice(0, 8).map((l) => ({ label: String(l.label ?? ""), price: l.price }));
@@ -166,7 +184,7 @@
     if (Array.isArray(v.decisions)) keep.decisions = v.decisions.slice(0, 30).map((d) => ({ ticker: d.ticker, usable: !!d.usable, flag: d.flag, action: d.action, sizeScale: d.sizeScale, stop: d.stop, reason: d.reason }));
     if (v.kind === "job" && v.result) keep.text = String(v.result).slice(0, 4000);
     if (!keep.answer && !keep.text && (keep.message || keep.prompt)) keep.text = keep.message || keep.prompt;
-    if (!keep.answer && !keep.text && !keep.decisions) keep.text = JSON.stringify(v.research || v.verdicts || v.run || v, null, 1).slice(0, 4000);
+    if (!keep.answer && !keep.text && !keep.decisions && v.kind !== "tool") keep.text = JSON.stringify(v.research || v.verdicts || v, null, 1).slice(0, 4000);
     return keep;
   }
 
@@ -213,11 +231,25 @@
     return out.join("");
   }
 
+  function renderToolLogs(runs) {
+    if (!runs?.length) return "";
+    const items = runs.map((run) => {
+      const name = [run.tool, run.method === "DEFAULT" ? "" : run.method].filter(Boolean).join(" / ");
+      const status = [run.runtime, run.ok ? "Completed" : "Failed", run.cached ? "Cached" : "",
+        Number.isFinite(run.ms) ? `${run.ms} ms` : ""].filter(Boolean).join(" · ");
+      const id = Number.isSafeInteger(run.logId) && run.logId > 0 ? ` data-tool-log="${run.logId}"` : "";
+      return `<details class="tmc-tool-log"${id}><summary>${esc(name)} <span>${esc(status)}</span></summary>`
+        + `<pre class="tmc-tool-output">${esc(run.summary)}</pre></details>`;
+    }).join("");
+    return `<details class="tmc-tool-logs"><summary>Math and Python logs (${runs.length})</summary>${items}</details>`;
+  }
+
   function renderReply(v) {
     if (v.kind === "choice") {
       const opts = (v.options || []).map((o, i) => `<button type="button" class="tmc-opt" data-value="${esc(o.value)}" title="Press ${i + 1} or click">${i + 1}. ${esc(o.label)}</button>`).join("");
       return `<p>${esc(v.prompt)}</p>` + (opts ? `<div class="tmc-fus tmc-opts">${opts}</div><div class="tmc-hint">Press 1-${v.options.length} or click an option.</div>` : "");
     }
+    if (v.kind === "tool") return markdown(v.explanation || v.text || "");
     if (v.kind === "confirm") {
       const sm = v.summary || {}, open = v.status === "open";
       const done = { allowed: "Allowed", cancelled: "Cancelled — nothing changed", expired: "Expired — nothing changed", failed: "Allowed (it failed; see below)" }[v.status] || "";
@@ -345,7 +377,7 @@
       }));
       chatSelect.value = chat.id;
     }
-    function openChat(next) {
+    function openChat(next, focus = true) {
       if (busy || !next || next.id === chat.id) return;
       chat.entries = readChat(chat.id)?.entries ?? chat.entries;
       for (const entry of chat.entries) {
@@ -363,7 +395,7 @@
       save();
       setFilter("analyst");
       renderChats();
-      setMode("full", true);
+      setMode("full", focus);
     }
 
     let layout = loadLogLayout();
@@ -493,13 +525,40 @@
       if (isAlert(e)) div.dataset.alert = "";
       let body;
       if (t === "user") body = `<span class="tmc-cmd">&gt; ${esc(e.text)}</span>`;
-      else if (t === "pending") body = `<em class="tmc-work">Working… gathering quotes, history, filings and news<span class="tmc-dots"></span></em>`;
+      else if (t === "pending") body = `<em class="tmc-work">${e.strategyLab ? "Reviewing the strategy and running relevant checks…" : "Working… gathering quotes, history, filings and news"}<span class="tmc-dots"></span></em>`;
       else if (t === "err") body = `${esc(e.text)}${e.retry ? ` <button type="button" class="tmc-fu tmc-retry">Ask again</button>` : ""}`;
-      else if (t === "analyst") body = renderReply(e.v || {}).replace(e.picked ? /class="tmc-opt"/g : /$^/, 'class="tmc-opt" disabled');
+      else if (t === "analyst") body = renderReply(e.v || {}).replace(e.picked ? /class="tmc-opt"/g : /$^/, 'class="tmc-opt" disabled')
+        + renderToolLogs(e.v?.tools);
       else body = (e.title ? `<strong>${esc(e.title)}</strong>${e.text ? " — " : ""}` : "") + esc(e.text);
+      if (t === "analyst" && e.v?.kind === "strategy-lab" && e.v.changes?.length) {
+        body += '<p><strong>Proposed settings</strong></p>' + renderTable(["Setting", "Value"],
+          e.v.changes.map(({ label, field, value }) => [label || field, value]));
+        if (e.applied) body += "<p>Backtest saved</p>";
+        else if (strategyLab) body += '<button type="button" class="tmc-fu tmc-lab-apply">Apply to draft and test</button>';
+        else body += '<p><a href="/paper-wizard.html">Open Strategy lab to apply</a></p>';
+      }
       div.innerHTML = `<span class="tmc-ts" title="${esc(full(e.ts))}">${esc(fmt(e.ts))}</span><span class="tmc-tag">${TYPES[t][0]}</span><div class="tmc-body">${body}</div>`;
-      div.querySelectorAll(".tmc-fu:not(.tmc-retry)").forEach((b) => b.addEventListener("click", () => { input.value = b.textContent; input.focus(); }));
+      div.querySelectorAll(".tmc-fu:not(.tmc-retry, .tmc-lab-apply)").forEach((b) => b.addEventListener("click", () => { input.value = b.textContent; input.focus(); }));
+      div.querySelector(".tmc-lab-apply")?.addEventListener("click", () => applyStrategyLab(e));
       div.querySelectorAll(".tmc-opt").forEach((b) => b.addEventListener("click", () => pickOption(b)));
+      div.querySelectorAll("[data-tool-log]").forEach((details) => details.addEventListener("toggle", async () => {
+        if (!details.open || details.dataset.loaded) return;
+        const output = details.querySelector(".tmc-tool-output");
+        const summary = output.textContent;
+        details.dataset.loaded = "loading";
+        output.textContent = "Loading the recorded calculation…";
+        try {
+          const response = await fetch(`/api/ai/tools/log/${details.dataset.toolLog}`, { cache: "no-store" });
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          const entry = await response.json();
+          output.textContent = `Operation: ${entry.op}\n\nInputs\n${JSON.stringify(entry.inputs, null, 2)}\n\n`
+            + (entry.error ? `Error\n${entry.error}` : `Result\n${JSON.stringify(entry.result, null, 2)}`);
+          details.dataset.loaded = "yes";
+        } catch {
+          delete details.dataset.loaded;
+          output.textContent = `${summary}\n\nFull log unavailable. Reopen this section to retry.`;
+        }
+      }));
       const allowBtn = div.querySelector(".tmc-allow"), cancelBtn = div.querySelector(".tmc-cancel");
       if (allowBtn) allowBtn.addEventListener("click", () => decide(e, true));
       if (cancelBtn) cancelBtn.addEventListener("click", () => decide(e, false));
@@ -627,28 +686,51 @@
       if (text && window.TradingAlerts && window.TradingAlerts.say) window.TradingAlerts.say(String(text).slice(0, 400), { category: "analyst", title: "AI analyst", pop: false, text: String(text).slice(0, 400) });
     }
 
-    let busy = false, histAt = -1;
+    let busy = false, histAt = -1, strategyLab = null;
     function setBusy(value) {
       busy = value;
       chatSelect.disabled = newChat.disabled = value;
       if (value) root.dataset.busy = "1"; else delete root.dataset.busy;
       status.textContent = value ? "working…" : "";
     }
+    async function applyStrategyLab(entry) {
+      if (busy || !strategyLab || entry.applied) return;
+      setBusy(true);
+      try {
+        const answer = await strategyLab.apply(entry.v.changes, entry.v.draft);
+        entry.applied = true;
+        add({ type: "analyst", v: { kind: "strategy-lab", answer }, ts: new Date().toISOString() });
+        renderAll();
+      } catch (error) {
+        add({ type: "err", text: error.message || String(error), ts: new Date().toISOString() });
+      } finally {
+        setBusy(false);
+      }
+    }
     async function send(text, model) {
       text = String(text || "").trim().slice(0, MAX_INPUT);
       if (!text || busy) return;
       if (text === "/new" || text === "/clear") { chat.draft = ""; openChat(freshChat()); return; }
+      const labQuestion = strategyLab && (/^\/ask\s+\S/i.test(text) || (!text.startsWith("/") && !/^(help|\?)$/i.test(text)))
+        ? text.replace(/^\/ask\s+/i, "") : "";
       chat.entries = readChat(chat.id)?.entries ?? chat.entries;
       const history = conversation();
       setBusy(true); histAt = -1; remember(text);
+      if (labQuestion) {
+        if (!["all", "analyst"].includes(state.filter)) setFilter("analyst");
+        setMode("full", false);
+      }
       const id = "p:" + crypto.randomUUID();
       add({ type: "user", text, ts: new Date().toISOString() });
-      add({ type: "pending", id, text, ts: new Date().toISOString() });
+      add({ type: "pending", id, text, strategyLab: Boolean(labQuestion), ts: new Date().toISOString() });
       chat.draft = ""; input.value = ""; autosize(); save();
       if (state.mode === "tab") setMode("prompt");
       let entry;
       try {
-        let v = await api("command", { text, history, model });
+        let v = labQuestion ? await strategyLab.ask(labQuestion, history, model)
+          : chat.subject && !text.startsWith("/")
+          ? (await api("brief", { ...chat.subject, question: text, history })).reply
+          : await api("command", { text, history, model });
         if (v.kind === "job" && v.job?.id) v = await pollJob(v.job.id);
         entry = { type: "analyst", v: compact(v), ts: new Date().toISOString() };
         if (entry.v.kind === "confirm") confirmShownAt = Date.now();
@@ -803,12 +885,53 @@
     autosize();
     setMode(state.mode, false);
     applyLayout(true);
-    window.TradingAnalystChat = { submit(text, model) {
-      if (busy) return false;
-      setMode("full", true);
-      void send(text, model);
-      return true;
-    } };
+    function briefChat({ key, title, target }) {
+      const id = "brief-" + key;
+      const next = chat.id === id ? chat : readChat(id) || freshChat(id);
+      next.title ||= title;
+      next.subject = target;
+      return next;
+    }
+    window.TradingAnalystChat = {
+      attachStrategyLab(handler) {
+        strategyLab = handler;
+        input.placeholder = "Ask about this strategy";
+        if (state.mode === "tab") setMode("prompt", false);
+        renderAll();
+      },
+      focusPrompt() {
+        if (!["all", "analyst"].includes(state.filter)) setFilter("analyst");
+        setMode("full", true);
+      },
+      submit(text, model) {
+        if (busy) return false;
+        setMode("full", true);
+        void send(text, model);
+        return true;
+      },
+      openBrief(selection) {
+        const next = briefChat(selection);
+        if (busy) return;
+        if (next.id === chat.id) { setFilter("analyst"); setMode("full", false); }
+        else openChat(next, false);
+      },
+      recordBrief(selection) {
+        const next = briefChat(selection);
+        if (next.entries.some((entry) => entry.id === selection.id)) return;
+        const ts = new Date().toISOString();
+        const result = compact(selection.reply);
+        next.entries.push({ type: "user", text: selection.prompt, ts }, { type: "analyst", id: selection.id, v: result, ts });
+        next.entries = next.entries.slice(-MAX_ENTRIES);
+        next.updatedAt = ts;
+        if (next.id === chat.id) {
+          save(); renderAll();
+          const spoken = window.TradingVoiceSummary?.narrateReply?.(result, narrationSelect.value);
+          if (spoken) window.TradingAlerts?.say?.(spoken, { category: "analyst", title: "AI analyst", pop: false, narrate: true });
+        } else if (!writeLocal(CHAT_PREFIX + next.id, next)) chatStorage.set(next.id, next);
+        renderChats();
+      },
+    };
+    window.dispatchEvent(new Event("trading-analyst-ready"));
   }
 
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", build);

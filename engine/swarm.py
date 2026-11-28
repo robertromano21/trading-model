@@ -391,7 +391,7 @@ def pdt_stats(trades, dates):
     return {"sameDayRoundTrips": int(len(same)), "maxIn5": worst, "breach": worst > PDT_MAX}
 
 
-def simulate_swing(panel, swing, start, use_tax=True, end=None):
+def simulate_swing(panel, swing, start, use_tax=True, end=None, paper_policy=False):
     """Returns (SimResult, weights, stops) for one swing variant with full small-account realism."""
     from costs import CostModel
     from portfolio_sim import simulate
@@ -417,7 +417,7 @@ def simulate_swing(panel, swing, start, use_tax=True, end=None):
                       start=start, end=end, breaker=CircuitBreaker(DAILY_LOSS_LIMIT),
                       min_trade_weight=float(swing.get("band") or 0.02),
                       sleeve_of=getattr(strategy, "sleeve_of", None), tax_config=tcfg,
-                      whole_shares=True, min_order_value=MIN_ORDER_VALUE)
+                      whole_shares=True, min_order_value=MIN_ORDER_VALUE, paper_policy=paper_policy)
     return result, weights, stops
 
 
@@ -427,6 +427,32 @@ def _sparse(frame):
     frame = frame.astype("float32")
     keep = [c for c in frame.columns if np.isfinite(frame[c].to_numpy()).any() and (frame[c].fillna(0) != 0).any()]
     return frame[keep]
+
+
+def forward_book(result, panel):
+    """Export one reconciled snapshot from the same simulation as its fills."""
+    if len(result.equity) < 2:
+        return None
+    end = result.equity.index[-1]
+    positions = {}
+    for ticker, shares in result.final_positions.items():
+        history = panel.close.loc[:end, ticker].dropna()
+        mark = float(history.iloc[-1])
+        positions[ticker] = {"shares": float(shares), "last": mark, "marketValue": mark * shares,
+                             "priceDate": str(history.index[-1].date())}
+    rows = result.decisions
+    fills = json.loads(rows[rows.status.isin(["filled", "written_off"])].to_json(orient="records", date_format="iso"))
+    cash_events = json.loads(rows[rows.status.eq("booked")].to_json(orient="records", date_format="iso"))
+    equity = float(result.equity.iloc[-1])
+    cash = float(result.final_cash)
+    market_value = sum(position["marketValue"] for position in positions.values())
+    if not math.isclose(cash + market_value, equity, abs_tol=0.005):
+        raise ValueError("forward equity does not reconcile to cash plus marked positions")
+    if not fills and not cash_events and (positions or abs(equity - INITIAL_EQUITY) >= 0.005):
+        raise ValueError("forward equity changed without a recorded fill or cash event")
+    return {"initialEquity": INITIAL_EQUITY, "asOf": str(end.date()), "cash": cash, "equity": equity,
+            "positions": positions, "fills": fills, "cashEvents": cash_events,
+            "history": [{"date": str(day.date()), "equity": float(value)} for day, value in result.equity.items()]}
 
 
 def run_swing_account(task):
@@ -440,7 +466,8 @@ def run_swing_account(task):
     panel = _WORKER.get("panel") if _WORKER else task["panel"]
     try:
         use_tax = account["swing"].get("use_tax", True)
-        result, weights, stops = simulate_swing(panel, account["swing"], pd.Timestamp(start), use_tax=use_tax)
+        result, weights, stops = simulate_swing(panel, account["swing"], pd.Timestamp(start), use_tax=use_tax,
+                                               paper_policy=task.get("paperPolicy", False))
         dates = result.returns.index
         out = {"id": account["id"], "ok": True, "returns": result.returns.astype(float),
                "equity": result.equity.astype(float),
@@ -449,6 +476,11 @@ def run_swing_account(task):
                "gross": float(result.gross_exposure.mean()), "trades": int(len(result.trades)),
                "pdt": pdt_stats(result.trades, dates), "minCash": None,
                "weights": _sparse(weights), "stops": _sparse(stops), "seconds": round(time.time() - t0, 2)}
+        if task.get("paperPolicy"):
+            recent = result.decisions[result.decisions.status == "filled"].tail(60)
+            out.update(positions=result.final_positions, profitBasis=result.final_basis, cash=result.final_cash,
+                       book=forward_book(result, panel),
+                       recent=json.loads(recent.to_json(orient="records", date_format="iso")))
     except Exception as error:   # noqa: BLE001 - one bad variant must not kill the swarm
         out = {"id": account["id"], "ok": False, "error": f"{type(error).__name__}: {error}",
                "seconds": round(time.time() - t0, 2)}
@@ -477,8 +509,12 @@ def run_orb_account(task):
         from costs import CostModel
         bars, small = bundle
         sessions = task.get("sessions")
-        result, _ = it.backtest(bars, small, orb_params(account["orb"]), 5, INITIAL_EQUITY,
-                                CostModel.for_broker("schwab"), sessions=sessions)
+        params = orb_params(account["orb"])
+        if task.get("paperPolicy"):
+            from paper_cash import MAX_INVESTED
+            params.max_notional_frac = min(params.max_notional_frac, MAX_INVESTED)
+        result, _ = it.backtest(bars, small, params, 5, INITIAL_EQUITY, CostModel.for_broker("schwab"),
+                                sessions=sessions, paper_policy=task.get("paperPolicy", False))
         daily = result.daily
         returns = pd.Series(daily["return"].to_numpy(dtype=float), index=pd.to_datetime(daily["session_date"])) \
             if len(daily) else pd.Series(dtype=float)
@@ -1147,6 +1183,71 @@ def _forward_summary():
         return None
 
 
+def recover_forward_books(account_id=None):
+    """Replay saved targets and recover ledgers only when their equity path matches the original run."""
+    from costs import CostModel
+    from market_data import load_panel
+    from portfolio_sim import simulate
+    from risk import CircuitBreaker
+
+    design = json.loads(DESIGN_PATH.read_text())
+    cutoff = design["dataEnd"]
+    fingerprint = data_fingerprint()
+    output_path = FORWARD_DIR / "verified_books.json"
+    old = json.loads(output_path.read_text()) if output_path.exists() else {}
+    books = old.get("accounts", {}) if old.get("designHash") == design["designHash"] else {}
+    counts = {"verified": 0, "missing": 0, "mismatch": 0}
+    for account in design["accounts"] + design.get("forwardExtras", []):
+        if account_id is not None and account["id"] != account_id:
+            continue
+        saved = None
+        for version in ("forward-cash-v4:", "forward-cash-v3:", "forward-cash-v2:", "forward-cash-v1:", "forward:"):
+            key = _account_key(account, "swing", fingerprint, version + cutoff)
+            path = CACHE_DIR / f"swing_{key}.pkl"
+            if path.exists():
+                with path.open("rb") as file:
+                    saved = pickle.load(file)
+                if saved.get("ok") and len(saved["equity"]) >= 2:
+                    break
+        if not saved or not saved.get("ok") or len(saved["equity"]) < 2:
+            counts["missing"] += 1
+            continue
+        if saved.get("book"):
+            book = saved["book"]
+        else:
+            expected = saved["equity"]
+            swing = account["swing"]
+            targets = saved["weights"].loc[expected.index[0]:expected.index[-1]]
+            columns = targets.columns[(targets != 0).any()]
+            if saved.get("positions"):
+                columns = columns.union(pd.Index(saved["positions"]))
+            panel = load_panel(start=(expected.index[0] - pd.Timedelta(days=180)).date().isoformat(),
+                               end=expected.index[-1].date().isoformat(), tickers=sorted(set(columns) | {"SPY"}),
+                               min_avg_dollar_volume=0, min_avg_price=0)
+            stop_frame = saved["stops"]
+            tcfg = tax_config(bool(swing.get("tax_aware"))) if swing.get("use_tax", True) and tax_available() else None
+            result = simulate(panel, targets.reindex(columns=columns, fill_value=0),
+                              None if stop_frame is None else stop_frame.reindex(columns=columns),
+                              CostModel.for_broker("schwab"), INITIAL_EQUITY, "next_open",
+                              start=expected.index[0], end=expected.index[-1], breaker=CircuitBreaker(DAILY_LOSS_LIMIT),
+                              min_trade_weight=float(swing.get("band") or 0.02), tax_config=tcfg,
+                              whole_shares=True, min_order_value=MIN_ORDER_VALUE, paper_policy=True)
+            if (not result.equity.index.equals(expected.index)
+                    or not np.allclose(result.equity, expected, rtol=0, atol=.005)
+                    or saved.get("positions") is not None and result.final_positions != saved["positions"]):
+                counts["mismatch"] += 1
+                continue
+            book = forward_book(result, panel)
+        if book is None:
+            counts["missing"] += 1
+            continue
+        book["source"] = "Saved target replay verified against original daily equity"
+        books[str(account["id"])] = book
+        counts["verified"] += 1
+    write_json(output_path, {"designHash": design["designHash"], "accounts": books})
+    return counts
+
+
 def forward(workers=None):
     """Advance every account through the sessions after the design end (shadow paper; never any orders)."""
     started = time.time()
@@ -1180,8 +1281,8 @@ def forward(workers=None):
     # change the design hash or the holdout study, they only collect live shadow records.
     forward_accounts = design["accounts"] + list(design.get("forwardExtras", []))
     labels = {a["id"]: a.get("label") for a in forward_accounts}
-    tasks = [{"account": a, "start": design["dataEnd"],
-              "cacheKey": _account_key(a, "swing", fingerprint, "forward:" + design["dataEnd"])} for a in forward_accounts]
+    tasks = [{"account": a, "start": design["dataEnd"], "paperPolicy": True,
+              "cacheKey": _account_key(a, "swing", fingerprint, "forward-cash-v4:" + design["dataEnd"])} for a in forward_accounts]
     results = run_tasks(run_swing_account, tasks, workers, panel_path, None)
     equity = pd.DataFrame({r["id"]: r["equity"] for r in results if r.get("ok")}).loc[new_dates[0]:]
     _frame_csv(equity, FORWARD_DIR / "forward_equity_swing.csv")
@@ -1196,8 +1297,9 @@ def forward(workers=None):
                 orb_path = str(CACHE_DIR / "orb_bundle.pkl")
                 with open(orb_path, "wb") as fh:
                     pickle.dump(bundle, fh, protocol=pickle.HIGHEST_PROTOCOL)
-                otasks = [{"account": a, "sessions": sessions, "cacheKey": _account_key(a, "orb", fingerprint,
-                           "forward:" + sessions[-1])} for a in design["accounts"]]
+                otasks = [{"account": a, "sessions": sessions, "paperPolicy": True,
+                           "cacheKey": _account_key(a, "orb", fingerprint, "forward-cash-v1:" + sessions[-1])}
+                          for a in design["accounts"]]
                 orb_res = run_tasks(run_orb_account, otasks, workers, panel_path, orb_path)
                 orb_eq = pd.DataFrame({r["id"]: INITIAL_EQUITY * (1 + r["returns"]).cumprod() for r in orb_res if r.get("ok")})
                 _frame_csv(orb_eq, FORWARD_DIR / "forward_equity_daytrade.csv")
@@ -1207,6 +1309,22 @@ def forward(workers=None):
     last = equity.iloc[-1]
     table = [{"id": int(i), "label": labels.get(int(i)), "equity": float(last[i]), "totalReturn": float(last[i] / INITIAL_EQUITY - 1),
               "sharpe": sharpe(rets[i]) if len(rets) >= 20 else None} for i in equity.columns]
+    by_id = {r["id"]: r for r in table}
+    from paper_cash import MAX_INVESTED
+    for r in results:
+        if r["id"] not in by_id or not len(r["weights"]):
+            continue
+        weights = r["weights"].iloc[-1]
+        gross = weights.abs().sum()
+        if gross > MAX_INVESTED:
+            weights = weights * (MAX_INVESTED / gross)
+        by_id[r["id"]]["targets"] = {t: float(w) for t, w in weights.items() if w}
+        book = by_id[r["id"]]
+        book.update(cash=r.get("cash"), recent=r.get("recent", []), book=r.get("book"))
+        stops = r["stops"].iloc[-1] if r["stops"] is not None and len(r["stops"]) else {}
+        book["positions"] = {ticker: {"shares": float(qty), "avg_cost": r.get("profitBasis", {}).get(ticker),
+                                      "stop": float(stops[ticker]) if ticker in stops and np.isfinite(stops[ticker]) else None}
+                             for ticker, qty in r.get("positions", {}).items()}
     table.sort(key=lambda r: -r["totalReturn"])
     status.update({"status": "tracking", "leader": table[0]["id"] if table else None, "accounts": table,
                    "daytrade": orb_summary, "revisions": revisions,
@@ -1268,10 +1386,11 @@ def _append_ledger(equity, leg):
 # ====================================================================== CLI
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=["run", "forward", "status"])
+    parser.add_argument("command", choices=["run", "forward", "status", "recover-books"])
     parser.add_argument("--n", type=int, default=int(os.environ.get("SWARM_N", DEFAULT_N)))
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--workers", type=int)
+    parser.add_argument("--account", type=int, help="Recover just this model ID in recover-books mode")
     parser.add_argument("--redesign", action="store_true", help="draw a new design (counts as another holdout look)")
     parser.add_argument("--no-orb", action="store_true")
     args = parser.parse_args(argv)
@@ -1285,6 +1404,8 @@ def main(argv=None):
             log(f"forward failed: {type(error).__name__}: {error}")
             print(json.dumps({"status": "error", "error": f"{type(error).__name__}: {error}"}))
             return 1
+    elif args.command == "recover-books":
+        print(json.dumps(recover_forward_books(args.account)))
     else:
         print(STATUS_PATH.read_text() if STATUS_PATH.exists() else json.dumps({"status": "no_results"}))
     return 0
