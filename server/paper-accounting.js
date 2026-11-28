@@ -1,6 +1,21 @@
 const quantityTolerance = 1e-8;
 const cashMatches = (a, b) => Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) < 0.005;
 
+export function verifiedBook(book) {
+  const { initialEquity, equity, cash, positions, fills, cashEvents, history } = book ?? {};
+  if (!(initialEquity > 0) || !Number.isFinite(equity) || !Number.isFinite(cash) || !positions ||
+      !Array.isArray(fills) || !Array.isArray(cashEvents) || !Array.isArray(history) || history.length < 2) return null;
+  const equityPath = history.at(-1);
+  if (equityPath?.date !== book.asOf || !Number.isFinite(equityPath?.equity) || !Number.isFinite(history[0]?.equity) || Math.abs(equityPath.equity - equity) >= .005 ||
+      Math.abs(history[0].equity - initialEquity) >= .005 ||
+      (!fills.length && !cashEvents.length && (Object.keys(positions).length || Math.abs(equity - initialEquity) >= .005))) return null;
+  const reconciliation = reconcilePaperBook({ initialEquity, equity, cash, positions,
+    fills: fills.map((fill) => ({ ticker: fill.ticker, quantity: fill.shares, effectivePrice: fill.fill_price,
+      executionCost: Number.isFinite(fill.cost_bps) && Number.isFinite(fill.notional) ? Math.abs(fill.notional) * fill.cost_bps / 10000 : null })),
+    cashEvents: cashEvents.map(({ reason, notional }) => Number.isFinite(notional) && reason === "tax_payment" ? -notional : notional) });
+  return reconciliation && { ...book, ...reconciliation };
+}
+
 // Fills must be ordered oldest first. Effective prices incorporate the modeled execution costs.
 export function reconcilePaperBook({ initialEquity, equity, cash, positions, fills, cashEvents }) {
   if (!Number.isFinite(initialEquity) || initialEquity <= 0 || !positions || typeof positions !== "object" || Array.isArray(positions) ||

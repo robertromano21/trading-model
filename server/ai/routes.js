@@ -5,6 +5,7 @@ import { createModelService } from "./models.js";
 import { openStore } from "./store.js";
 import { createSources } from "./sources.js";
 import { openPrices } from "./features.js";
+import { researchProfiles, researchUniverses, limits as researchLimits } from "../autonomous-research.js";
 import { createAdvisor } from "./advisor.js";
 import { classify, conversationContext, HELP, isHelpRequest } from "./command.js";
 import { getMemory, KINDS, BUDGET_CHARS } from "./memory/memory.js";
@@ -81,7 +82,7 @@ export function createAi({ root, dataDir, python, paperModels, log = () => {}, e
       logger: (level, message, meta) => log(level, message, meta) });
   } catch (error) { log("warn", "AI memory unavailable", { error: error.message }); }
   // Quant tools (engine/quant_tools.py via a JSON runner), the code-generated strategy card and the tool executor.
-  const quant = createQuantRunner({ root, python });
+  const quant = createQuantRunner({ root, python, dataDir });
   const card = createStrategyCard({ root, dataDir, quant, log });
   let advisor = null;
   const interpreter = createCodeInterpreter({ models, fetchImpl });
@@ -116,6 +117,22 @@ ${fields}` },
       return { source: "FALLBACK", changes: [], tools: checks, answer: "The strategy proposal did not complete. The recorded calculation checks are below." };
     }
   }
+  async function proposeResearch({ windows, seen }) {
+    if (!models.current().ready) return null;
+    const draft = await complete({ models, fetchImpl, name: "proposeDevelopmentResearch",
+      description: "Propose development-only ETF strategy hypotheses.",
+      parameters: { proposals: { type: [{ type: {
+        profile: { type: String, enum: Object.keys(researchProfiles) },
+        universe: { type: String, enum: Object.keys(researchUniverses) },
+        name: { type: String }, hypothesis: { type: String },
+      } }] } },
+      temperature: 0.25, timeoutMs: 25_000, messages: [
+        { role: "system", content: `Propose up to ${researchLimits.proposals} distinct untried hypotheses using only the supplied profile and universe enums. Explain why the rule could work and what each test would measure. The local engine runs the tests later. You receive dates and rule descriptions. Do not claim test results or use market events from the holdout.` },
+        { role: "user", content: JSON.stringify({ profiles: researchProfiles, universes: researchUniverses, windows,
+          previouslyAttempted: seen.map(({ profile, universe }) => ({ profile, universe })) }) },
+      ] });
+    return { proposals: draft.value.proposals, source: `Analyst ${draft.modelId}` };
+  }
   // Adjudicated actions (actions.js): the server attaches its loopback URL, the alert emitter and the
   // experiments module after it starts listening. The adjudicator model call is strict JSON (ADJUDICATION).
   const actions = createActions({ tools, memory, store, dataDir, log,
@@ -125,7 +142,7 @@ ${fields}` },
         parameters: ADJUDICATION, temperature: 0, timeoutMs: 20000, messages: [{ role: "system", content: system }, { role: "user", content: user }] });
       return r.value;
     } });
-  return { models, store, sources, prices, advisor, memory, quant, card, tools, actions, suggestWizard,
+  return { models, store, sources, prices, advisor, memory, quant, card, tools, actions, suggestWizard, proposeResearch,
     explainResult: (question, result, modelId) => explainResult({ models, fetchImpl, question, result, modelId }) };
 }
 
@@ -191,7 +208,7 @@ export function createBriefHandler(advisor, paperModels, { now = Date.now } = {}
       target = { kind: "ticker", symbol };
       prompt = `What is your current take on ${symbol}?`;
     } else if (body.kind === "model") {
-      if (!/^(stocks|active|crypto|intraday|options|experiments|dollar)$/.test(body.family) || !/^\d{1,4}$/.test(String(body.id))) throw invalid("Choose a valid paper model.");
+      if (!/^(stocks|active|crypto|intraday|options|experiments|dollar|autonomous)$/.test(body.family) || !/^\d{1,4}$/.test(String(body.id))) throw invalid("Choose a valid paper model.");
       model = paperModels?.model(body.family, body.id);
       if (!model) throw invalid("Paper model not found.", 404);
       label = model.name;

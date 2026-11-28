@@ -219,6 +219,7 @@ export const INTERNAL = Object.freeze({
   "GET /api/chart-references": "chart-link resolution", "GET /api/macro/series/:id": "macro chart data",
   "GET /api/crypto/intraday": "published intraday paper status", "GET /api/crypto/quote/:coin": "crypto chart mark",
   "GET /api/paper/models": "paper leaderboard", "GET /api/paper/models/:family/:id": "paper model page",
+  "GET /api/paper/research": "autonomous research status", "GET /api/paper/research/log": "autonomous research journal export",
   "GET /api/paper/models/:family/:id/csv/:dataset": "paper model data export",
   "GET /api/paper/models/:family/:id/evidence.json": "strategy evidence export",
   "GET /api/paper/forward-risk": "combined paper risk view", "GET /api/paper/forward-risk.csv": "combined paper risk export",
@@ -236,6 +237,7 @@ export const INTERNAL = Object.freeze({
 
 // Belt and braces: even if someone adds one of these to ROUTE_ACTIONS, actions.js refuses to call it.
 export const FORBIDDEN = Object.freeze([
+  /^POST \/api\/paper\/research\/(settings|run)$/,
   /^POST \/api\/experiments\/wizard\/(backtest|publish)$/,
   /\/live\//,                                                          // anything under the live API
   /^POST \/api\/keys\//, /provider-key/, /app-keys/, /^POST .*reauth/,   // secrets and Schwab sign-in

@@ -27,6 +27,10 @@ The November 28, 2026 follow-up passed 178 Node tests and 396 Python tests in th
 
 The follow-up also checked the PowerShell launcher against an isolated health endpoint, the two published research summaries over HTTP, and the source syntax checks used by the Windows workflow.
 
+### Autonomous paper research
+
+The November 28, 2026 run passed 186 Node tests and 398 Python tests. The isolated HTTP check verified that Strategy Lab serves the opt-in control, rejects a run while disabled, and exports the journal. A separate temporary journal tested a real development cycle against the local data and admitted one qualifying rule. The two screen windows ended on July 7, 2025 and July 8, 2026, before the sealed holdout. Forward append and pause behavior used controlled fixtures. Raw logs are in `logs/baseline-autonomous-research/`.
+
 ## Cash reserve and profit trims
 
 This retrospective replay used the stock time-series momentum baseline on IWM, QQQ, SPY, and TLT. Each run started with $10,000 and used the same 980 sessions from January 3, 2023 through November 27, 2026. It used whole shares, next-open rebalances, simulated intraday limit trims, and the modeled stock cost schedule. Taxes were disabled. Execution costs shown below are included in the returns.

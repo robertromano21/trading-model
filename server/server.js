@@ -27,6 +27,7 @@ import { createNowcastRoutes } from "./nowcast-routes.js";
 import { createMassiveKeyRoutes } from "./massive-key-routes.js";
 import { installDashboardLifecycle, CRITICAL_JOB_NAMES } from "./dashboard-lifecycle.js";
 import { createExperiments } from "./experiments.js";
+import { createAutonomousResearch } from "./autonomous-research.js";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const localEnv = join(root, ".env.local");
@@ -604,6 +605,12 @@ createMassiveKeyRoutes({ root, log: (level, message, meta) => serverLog.log(leve
 createOptions({ root, dataDir, python, log: (level, message, meta) => serverLog.log(level, message, { source: "options", ...meta }) }).mount(app);
 // Autonomous PAPER trading (never real orders): scheduled swing + day-trader runs and the decision chat log.
 const autopilot = createAutopilot({ root, dataDir, python, port, syncPrices: () => syncPricesOnLaunch(), advanceExperiments: () => experiments.advancePublished(),
+  advanceResearch: async () => {
+    const forward = await autonomousResearch.advanceForward();
+    const { state, completion } = autonomousResearch.start("paper-schedule");
+    completion?.catch((error) => serverLog.warn("Autonomous research could not finish", { error: error.message }));
+    return { forward, state };
+  },
   log: (level, message, meta) => serverLog.log(level, message, { source: "autopilot", ...meta }) });
 autopilot.mount(app);
 // Structured browser log intake and the log viewer (all streams, filters).
@@ -774,6 +781,9 @@ app.post("/api/browser-logs", (request, response) => {
 
 // AI analyst (server/ai): Q&A, command prompt, red/green flags and the paper-trader advisory file. Advisory only.
 const aiKit = mountAi(app, { root, dataDir, python, paperModels, log: (level, message, meta) => serverLog.log(level, message, meta) });
+const autonomousResearch = createAutonomousResearch({ dataDir, quant: aiKit.quant, propose: aiKit.proposeResearch,
+  log: (level, message, meta) => serverLog.log(level, message, { source: "autonomous-research", ...meta }) });
+autonomousResearch.mount(app);
 const alertsKit = mountAlerts(app, { root, log: serverLog });
 // Decision voice feed: new paper/swarm/crypto/options decisions, nowcast moves and regime changes -> /api/alerts stream (read-only; TM_VOICE_FEED=off disables).
 const voiceFeed = createVoiceFeed({ emit: alertsKit.emitAlert, listChat: (query) => autopilot.listChat(query), getRegime: () => aiKit?.advisor?.regime?.(), dataDir,
@@ -809,6 +819,7 @@ function shutdownBusy() {
     return { reason: `Autopilot ${runningAutopilot.name || "task"} is running`, critical: true };
   }
   if (activeBacktest) return { reason: "A backtest is running", critical: false };
+  if (autonomousResearch.isRunning()) return { reason: "An autonomous research cycle is running", critical: true };
   if (activeAdxReplay) return { reason: "ADX replay is running", critical: false };
   if (syncingDividends) return { reason: "Dividend sync is running", critical: false };
   return null;

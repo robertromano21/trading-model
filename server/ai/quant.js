@@ -12,7 +12,7 @@ export function pythonFor(root, fallback) {
   return existsSync(venv) ? venv : fallback || (process.platform === "win32" ? "python" : "python3");
 }
 
-export function createQuantRunner({ root, python, script = join(root, "engine", "quant_tools.py"), spawnImpl = spawn } = {}) {
+export function createQuantRunner({ root, python, dataDir, script = join(root, "engine", "quant_tools.py"), spawnImpl = spawn } = {}) {
   const exe = pythonFor(root, python);
   function run(op, args = {}, { timeoutMs = 120000 } = {}) {
     const started = Date.now();
@@ -20,7 +20,7 @@ export function createQuantRunner({ root, python, script = join(root, "engine", 
       let child;
       try {
         child = spawnImpl(exe, [script], { cwd: join(root, "engine"), windowsHide: true,
-          env: { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONUTF8: "1" } });
+          env: { ...process.env, ...(dataDir ? { PRICES_DATA_DIR: dataDir } : {}), PYTHONIOENCODING: "utf-8", PYTHONUTF8: "1" } });
       } catch (error) {
         resolve({ ok: false, op, error: { code: "SPAWN_FAILED", message: error.message }, ms: Date.now() - started });
         return;

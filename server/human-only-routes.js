@@ -4,6 +4,8 @@
 export const HUMAN_ONLY = Object.freeze({
   "POST /api/experiments/wizard/backtest": "The Strategy lab button runs the current draft.",
   "POST /api/experiments/wizard/publish": "Publishing a Strategy lab draft to forward paper is a user action.",
+  "POST /api/paper/research/settings": "Autonomous research is enabled or disabled in Strategy lab.",
+  "POST /api/paper/research/run": "Starting an autonomous research cycle is available in Strategy lab.",
   "GET /api/live/status": "The live switch state is shown on Paper trading > Live trading.",
   "POST /api/live/toggle": "Live trading on/off is a manual switch on Paper trading > Live trading.",
   "POST /api/live/preview": "Live Schwab order preview is human-only (Paper trading > Live trading ticket).",

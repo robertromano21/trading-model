@@ -161,6 +161,20 @@ test("autopilot runs only paper scripts, feeds the chat log, and a failing memor
   for (const task of Object.values(TASKS)) for (const [script] of task.steps) assert.ok(["analyst_scoring.py", "paper_trader.py", "daytrader.py", "schwab_daily.py", "crypto_intraday.py"].includes(script));
 });
 
+test("autopilot advances autonomous research only after a successful swing run", async () => {
+  let checked = 0;
+  for (const fail of [false, true]) {
+    const root = tempRoot();
+    const ap = createAutopilot({ root, dataDir: join(root, "Massive"), now: () => T0, env: {},
+      spawnImpl: fakeSpawn([], { code: (args) => fail && args[2] === "paper_trader.py" ? 1 : 0 }),
+      advanceResearch: async () => ({ checked: ++checked }) });
+    const record = await ap.runTask("swing", "test");
+    assert.equal(record.ok, !fail);
+    assert.equal(record.research?.checked, fail ? undefined : 1);
+  }
+  assert.equal(checked, 1);
+});
+
 test("stock and crypto watches run independently of the swing job, and crypto also ticks on weekends", async () => {
   const root = tempRoot();
   const calls = [];

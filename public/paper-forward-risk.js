@@ -2,7 +2,7 @@ const root = document.getElementById("forward-risk-content");
 const percent = (n) => n == null ? "—" : (n * 100).toFixed(2) + "%";
 const money = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 0 });
 const labels = { stocks: "Stock shadow", active: "Stock paper", crypto: "Crypto daily", intraday: "Crypto intraday",
-  dollar: "Dollar ETF", options: "Options", experiments: "Strategy lab" };
+  dollar: "Dollar ETF", options: "Options", experiments: "Strategy lab", autonomous: "Autonomous research" };
 let lastResult, drawdownChart;
 
 function el(name, text) {

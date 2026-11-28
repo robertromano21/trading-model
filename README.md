@@ -88,6 +88,16 @@ node server/register-forward.mjs stocks/1 intraday/224 intraday/227
 
 Registration saves the selected account configuration and execution code hashes under `Massive/Research/forward-observation/` or the equivalent configured data folder. Scheduled publishers record matching closes strictly after the UTC registration date. Repeating the command for an existing version keeps the original timestamp. A changed configuration or implementation needs a new registration. Prior versions retain their recorded marks. Observations start from the existing paper account at its first eligible close, including any positions it already held.
 
+### Autonomous paper research
+
+The opt-in control lives at **Strategy lab → Autonomous paper research**. It starts off. Once enabled, run a cycle from the lab or let a successful scheduled swing paper run start it. There is one cycle per Eastern date, at most three proposals per cycle, one admission per cycle, and three total forward candidates. The search stops when the cohort fills, all 18 configurations have been attempted, or 18 cycles have been used. Turning it off stops new screens and admissions. Previously admitted candidates continue their scheduled paper observation.
+
+The proposer chooses from fixed long-only ETF baskets and trend or mean-reversion profiles. A configured analyst receives rule definitions, development dates, and the previously attempted profile pairs. When a provider is unavailable in settings, local templates propose the hypotheses. The journal has the distinct `autonomous_research` origin and records proposals, duplicate decisions, every screen, the result, and the frozen version of admitted candidates. Download it from the lab.
+
+Each candidate uses two disjoint development windows ending before the sealed holdout. Each window requires at least 120 sessions, five simulated fills, positive net return, Sharpe of at least 0.30, and maximum drawdown of at most 20%. A candidate must also exceed SPY on Sharpe in at least one matching window. These screens select candidates for observation from data used during the search.
+
+The dedicated SQLite journal lives in `Massive/Research/experiments/`. Admitted designs freeze their parameters, engine sources and runtime versions. The separate paper ledger starts after admission and appends dated snapshots. A changed implementation or a replay that alters an earlier mark or fill pauses that candidate and preserves its saved snapshots. The workflow contains only paper simulations. Broker execution stays in the manual ticket.
+
 ## Safety
 
 - Automated Schwab workflows read market data. The manual live ticket can submit real orders after preview and typed confirmation. Enable it by starting the dashboard with `LIVE_TRADING_ALLOWED=1` and turning on the live switch in the panel.

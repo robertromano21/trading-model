@@ -1,10 +1,11 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { reconcilePaperBook } from "./paper-accounting.js";
+import { reconcilePaperBook, verifiedBook } from "./paper-accounting.js";
 import { buildEvidenceManifest } from "./paper-evidence.js";
 import { buildForwardRisk } from "./paper-risk.js";
 import { observedStrategies } from "./forward-observation.js";
+import { autonomousCandidates } from "./autonomous-research.js";
 
 const pct = (n) => `${+(100 * n).toFixed(2)}%`;
 const array = (values) => Array.isArray(values) ? values : [];
@@ -121,21 +122,6 @@ function dailyChanges(path, initial) {
 function dailyChange(rows, initial) {
   const last = rows.at(-1), prior = rows.at(-2)?.[1] ?? initial;
   return last?.[1] > 0 && prior > 0 ? { dailyReturn: last[1] / prior - 1, dailyDate: last[0] } : {};
-}
-
-function verifiedBook(book) {
-  const { initialEquity, equity, cash, positions, fills, cashEvents, history } = book ?? {};
-  if (!(initialEquity > 0) || !Number.isFinite(equity) || !Number.isFinite(cash) || !positions ||
-      !Array.isArray(fills) || !Array.isArray(cashEvents) || !Array.isArray(history) || history.length < 2) return null;
-  const equityPath = history.at(-1);
-  if (equityPath?.date !== book.asOf || !Number.isFinite(equityPath?.equity) || !Number.isFinite(history[0]?.equity) || Math.abs(equityPath.equity - equity) >= .005 ||
-      Math.abs(history[0].equity - initialEquity) >= .005 ||
-      (!fills.length && !cashEvents.length && (Object.keys(positions).length || Math.abs(equity - initialEquity) >= .005))) return null;
-  const reconciliation = reconcilePaperBook({ initialEquity, equity, cash, positions,
-    fills: fills.map((fill) => ({ ticker: fill.ticker, quantity: fill.shares, effectivePrice: fill.fill_price,
-      executionCost: Number.isFinite(fill.cost_bps) && Number.isFinite(fill.notional) ? Math.abs(fill.notional) * fill.cost_bps / 10000 : null })),
-    cashEvents: cashEvents.map(({ reason, notional }) => Number.isFinite(notional) && reason === "tax_payment" ? -notional : notional) });
-  return reconciliation && { ...book, ...reconciliation };
 }
 
 function withTradingEvidence(model) {
@@ -533,6 +519,34 @@ export function createPaperModels(dataDir) {
           ...(baseline?.monthlyEquity ? [{ key: "wizard-equity", label: "Backtest monthly equity" }] : [])],
       };
     });
+    const autonomous = autonomousCandidates(dataDir).map((a) => {
+      const book = verifiedBook(a.book);
+      const paper = book && renderRecordedBook({ ...book, trades: book.fills.map((fill) => ({ ...fill,
+        executionCost: Math.abs(fill.notional) * fill.cost_bps / 10000 })), source: "Frozen autonomous research ledger" });
+      const history = paper && book.history.slice(1).map(({ date, equity }) => [date, equity]);
+      const forward = history && replayStats(history.map(([at, equity]) => ({ at, equity })), a.design.initialEquity);
+      const last = a.results.at(-1);
+      const paused = ["version-paused", "history-paused"].includes(a.state);
+      return { family: "autonomous", id: a.id, name: a.name, asOf: book?.asOf ?? a.createdAt,
+        status: paused ? "Forward observation paused" : paper ? "Frozen forward paper" : "Awaiting first forward close",
+        equity: book?.equity, cash: book?.cash, forwardReturn: forward?.totalReturn ?? null,
+        ...(history && dailyChange(history, a.design.initialEquity)),
+        backtestReturn: last.totalReturn, backtestLabel: "Second development window", maxDrawdown: last.maxDrawdown,
+        settings: { ...a.design, frozenVersion: a.version }, rules: [a.hypothesis, ...stockRules({ strategy: a.design.family, params: a.design.params })],
+        periods: [...a.results.flatMap((screen, i) => period(`Development screen ${i + 1}`, screen, "development")),
+          ...period("Frozen forward paper", forward, "forward-paper")],
+        evidence: [{ label: "Origin", value: a.origin }, { label: "Proposal source", value: a.source },
+          { label: "Frozen version", value: a.version },
+          ...a.results.flatMap((screen, i) => value(`SPY return in development screen ${i + 1}`, pct(screen.benchmark.totalReturn)))],
+        accountingNotice: a.stateMessage, ...paper, riskHistory: history,
+        evidenceMetadata: { output: a.version, provenance: last.provenance, capital: { initial: a.design.initialEquity },
+          selection: { method: "Bounded hypothesis search across two development windows", cutoff: a.cutoff },
+          execution: { costs: last.costModel, fillTiming: last.fillTiming }, forwardStart: a.inception,
+          benchmark: a.results.map((screen) => ({ ...screen.benchmark, start: screen.start, end: screen.end })),
+          research: { origin: a.origin, version: a.version, proposedBy: a.source, hypothesis: a.hypothesis, development: a.results } },
+        forwardVersion: a.provenance,
+        downloads: history?.length ? [{ key: "wizard-forward", label: "Frozen forward equity" }] : [] };
+    });
     const dollars = read(join(root, "dollar_paper", "status.json"));
     const intradayDollars = read(join(root, "dollar_paper", "intraday_status.json"));
     const dollarReplay = read(join(root, "dollar_paper", "intraday_replay.json"));
@@ -600,7 +614,7 @@ export function createPaperModels(dataDir) {
         { key: "dollar-forward", label: "Forward equity and daily account record" }],
     });
     });
-    return { models: [...research, ...coinModels, ...fastModels, ...active, ...optionModels, ...experiments, ...dollarModels].map(withTradingEvidence), benchmarks: status.benchmarks ?? {} };
+    return { models: [...research, ...coinModels, ...fastModels, ...active, ...optionModels, ...experiments, ...autonomous, ...dollarModels].map(withTradingEvidence), benchmarks: status.benchmarks ?? {} };
   };
 
   function series(model, key) {

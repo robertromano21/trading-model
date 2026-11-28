@@ -5,7 +5,7 @@ const search = document.getElementById("model-search");
 const note = document.getElementById("model-result-count");
 const archive = document.getElementById("model-archive");
 const groups = { stocks: "Stock shadow", active: "Stock paper", crypto: "Crypto daily", intraday: "Crypto intraday",
-  dollar: "Dollar ETF paper", options: "Options paper", experiments: "Experiment" };
+  dollar: "Dollar ETF paper", options: "Options paper", experiments: "Experiment", autonomous: "Autonomous research" };
 const metrics = [
   ["dailyReturn", "Daily return"], ["backtestReturn", "Backtest return"], ["forwardReturn", "Forward return"],
   ["walkForward", "Backtest Sharpe"], ["holdout", "Holdout Sharpe"], ["maxDrawdown", "Drawdown"], ["equity", "Equity"],

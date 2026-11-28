@@ -917,11 +917,54 @@ def _monthly(equity):
     return {str(i.date()): float(v) for i, v in equity.resample("ME").last().items()}
 
 
+_WIZARD_FILES = ("quant_tools.py", "research.py", "portfolio_sim.py", "costs.py", "market_data.py",
+                 "strategies/tsmom.py", "strategies/meanrev.py", "strategies/combined.py")
+_AUTONOMOUS_FILES = _WIZARD_FILES + (
+    "strategies/base.py", "risk.py", "metrics.py", "universe.py", "regime_hmm.py", "paper_cash.py",
+    "price_history.py", "schwab_daily.py", "report_provenance.py", "swarm.py", "fetch_and_model.py",
+)
+
+
+def _research_stage(args):
+    stage = args.get("research_stage")
+    if stage is None:
+        return None, None
+    if not args.get("wizard") or stage not in ("development", "forward") or not args.get("end") or not args.get("start"):
+        bad("Research runs require a wizard replay with explicit input bounds.")
+    if stage == "development":
+        from fetch_and_model import DATA_DIR
+
+        path = DATA_DIR / "Research" / "swarm" / "design.json"
+        sealed = _date(json.loads(path.read_text(encoding="utf-8")).get("holdoutStart")) if path.exists() else "2026-07-09"
+        sealed = sealed or "2026-07-09"
+        evaluation_start, end, cutoff = (_date(args.get(key)) for key in ("evaluation_start", "end", "development_cutoff"))
+        if (args.get("forward_start") or not evaluation_start or not cutoff or
+                not _date(args["start"]) < evaluation_start <= end <= cutoff < sealed):
+            bad("Development research must finish before the sealed holdout.")
+    else:
+        start = _date(args.get("forward_start"))
+        if args.get("evaluation_start") or not start or not _date(args["start"]) < start <= _date(args["end"]):
+            bad("Forward research requires an explicit inception and dated price bounds.")
+    import hashlib
+    from importlib.metadata import version
+    from report_provenance import provenance
+
+    source = provenance(_AUTONOMOUS_FILES)
+    runtime = {"python": sys.version.split()[0], **{library: version(library) for library in
+               ("numpy", "pandas", "exchange-calendars", "scipy", "statsmodels", "arch")}}
+    identity = json.dumps([source["implementationSha256"], runtime], sort_keys=True, separators=(",", ":")).encode()
+    source.update(runtime=runtime, implementationSha256=hashlib.sha256(identity).hexdigest())
+    if stage == "forward" and source["implementationSha256"] != args.get("expected_implementation"):
+        raise ToolError("VERSION_CHANGED", "The engine implementation differs from the frozen research candidate.")
+    return stage, source
+
+
 def op_backtest(args):
     """Engine backtest of tsmom / meanrev / combined with optional parameter overrides (research.py code path)."""
     import research as R
     from metrics import summarize
     from portfolio_sim import simulate
+    stage, frozen_source = _research_stage(args)
     family = _choice(args, "family", "combined", {"tsmom", "meanrev", "combined"})
     params = _strategy_params(family, args.get("params"))
     panel, universe = _panel_for_family(family, args)
@@ -963,11 +1006,14 @@ def op_backtest(args):
                    "lastDate": str(panel.dates[-1].date()), "equity": float(result.equity.iloc[-1]),
                    "positions": [{"ticker": t, "shares": q, "last": float(panel.close[t].dropna().iloc[-1])} for t, q in result.final_positions.items()]}
         details["fills"] = _records(result.decisions[result.decisions.status == "filled"].dropna(subset=["fill_date"]), 60)
+        if stage:
+            details["fillCount"] = int(result.decisions.status.eq("filled").sum())
         fields = {name: getattr(panel, name) for name in ("open", "close", "high", "low", "volume", "dividends", "masked_returns")
                   if getattr(panel, name, None) is not None}
-        details["provenance"] = provenance(("quant_tools.py", "research.py", "portfolio_sim.py", "costs.py", "market_data.py",
-                                            "strategies/tsmom.py", "strategies/meanrev.py", "strategies/combined.py"),
-                                           frame_version(fields), "Indexed values in the tested stock price panel")
+        fingerprint = frame_version(fields)
+        method = "Indexed values in the tested stock price panel"
+        details["provenance"] = ({**frozen_source, "dataVersion": fingerprint, "dataVersionMethod": method}
+                                 if stage else provenance(_WIZARD_FILES, fingerprint, method))
         details["costModel"] = "Schwab stock model with spread, impact, SEC and FINRA TAF"
         details["execution"] = "next open"
         details["annualTurnover"] = float(result.turnover.loc[eval_start:].mean() * 252)

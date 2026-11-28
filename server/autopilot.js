@@ -37,7 +37,7 @@ export const TASKS = {
     steps: [["schwab_daily.py", ["backfill", "--budget-minutes", "20", "--ok-if-auth-missing"]]] },
 };
 
-export function createAutopilot({ root, dataDir, python = "python", port = 3003, log = () => {}, env = process.env, advanceExperiments = null,
+export function createAutopilot({ root, dataDir, python = "python", port = 3003, log = () => {}, env = process.env, advanceExperiments = null, advanceResearch = null,
   spawnImpl = spawn, now = () => Date.now(), syncPrices = null, fetchImpl = globalThis.fetch, sqlite = null, memoryIngest = null } = {}) {
   const engineDir = join(root, "engine");
   const settingsPath = join(dataDir, "Research", "autopilot.json");
@@ -167,6 +167,10 @@ export function createAutopilot({ root, dataDir, python = "python", port = 3003,
       if (name === "swing" && advanceExperiments) {
         try { record.experiments = await advanceExperiments(); }
         catch (error) { log("warn", "Published paper strategies could not be advanced", { error: error.message }); }
+      }
+      if (name === "swing" && record.ok !== false && advanceResearch) {
+        try { record.research = await advanceResearch(); }
+        catch (error) { log("warn", "Autonomous research could not advance", { error: error.message }); }
       }
       // Swarm forward mode (engine/swarm.py): advance the simulated $10k shadow accounts; never fails the paper run.
       if (name === "swing" && String(env.TRADING_SWARM ?? "").toLowerCase() !== "off") {

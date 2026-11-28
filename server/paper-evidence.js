@@ -29,11 +29,12 @@ const sources = {
   dollar: "Dollar ETF research and paper status",
   options: "Options paper status",
   experiments: "Strategy lab account and published run",
+  autonomous: "Autonomous development screens and frozen forward ledger",
 };
 
 export function buildEvidenceManifest(model, metadata = {}) {
   const {
-    execution, selection, trials, input, output, capital, metrics, benchmark, provenance, source,
+    execution, selection, trials, input, output, capital, metrics, benchmark, provenance, source, research,
     hasForward = Number.isFinite(model.forwardReturn),
   } = metadata;
   const samples = model.periods.map(({ phase, label, start, end, sessions, return: totalReturn, sharpe, maxDrawdown, fills }) => ({
@@ -47,6 +48,7 @@ export function buildEvidenceManifest(model, metadata = {}) {
   }
   return {
     schemaVersion: 1,
+    ...(research && { research }),
     strategy: { family: model.family, id: model.id, parameters: model.settings ?? {}, configurationSha256: configurationVersion(model.settings) },
     report: { source: source ?? sources[model.family] ?? null, outputVersion: output ?? null, recordedAt: provenance?.recordedAt ?? null,
       codeRevision: provenance?.codeRevision ?? null, implementationSha256: provenance?.implementationSha256 ?? null,
