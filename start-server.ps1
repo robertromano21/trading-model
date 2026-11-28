@@ -29,7 +29,6 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $projectRoot = $PSScriptRoot
-$runtimeDirectory = Join-Path $projectRoot '.runtime'
 $serverDirectory = Join-Path $projectRoot 'server'
 
 function Test-LocalPortInUse([int]$LocalPort) {
@@ -82,62 +81,15 @@ if ($Port -ne $requestedPort) {
     Write-Host "Port $requestedPort is in use. Starting Prices Dashboard at http://localhost:$Port"
 }
 
-$node = (Get-Command node.exe -ErrorAction SilentlyContinue | Select-Object -First 1).Source
-if (-not $node) {
-    $node = (Get-ChildItem -LiteralPath $runtimeDirectory -Directory -ErrorAction SilentlyContinue |
-        Where-Object Name -Like 'node-*' |
-        ForEach-Object { Join-Path $_.FullName 'node.exe' } |
-        Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1)
-}
-if (-not $node) { throw 'Install Node.js 22 or newer and reopen PowerShell.' }
-$nodeVersion = & $node -p "process.versions.node.split('.')[0]"
-if ($LASTEXITCODE -ne 0 -or [int]$nodeVersion -lt 22) { throw 'Node.js 22 or newer is required.' }
-
-$python = Join-Path $projectRoot '.venv/Scripts/python.exe'
-if (-not (Test-Path -LiteralPath $python)) {
-    $basePython = $env:PRICES_PYTHON
-    if (-not $basePython) {
-        $basePython = (Get-Command python.exe -All -ErrorAction SilentlyContinue |
-            Where-Object Source -NotLike '*\Microsoft\WindowsApps\*' | Select-Object -First 1).Source
-    }
-    if (-not $basePython) {
-        $basePython = (Get-ChildItem -LiteralPath $runtimeDirectory -Directory -ErrorAction SilentlyContinue |
-            Where-Object Name -Like 'python-*' |
-            ForEach-Object { Join-Path $_.FullName 'tools/python.exe' } |
-            Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1)
-    }
-    if (-not $basePython) {
-        $pythonLauncher = (Get-Command py.exe -ErrorAction SilentlyContinue | Select-Object -First 1).Source
-        if ($pythonLauncher) { $basePython = & $pythonLauncher -3 -c 'import sys; print(sys.executable)' }
-    }
-    if (-not $basePython) { throw 'Install Python 3.10 or newer and reopen PowerShell.' }
-    & $basePython -c 'import sys; sys.exit(sys.version_info < (3, 10))'
-    if ($LASTEXITCODE -ne 0) { throw 'Python 3.10 or newer is required.' }
-    & $basePython -m venv (Join-Path $projectRoot '.venv')
-    if ($LASTEXITCODE -ne 0) { throw 'Could not create the Python environment.' }
-}
-
-& $python -c "import importlib.util, sys; sys.exit(any(importlib.util.find_spec(name) is None for name in ('win32com', 'numpy', 'pandas', 'exchange_calendars')))"
-if ($LASTEXITCODE -ne 0) {
-    Write-Host 'Installing Python dependencies...'
-    & $python -m pip --disable-pip-version-check install -r (Join-Path $projectRoot 'engine/requirements.txt')
-    if ($LASTEXITCODE -ne 0) { throw 'Could not install Python dependencies.' }
-}
+$runtime = & (Join-Path $projectRoot 'setup.ps1') -PassThru -SkipKeyCheck
+$node = $runtime.Node
+$python = $runtime.Python
 
 $previousPython = $env:PRICES_PYTHON
 $previousPort = $env:PRICES_PORT
 $previousBrowser = $env:PRICES_OPEN_BROWSER
 Push-Location -LiteralPath $serverDirectory
 try {
-    & $node --input-type=module -e "await Promise.all(['express','winston','winston-daily-rotate-file','ws','chart.js'].map(name => import(name).catch(() => process.exit(1))))"
-    if ($LASTEXITCODE -ne 0) {
-        $npm = Join-Path (Split-Path -Parent $node) 'npm.cmd'
-        if (-not (Test-Path -LiteralPath $npm)) { throw 'npm is required to install Node.js dependencies.' }
-        Write-Host 'Installing Node.js dependencies...'
-        & $npm ci --no-fund
-        if ($LASTEXITCODE -ne 0) { throw 'Could not install Node.js dependencies.' }
-    }
-
     $env:PRICES_PYTHON = $python
     $env:PRICES_PORT = "$Port"
     $env:PRICES_OPEN_BROWSER = if ($NoBrowser) { '0' } else { '1' }

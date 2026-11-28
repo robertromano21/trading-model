@@ -36,8 +36,9 @@ const WATCH = { OPS_RUN: "GET /api/ops/jobs/:id", SCHWAB_DAILY_RUN: "GET /api/op
 const RUNNING = new Set(["running", "queued", "pending", "started", "fetching"]);
 
 export const isForbidden = (route) => FORBIDDEN.some((re) => re.test(route));
-export const specOf = (id) => ROUTE_ACTIONS[id] || MATH_ACTIONS[id] || null;
-export const isWrite = (id) => ROUTE_ACTIONS[id]?.kind === "write";
+export const specOf = (id) => Object.hasOwn(ROUTE_ACTIONS, id) ? ROUTE_ACTIONS[id]
+  : Object.hasOwn(MATH_ACTIONS, id) ? MATH_ACTIONS[id] : null;
+export const isWrite = (id) => specOf(id)?.kind === "write";
 
 // ------------------------------------------------------------------ validation (legalizer)
 const TICKER = /^[A-Z][A-Z0-9.-]{0,11}$/;
@@ -71,11 +72,13 @@ export function legalize(id, rawArgs) {
   const spec = specOf(id);
   if (!spec) return { ok: false, errors: [`unknown action ${id}`] };
   const pairs = Array.isArray(rawArgs) ? rawArgs.map((a) => [String(a?.name ?? ""), a?.value]) : Object.entries(rawArgs || {});
-  const args = {}, errors = [];
+  const args = {}, errors = [], seen = new Set();
   for (const [name, value] of pairs) {
+    if (!Object.hasOwn(spec.args, name)) { errors.push(`unknown argument ${name}`); continue; }
+    if (seen.has(name)) { errors.push(`duplicate argument ${name}`); continue; }
+    seen.add(name);
     if (value === "" || value == null) continue;
     const s = spec.args[name];
-    if (!s) { errors.push(`unknown argument ${name}`); continue; }
     try { args[name] = one(name, s, value); } catch (e) { errors.push(e.message); }
   }
   for (const [name, s] of Object.entries(spec.args)) {
@@ -320,10 +323,10 @@ export function createActions({ fetchImpl = globalThis.fetch, tools = null, llm 
   }
 
   async function confirm(token) {
-    const p = pending.get(String(token || ""));
+    const p = pending.get(token);
     if (!p) return { ok: false, kind: "error", code: "EXPIRED", text: "That request expired or was already handled. Ask again." };
     pending.delete(token);
-    if (p.expires < now()) return { ok: false, kind: "error", code: "EXPIRED", text: "That request expired. Ask again." };
+    if (p.expires <= now()) return { ok: false, kind: "error", code: "EXPIRED", text: "That request expired. Ask again." };
     const spec = ROUTE_ACTIONS[p.id];
     try {
       // The Allow click is the user's confirmation; routes that demand confirm:true (state-saving jobs) get it.

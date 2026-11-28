@@ -10,54 +10,15 @@ from itertools import groupby
 import numpy as np
 import pandas as pd
 
-from excel_adx import adx_state, market_regime, moving_average_status
+from adx_indicators.adx import adx_state, market_regime, moving_average_deviations, moving_average_status, worksheet_adx
 from fetch_and_model import DATABASE
 from price_history import complete_market_dates, open_history
 
 LOGGER = logging.getLogger(__name__)
 
 
-def worksheet_adx(high, low):
-    """Port the ticker sheets' directional movement, DX, and column AO formulas."""
-    output = np.full(len(high), np.nan)
-    if len(high) < 26:
-        return output
-    high_move, low_move = np.diff(high), np.diff(low)
-    abs_high, abs_low = np.abs(high_move), np.abs(low_move)
-    mixed = ((high_move >= 0) != (low_move >= 0)) | ((high_move > 0) != (low_move > 0))
-    is_up = np.where(mixed, abs_high > abs_low, (high_move > 0) & (low_move > 0))
-
-    def smooth(movement):
-        # AR4/AR5 seed rows 3:14. AG15/AH15 apply the first 14-period decay.
-        seed = movement[:12].sum() / 14
-        return pd.Series(np.r_[seed, movement[12:]]).ewm(alpha=1 / 14, adjust=False).mean().to_numpy()[1:]
-
-    up = smooth(np.where(is_up, abs_high, 0))
-    down = smooth(np.where(is_up, 0, abs_low))
-    # Both directional indices divide by the same smoothed true range, so it cancels in DX.
-    total = up + down
-    dx = np.divide(100 * np.abs(up - down), total, out=np.full(len(total), np.nan), where=total > 0)
-    first_valid = np.flatnonzero(np.isfinite(dx))
-    if not len(first_valid):
-        return output
-    seed_end = first_valid[0] + 12
-    if seed_end >= len(dx):
-        return output
-    # AR6 sums 13 DX rows. AO27 combines that seed with the last DX.
-    seed = (dx[seed_end-12:seed_end+1].sum() / 14 * 13 + dx[seed_end]) / 14
-    output[seed_end + 13:] = pd.Series(np.r_[seed, dx[seed_end+1:]]).ewm(alpha=1 / 14, adjust=False).mean()
-    return output
-
-
 def numeric(value):
     return float(value) if np.isfinite(value) else None
-
-
-def moving_average_deviations(closes, window):
-    averages = closes.rolling(window).mean().to_numpy()
-    deviations = np.divide(closes.to_numpy() - averages, averages,
-                           out=np.full(len(closes), np.nan), where=averages > 0)
-    return averages, deviations
 
 
 def ma20_gap_statistics(deviations):

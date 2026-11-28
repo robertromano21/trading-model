@@ -8,14 +8,20 @@
   <link rel="stylesheet" href="/ops.css">
   <script src="/nav.js"></script>
   <script type="module" src="/ops.js"></script>
+  <script type="module" src="/swarm-validation.js"></script>
   <script type="module" src="/research-evidence.js"></script>
   <script type="module" src="/fred-key.js"></script>
   <script type="module" src="/massive-key.js"></script>
 </head>
 <body>
   <main class="ops">
-    <nav class="jump"><a href="#jobs">Run jobs</a> · <a href="#research">Research &amp; walk-forward</a> · <a href="#attribution">Attribution</a> · <a href="#normality">Normality</a> ·
+    <nav class="jump"><a href="#strategy-validation">Strategy validation</a> · <a href="#jobs">Run jobs</a> · <a href="#research">Research &amp; walk-forward</a> · <a href="#attribution">Attribution</a> · <a href="#normality">Normality</a> ·
       <a href="#daytrade">Day-trading research</a> · <a href="#health">Data health</a> · <a href="#schwab">Schwab</a> · <a href="#keys">Data keys</a> · <a href="/macro.html">Macro nowcasts</a> · <a href="/macro.html#dollar">Dollar and trade</a> · <a href="#logs">Logs</a></nav>
+    <section id="strategy-validation" class="box"><h2>Strategy validation</h2>
+      <p class="muted">The swarm selects its champion before the holdout. Deflated Sharpe and the probability of overfitting use the selection sample. Hansen SPA tests whether the tested strategies add value over each named benchmark on the holdout.</p>
+      <div id="swarm-validation-results" aria-live="polite">Loading strategy validation…</div>
+      <p><a href="/paper2.html#swarm">Full strategy study and leaderboard</a></p>
+    </section>
     <section id="jobs" class="box"><h2>Run jobs</h2>
       <p class="muted">Allow-listed engine commands only (no free-form arguments). Jobs marked ⚠ change saved paper/data state and ask for confirmation. Nothing here can place a real order.</p>
       <div id="job-buttons" class="buttons-grid"></div>

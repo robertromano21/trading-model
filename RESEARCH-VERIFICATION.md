@@ -21,6 +21,12 @@ Seven isolated HTTP checks also exercised the leaderboard and strategy page, mod
 
 The initial engine run found a headline freshness test whose expected result expired with the wall clock. The fixture now pins its clock. The server's API classification test also found dashboard routes missing from the route registry. The classification now covers the dashboard flows and keeps manual publication outside the analyst's direct action list.
 
+### Collaboration and maintenance pass
+
+The November 28, 2026 follow-up passed 178 Node tests and 396 Python tests in the local checkout. A separate source copy reused the installed dependencies and ran without provider credentials or market inputs. That run passed 571 tests and skipped three tests that require optional local assets or data. Raw logs are in `logs/baseline-maintenance-verified/` and `logs/ci-dry-run-verified/`.
+
+The follow-up also checked the PowerShell launcher against an isolated health endpoint, the two published research summaries over HTTP, and the source syntax checks used by the Windows workflow.
+
 ## Cash reserve and profit trims
 
 This retrospective replay used the stock time-series momentum baseline on IWM, QQQ, SPY, and TLT. Each run started with $10,000 and used the same 980 sessions from January 3, 2023 through November 27, 2026. It used whole shares, next-open rebalances, simulated intraday limit trims, and the modeled stock cost schedule. Taxes were disabled. Execution costs shown below are included in the returns.

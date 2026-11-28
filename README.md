@@ -11,14 +11,14 @@ broker order.
    **Python 3.10 or newer** (from python.org, not the Microsoft Store stub). Excel is only needed for the ADX workbook
    update.
 2. Clone the repository and open PowerShell in its folder.
-3. Start the dashboard:
+3. Set up the local environment and start the dashboard.
 
    ```powershell
+   .\setup.ps1
    .\start-server.ps1
    ```
 
-   Note the backslash. The first run creates `.venv`, installs `engine/requirements.txt`, runs `npm ci` in `server/`,
-   and opens http://localhost:3003 (use `-Port` to pick another port, `-NoBrowser` to skip the browser). If PowerShell
+   The setup script installs Python and Node dependencies into the checkout and reports whether Massive and FRED keys are configured. Use `-Check` to check an existing setup without installing packages. Startup can also install missing dependencies and opens http://localhost:3003. Use `-Port` to pick another port or `-NoBrowser` to skip the browser. If PowerShell
    refuses to run scripts, run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once.
 4. Enter your keys in the app. They are saved on your PC only (gitignored) and are never shown again in the browser:
    - **Massive** (market data) and **FRED** (macro data): Research & data (`/ops.html#keys`) > **Data keys**.
@@ -36,6 +36,9 @@ broker order.
 All market data, research output and paper-trading state live in the gitignored `Massive/` folder, which starts empty on
 a fresh clone. With a Massive key, each launch downloads the latest daily sessions. The 20-year Schwab daily backfill is
 optional; start it from Research & data.
+
+See [Collaboration guide](COLLAB.md) for the Windows share workflow and the local data layout, and [Legacy Windows projects](LEGACY.md) for the status of the C# utilities.
+The [engine map](engine/README.md) lists the supported entry points and the Python ADX package.
 
 The daily paper run is `.\run-paper-daily.ps1`. Run it yourself, or schedule it with the `schtasks` command in its header
 (it is never registered automatically).
@@ -64,6 +67,8 @@ math tools); the server re-validates the action and its arguments and asks a cla
 ```
 
 The runner writes both suite logs and a machine-readable summary under `logs/test-baseline-*`. The summary records the Git revision, hashes of changed files, runtime versions, test files, timings, and exit codes. See [Verification baseline](RESEARCH-VERIFICATION.md) for the recorded run and cash-policy comparison.
+
+GitHub Actions runs the baseline and source syntax checks on pushes and pull requests.
 
 ## Research to paper trading
 

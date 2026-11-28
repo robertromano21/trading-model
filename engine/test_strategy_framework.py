@@ -16,7 +16,7 @@ from fetch_and_model import check_session_date
 from market_data import Panel
 from portfolio_sim import simulate
 from price_history import open_history, save_session
-from risk import apply_caps, rebalance_days, value_at_risk
+from risk import CircuitBreaker, apply_caps, rebalance_days, value_at_risk
 from strategies import CombinedStrategy, RegimeMeanReversion, TimeSeriesMomentum
 from universe import CORE_ETFS
 
@@ -140,6 +140,22 @@ class StrategyFrameworkTests(TestCase):
         result = simulate(panel, frame([0.5] * 5), initial_equity=10_000)
         self.assertAlmostEqual(result.returns.iloc[3], 0.0, places=9)
         self.assertEqual(result.decisions.query("reason == 'corporate_action'").shape[0], 1)
+
+    def test_circuit_breaker_allows_exit_and_resumes_buys_after_cooldown(self):
+        dates = pd.bdate_range("2026-01-05", periods=5)
+        close = pd.DataFrame({"AAA": [100, 100, 75, 75, 75], "BBB": 100}, index=dates)
+        opening = close.shift().fillna(close)
+        volume = close * 0 + 1e7
+        panel = Panel(opening, np.maximum(opening, close), np.minimum(opening, close), close, volume,
+                      close * 0, pd.Series({"AAA": "stock", "BBB": "stock"}))
+        weights = pd.DataFrame({"AAA": [0.75, 0.75, 0, 0, 0], "BBB": [0, 0, 0.75, 0.75, 0.75]}, index=dates)
+        result = simulate(panel, weights, breaker=CircuitBreaker(daily_loss_limit=0.10), initial_equity=10_000)
+        blocked = result.decisions[result.decisions.reason == "circuit_breaker"]
+        self.assertEqual(blocked[["ticker", "decision_date", "status"]].values.tolist(), [["BBB", dates[2], "blocked"]])
+        filled = result.decisions[result.decisions.status == "filled"]
+        self.assertEqual(filled[["ticker", "action", "fill_date"]].values.tolist(), [
+            ["AAA", "buy", dates[1]], ["AAA", "sell", dates[3]], ["BBB", "buy", dates[4]],
+        ])
 
     def test_costs_reduce_returns(self):
         weights = TimeSeriesMomentum(min_dollar_volume=1e6, rebalance="D").target_weights(self.panel)

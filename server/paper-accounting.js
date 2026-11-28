@@ -3,11 +3,13 @@ const cashMatches = (a, b) => Number.isFinite(a) && Number.isFinite(b) && Math.a
 
 // Fills must be ordered oldest first. Effective prices incorporate the modeled execution costs.
 export function reconcilePaperBook({ initialEquity, equity, cash, positions, fills, cashEvents }) {
-  if (!Number.isFinite(initialEquity) || initialEquity <= 0 || !positions || !Array.isArray(fills) || !Array.isArray(cashEvents)) return null;
+  if (!Number.isFinite(initialEquity) || initialEquity <= 0 || !positions || typeof positions !== "object" || Array.isArray(positions) ||
+      !Array.isArray(fills) || !Array.isArray(cashEvents)) return null;
   const lots = new Map();
   let replayCash = initialEquity, realized = 0, unrealized = 0, markedValue = 0, cashAdjustments = 0;
   let recordedExecutionCosts = 0, costsComplete = true;
-  for (const { ticker, quantity, effectivePrice, executionCost } of fills) {
+  for (const fill of fills) {
+    const { ticker, quantity, effectivePrice, executionCost } = fill ?? {};
     if (!ticker || !Number.isFinite(quantity) || Math.abs(quantity) <= 0 ||
         !Number.isFinite(effectivePrice) || effectivePrice <= 0) return null;
     const lot = lots.get(ticker) ?? { quantity: 0, basis: 0 };
@@ -31,7 +33,8 @@ export function reconcilePaperBook({ initialEquity, equity, cash, positions, fil
     cashAdjustments += amount;
   }
   const marks = new Map();
-  for (const [ticker, { shares, last, marketValue }] of Object.entries(positions)) {
+  for (const [ticker, mark] of Object.entries(positions)) {
+    const { shares, last, marketValue } = mark ?? {};
     const lot = lots.get(ticker);
     if (!Number.isFinite(shares) || !Number.isFinite(last) || last <= 0 ||
         Math.abs(shares - (lot?.quantity ?? 0)) > quantityTolerance || !cashMatches(shares * last, marketValue)) return null;

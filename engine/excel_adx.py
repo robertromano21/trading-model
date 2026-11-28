@@ -3,30 +3,9 @@
 import logging
 import math
 
+from adx_indicators.adx import adx_state, market_regime, moving_average_status
+
 LOGGER = logging.getLogger(__name__)
-REGIMES = {
-    "Accelerating": {
-        "Above": "Momentum accelerating above trend",
-        "Crossed Above": "Bullish breakout gaining momentum",
-        "Crossed Below": "Bearish breakdown accelerating",
-        "Below": "Downtrend accelerating",
-    },
-    "Improving": {
-        "Above": "Momentum improving above trend",
-        "Crossed Above": "Potential trend recovery",
-    },
-    "Stable": {"Above": "Stable uptrend"},
-    "Deteriorating": {
-        "Above": "Uptrend losing momentum",
-        "Crossed Below": "Trend position deteriorating rapidly",
-    },
-}
-DEFAULT_REGIMES = {
-    "Improving": "Momentum improving below trend",
-    "Stable": "Stable downtrend",
-    "Deteriorating": "Downtrend strengthening",
-    "Sharp Deterioration": "Severe trend deterioration",
-}
 
 
 def workbook_number(value):
@@ -36,30 +15,6 @@ def workbook_number(value):
         except ValueError:
             return None
     return value if type(value) in (int, float) and math.isfinite(value) else None
-
-
-def adx_state(change):
-    if change <= -5:
-        return "Sharp Deterioration"
-    if change <= -2:
-        return "Deteriorating"
-    if change < 2:
-        return "Stable"
-    if change <= 5:
-        return "Improving"
-    return "Accelerating"
-
-
-def moving_average_status(prior, current):
-    if prior < 0 < current:
-        return "Crossed Above"
-    if prior > 0 > current:
-        return "Crossed Below"
-    return "Above" if current > 0 else "Below"
-
-
-def market_regime(state, ma_status):
-    return REGIMES.get(state, {}).get(ma_status, DEFAULT_REGIMES.get(state, ""))
 
 
 def summary_values(closes, current_adx, prior_adx):

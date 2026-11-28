@@ -13,8 +13,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from adx_summary import moving_average_deviations, worksheet_adx
-from excel_adx import adx_state, market_regime, moving_average_status
+from adx_indicators.adx import adx_state, market_regime, moving_average_deviations, moving_average_status, worksheet_adx
 from fetch_and_model import DATABASE
 from price_history import complete_market_dates, open_history
 

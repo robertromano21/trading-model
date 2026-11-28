@@ -40,6 +40,22 @@ test("evidence records sample phases and unavailable provenance without inventin
   assert.equal(manifest.strategy.configurationSha256, buildEvidenceManifest({ settings: { a: 1, b: 2 }, periods: [] }).strategy.configurationSha256);
 });
 
+test("a reversal closes the first position and values the remainder at the new basis", () => {
+  const journal = { initialEquity: 1000, cash: 1290, equity: 1090,
+    fills: [
+      { ticker: "SPY", quantity: 2, effectivePrice: 100, executionCost: 0 },
+      { ticker: "SPY", quantity: -4, effectivePrice: 120, executionCost: 0 },
+    ],
+    cashEvents: [10], positions: { SPY: { shares: -2, last: 100, marketValue: -200 } },
+  };
+  const replay = reconcilePaperBook(journal);
+  assert.equal(replay.realized, 40);
+  assert.equal(replay.unrealized, 40);
+  assert.equal(replay.cashAdjustments, 10);
+  assert.equal(reconcilePaperBook({ ...journal, positions: { SPY: null } }), null);
+  assert.equal(reconcilePaperBook({ ...journal, fills: [...journal.fills, null] }), null);
+});
+
 test("risk adds books only at common closes and measures losses over paired intervals", () => {
   const stocks = "US stock session close", crypto = "Crypto UTC daily close";
   const dates = ["2026-11-23", "2026-11-24", "2026-11-25"];

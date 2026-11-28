@@ -16,5 +16,9 @@ table.logs td.msg { white-space: pre-wrap; word-break: break-word; }
 .small { font-size: 12px; } .ok { color: #6fd08c; } .bad { color: #ff8a80; }
 pre#job-log { max-height: 320px; overflow: auto; background: #0b1015; padding: 8px; border-radius: 6px; font-size: 12px; white-space: pre-wrap; }
 .kv { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; font-size: 13px; } .kv dt { color: #8a9aa6; } .kv dd { margin: 0; }
+.validation-table { max-width: 100%; overflow-x: auto; }
+.validation-table th { white-space: normal; vertical-align: top; }
+.validation-table tbody th, .validation-table td:last-child { text-align: left; }
+.validation-table td:last-child { min-width: 9rem; }
 
 #schwab-daily.schwab-daily { margin: .6rem 0; }

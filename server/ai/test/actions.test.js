@@ -91,6 +91,31 @@ test("every write action needs Allow; every read/math action does not", async ()
   assert.equal(h.calls.length, 0);
 });
 
+test("ambiguous arguments and inherited names cannot create a pending paper order", async () => {
+  assert.equal(legalize("toString", {}).ok, false);
+  assert.equal(legalize("EXPERIMENT_ORDER", [...A({ ticker: "SPY", qty: 1, side: "buy" }),
+    { name: "constructor", value: null }]).ok, false);
+  const args = [...A({ ticker: "SPY", qty: 1, side: "buy" }), { name: "qty", value: "50" }];
+  const h = harness({ llmValue: { ...pickOf("EXPERIMENT_ORDER"), args } });
+  const result = await h.actions.handle("paper buy 1 SPY");
+  assert.equal(result.kind, "clarify");
+  assert.equal(h.actions._pending.size, 0);
+  assert.equal(h.calls.length, 0);
+});
+
+test("simultaneous Allows spend one approval and the expiration timestamp is exclusive", async () => {
+  const h = harness();
+  const args = { id: 1000, ticker: "SPY", qty: 1, side: "buy" };
+  const approval = await h.actions.run("EXPERIMENT_ORDER", args);
+  const [first, second] = await Promise.all([h.actions.confirm(approval.token), h.actions.confirm(approval.token)]);
+  assert.equal(first.kind, "action");
+  assert.equal(second.code, "EXPIRED");
+  const expiring = await h.actions.run("EXPERIMENT_ORDER", args);
+  h.clock.t = Date.parse(expiring.expiresAt);
+  assert.equal((await h.actions.confirm(expiring.token)).code, "EXPIRED");
+  assert.equal(h.calls.length, 1);
+});
+
 test("math: backtest is clamped before the holdout, trial recorded, memory fed", async () => {
   const h = harness({ llmValue: pickOf("MATH_BACKTEST", { family: "TSMOM", tickers: ["QQQ"], lookback_days: "126" }) });
   const trialsSeen = [];
