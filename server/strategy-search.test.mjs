@@ -7,6 +7,8 @@ import { DatabaseSync } from "node:sqlite";
 import { createPaperModels } from "./paper-models.js";
 import { searchAssets, searchDesign, searchNeighbors, searchSize } from "./strategy-search-grid.js";
 import { createStrategySearch } from "./strategy-search.js";
+import { paperHoldingsMask, paperHoldingTypes } from "./paper-holdings.js";
+import { createLegacyPaperReplay } from "./legacy-paper-replay.js";
 
 function fixture() {
   const dataDir = mkdtempSync(join(tmpdir(), "strategy-search-"));
@@ -134,8 +136,9 @@ test("All models ranks by daily return across families and pages through every c
   const dataDir = fixture();
   const worker = createStrategySearch({ dataDir, now, env: {}, quant: { run: async (_op, args) => replay(args, -.15) } });
   const others = [
-    { family: "stocks", id: 1, name: "Stock trend", dailyReturn: .02 },
-    { family: "crypto", id: 2, name: "Crypto trend", dailyReturn: -.01 },
+    { family: "stocks", id: 1, name: "Stock trend", dailyReturn: .02, holdingsMask: paperHoldingsMask([{ ticker: "TLT", shares: 5 }]) },
+    { family: "crypto", id: 2, name: "Mixed book", dailyReturn: -.01,
+      holdingsMask: paperHoldingsMask([{ ticker: "BTC", shares: .1 }, { ticker: "SPY", shares: 2 }], "crypto") },
     { family: "active", id: 3, name: "Archived", dailyReturn: .08, archived: true },
   ];
   assert.deepEqual(worker.list({}, others).models.map((m) => m.family), ["stocks", "crypto"]);
@@ -151,6 +154,19 @@ test("All models ranks by daily return across families and pages through every c
   assert.equal(new Set(all.map((m) => `${m.family}/${m.id}`)).size, 28);
   assert.equal(all.filter((m) => m.family === "generated").length, 26);
   assert.deepEqual(page(0, { direction: "asc" }).models.slice(0, 3).map((m) => m.dailyReturn), [-.01, .02, .03]);
+  assert.deepEqual(page(0, { holdings: "bonds" }).models.map((m) => m.family), ["stocks"]);
+  assert.deepEqual(page(0, { holdings: "stocks,crypto" }).models.map((m) => m.family), ["crypto"]);
+  assert.equal(page(0, { holdings: "stocks" }).found, 0);
+  assert.equal(page(0, { holdings: "cash" }).found, 26);
+});
+
+test("holding classes use exposure, include shorts, and distinguish missing snapshots from flat accounts", () => {
+  assert.deepEqual(paperHoldingTypes(paperHoldingsMask([
+    { ticker: "TLT", shares: 8 }, { ticker: "SBIT", shares: -1 }, { ticker: "GLD", shares: 1 },
+    { ticker: "SPY", shares: 0 }, { ticker: "UUP", shares: 1 }, { ticker: "SPY   261218C00550000", contracts: 1 },
+  ])), ["bonds", "crypto", "commodities", "currencies", "options"]);
+  assert.deepEqual(paperHoldingTypes(paperHoldingsMask({ BTC: { shares: 0 }, USD: { shares: 10000, assetType: "cash" } })), ["cash"]);
+  assert.equal(paperHoldingsMask(undefined), null);
 });
 
 function addClose(dataDir, day) {
@@ -209,6 +225,8 @@ test("paper starts after opening, follows completed market sessions while search
   assert.deepEqual(models.series(model, "generated-forward").rows,
     [["2026-11-29", 10000, "opening"], ["2026-11-30", 10100, "forward-paper"]]);
   assert.equal(secondProcess.list({ sort: "forwardReturn" }).models[0].equity, 10100);
+  assert.deepEqual(secondProcess.list({ holdings: "stocks" }).models.map((m) => m.id), [1, 2]);
+  assert.equal(secondProcess.list({ holdings: "cash" }).found, 0);
   assert.equal(secondProcess.result(2).paper.book.fills.length, 1);
   addClose(dataDir, "2026-12-01");
   clock = Date.parse("2026-12-02T02:30:00Z");
@@ -261,7 +279,10 @@ test("the same reconstructed paper account adds prospective closes and measures 
   assert.equal(await old.step(), true);
   old.configure(false);
   const db = new DatabaseSync(join(dataDir, "Research", "experiments", "strategy-search-v1.sqlite3"));
-  db.exec("ALTER TABLE generated_accounts DROP COLUMN funding_date; DROP TABLE generated_cohort; PRAGMA user_version=1");
+  db.exec(`DROP INDEX generated_backfill_priority; DROP INDEX generated_marked_due; DROP INDEX generated_holdings;
+    ALTER TABLE generated_accounts DROP COLUMN holdings_mask; ALTER TABLE generated_accounts DROP COLUMN backtest_cagr;
+    ALTER TABLE generated_accounts DROP COLUMN funding_date;
+    DROP TABLE generated_cohort; PRAGMA user_version=1`);
   db.close();
   mkdirSync(join(dataDir, "Research", "swarm"), { recursive: true });
   writeFileSync(path, JSON.stringify({ holdoutStart: "2026-07-09", dataEnd: "2026-11-24" }));
@@ -303,4 +324,122 @@ test("the same reconstructed paper account adds prospective closes and measures 
   assert.equal(runs, 2);
   assert.equal(worker.result(1).paper.state, "paused");
   assert.equal(worker.result(1).paper.equity, 10150);
+});
+
+test("initial historical replay starts with the highest eligible backtest CAGR and keeps existing accounts current", async () => {
+  const dataDir = fixture();
+  const designDir = join(dataDir, "Research", "swarm");
+  mkdirSync(designDir, { recursive: true });
+  writeFileSync(join(designDir, "design.json"), JSON.stringify({ holdoutStart: "2026-07-09", dataEnd: "2026-11-24" }));
+  let clock = now(), completed = 0;
+  const order = [];
+  const quant = { run: async (_op, args) => {
+    if (args.research_stage === "development") return replay(args, [.08, .25, -.03, .25, .17, .40][completed++]);
+    order.push(args.tickers[0]);
+    const history = ["2026-11-24", "2026-11-25", "2026-11-27"]
+      .filter((date) => date <= args.end).map((date) => ({ date, equity: 10000 }));
+    return { ok: true, result: { provenance: { implementationSha256: "i" }, book: {
+      asOf: args.end, initialEquity: 10000, cash: 10000, equity: 10000, positions: {}, fills: [], cashEvents: [], history,
+    } } };
+  } };
+  const old = createStrategySearch({ dataDir, quant, now: () => clock, env: {} });
+  addClose(dataDir, "2026-11-25");
+  assert.equal(await old.step(), true);
+  assert.equal(await old.cycle(), true);
+  order.length = 0;
+  for (let id = 2; id <= 5; id++) assert.equal(await old.step(), true);
+
+  const db = new DatabaseSync(join(dataDir, "Research", "experiments", "strategy-search-v1.sqlite3"));
+  db.exec(`DROP INDEX generated_backfill_priority; DROP INDEX generated_marked_due; DROP INDEX generated_holdings;
+    ALTER TABLE generated_accounts DROP COLUMN holdings_mask; ALTER TABLE generated_accounts DROP COLUMN backtest_cagr; PRAGMA user_version=2`);
+  db.close();
+  const worker = createStrategySearch({ dataDir, quant, now: () => clock, env: {} });
+  assert.equal(await worker.step(), true);
+  worker.configure(false);
+  addClose(dataDir, "2026-11-27");
+  const queue = new DatabaseSync(join(dataDir, "Research", "experiments", "strategy-search-v1.sqlite3"));
+  queue.prepare("UPDATE generated_accounts SET retry_at=? WHERE trial=6").run(clock + 60000);
+  queue.close();
+
+  for (let i = 0; i < 5; i++) assert.equal(await worker.cycle(), true);
+  const tickerOrder = (ids) => ids.map((id) => searchDesign(id).tickers[0]);
+  assert.deepEqual(order, tickerOrder([1, 2, 4, 5, 3]));
+  assert.equal(await worker.cycle(), false);
+  clock += 60000;
+  assert.equal(await worker.cycle(), true);
+  assert.deepEqual(order, tickerOrder([1, 2, 4, 5, 3, 6]));
+  assert.equal(worker.list().paper.due, 0);
+});
+
+test("last-entry replay archives the previous ledger and carries an executed exit into cash", async () => {
+  const dataDir = fixture();
+  const designDir = join(dataDir, "Research", "swarm");
+  mkdirSync(designDir, { recursive: true });
+  writeFileSync(join(designDir, "design.json"), JSON.stringify({ holdoutStart: "2026-07-09", dataEnd: "2026-11-24" }));
+  addClose(dataDir, "2026-11-25");
+  addClose(dataDir, "2026-11-27");
+  const cashMarks = ["2026-11-24", "2026-11-25", "2026-11-27"].map((date) => ({ date, equity: 10000 }));
+  const result = (asOf, history, cash = 10000, fills = []) => ({ ok: true, result: { provenance: { implementationSha256: "i" },
+    book: { asOf, cash, equity: cash, initialEquity: 10000, positions: {}, fills, cashEvents: [], history } } });
+  const original = createStrategySearch({ dataDir, now, env: {}, quant: { run: async (_op, args) =>
+    args.research_stage === "development" ? replay(args, .2) : result(args.end, cashMarks) } });
+  assert.equal(await original.step(), true);
+  original.configure(false);
+  assert.equal(await original.cycle(), true);
+  const old = original.result(1).paper;
+  assert.equal(old.funding, "2026-11-25");
+
+  const fill = (date, shares, price) => ({ ticker: "QQQ", fill_date: date, shares, fill_price: price,
+    action: shares > 0 ? "buy" : "sell", cost_bps: 0, notional: Math.abs(shares) * price });
+  const fills = [fill("2026-11-20", 2, 100), fill("2026-11-23", 1, 105), fill("2026-11-24", -3, 110)];
+  const cycle = [{ date: "2026-11-20", equity: 10000 }, { date: "2026-11-23", equity: 10010 },
+    { date: "2026-11-24", equity: 10025 }, { date: "2026-11-25", equity: 10025 }, { date: "2026-11-27", equity: 10025 }];
+  const calls = [];
+  const worker = createStrategySearch({ dataDir, now, env: {}, lastEntryReplay: true, quant: { run: async (_op, args) => {
+    calls.push(args.forward_start);
+    const seed = new Date(Date.parse(args.forward_start) - 86400000).toISOString().slice(0, 10);
+    return result("2026-11-27", [{ date: seed, equity: 10000 }, ...cycle], 10025, fills);
+  } } });
+  assert.equal(worker.list().paper.pendingEntries, 1);
+  assert.equal(await worker.cycle(), true);
+  const current = worker.result(1).paper;
+  assert.equal(calls[1], "2026-11-20");
+  assert.equal(current.entryDate, "2026-11-20");
+  assert.equal(current.funding, "2026-11-20");
+  assert.equal(current.book.cash, 10025);
+  assert.deepEqual(current.book.positions, {});
+  assert.notEqual(current.version, old.version);
+  assert.deepEqual(worker.priorLedgers(1)[0].book, old.book);
+  assert.equal(worker.list().paper.pendingEntries, 0);
+  assert.equal(worker.list({ holdings: "cash" }).models[0].id, 1);
+});
+
+test("legacy native replay keeps the original snapshot and appends only compatible closes", async () => {
+  const dataDir = fixture();
+  const model = { family: "crypto", id: 200, name: "Daily spot", asOf: "2026-11-27", equity: 10050, cash: 10050,
+    positions: [], trades: [], evidenceMetadata: { capital: { initial: 10000 } } };
+  const catalog = () => ({ models: [model] });
+  const closures = ["2026-11-19", "2026-11-20", "2026-11-27", "2026-11-28"];
+  const quant = { run: async (op, args) => {
+    assert.equal(op, "crypto");
+    const history = closures.filter((date) => date <= args.end).map((date) => ({ date, equity: 10000 }));
+    return { ok: true, result: { funding: "2026-11-20", trackingAfter: "2026-11-24", configuration: { hold: true },
+      provenance: { implementationSha256: "i" }, book: { asOf: args.end, initialEquity: 10000, equity: 10000, cash: 10000,
+        positions: {}, cashEvents: [], fills: [], history } } };
+  } };
+  const worker = createLegacyPaperReplay({ dataDir, quant, catalog, now, canRun: () => true });
+  await worker.step();
+  const reloaded = createLegacyPaperReplay({ dataDir, quant, catalog, now, canRun: () => true });
+  model.asOf = "2026-11-28";
+  model.equity = 9990;
+  await reloaded.step();
+  const replayed = worker.read("crypto", 200);
+  assert.equal(replayed.book.asOf, "2026-11-28");
+  assert.equal(replayed.original.equity, 10050);
+  const models = createPaperModels(dataDir, { legacy: worker.read });
+  const displayed = models.displayModel({ ...model, periods: [], downloads: [], evidence: [] });
+  assert.equal(displayed.equity, 10000);
+  assert.equal(displayed.paperFundedOn, "2026-11-20");
+  assert.equal(displayed.firstForward, "2026-11-27");
+  assert.equal(displayed.hasPriorPaperLedger, true);
 });

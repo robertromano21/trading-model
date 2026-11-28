@@ -4,8 +4,11 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { dayBefore, holdoutStartOf } from "./experiments.js";
 import { gridVersion, searchDesign, searchNeighbors, searchSize } from "./strategy-search-grid.js";
-import { advanceGeneratedPaper, availablePaperClose, generatedPaperAccount, generatedPaperStatus, installGeneratedPaper, installHistoricalFunding,
+import { advanceGeneratedPaper, availablePaperClose, generatedPaperAccount, generatedPaperStatus, installBackfillPriority, installGeneratedHoldings,
+  installGeneratedPaper, installHistoricalFunding,
   openGeneratedPaper, paperLocked, paperStateLabel } from "./generated-paper.js";
+import { holdingsFilter, paperHoldingTypes } from "./paper-holdings.js";
+import { installEntryReplay, queueEntryReplays } from "./paper-entry-replay.js";
 
 const stage = "development";
 const testSessions = 252;
@@ -58,9 +61,14 @@ function searchStore(file, mode, perform, now, dataDir) {
       if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='settings'").get()) db.exec(schema);
       const version = db.prepare("PRAGMA user_version").get().user_version;
       if (version === 0) installGeneratedPaper(db, now());
-      if (version < 2) {
-        installHistoricalFunding(db, dataDir, now());
-        db.exec("PRAGMA user_version=2");
+      if (version < 2) installHistoricalFunding(db, dataDir, now());
+      if (version < 3) {
+        installBackfillPriority(db);
+        installGeneratedHoldings(db);
+      }
+      if (version < 4) {
+        installEntryReplay(db);
+        db.exec("PRAGMA user_version=4");
       }
       const result = perform(db);
       db.exec("COMMIT");
@@ -133,11 +141,11 @@ function checkCoverage(dataDir, design, campaign) {
   } finally { db.close(); }
 }
 
-export function createStrategySearch({ dataDir, quant, env = process.env, now = Date.now, canRun = () => true,
+export function createStrategySearch({ dataDir, quant, env = process.env, now = Date.now, canRun = () => true, lastEntryReplay = false,
   intervalMs = 1500, log = () => {} }) {
   const file = join(dataDir, "Research", "experiments", `strategy-search-v${gridVersion}.sqlite3`);
   const read = (fn) => searchStore(file, "read", fn), write = (fn) => searchStore(file, "write", fn, now, dataDir);
-  if (existsSync(file)) write(() => undefined);
+  if (existsSync(file)) write((db) => { if (lastEntryReplay) queueEntryReplays(db); });
   const forcedOff = String(env.TRADING_STRATEGY_SEARCH ?? "").toLowerCase() === "off";
   const cutoff = () => {
     const today = dateFormat.format(now()), seal = holdoutStartOf(dataDir);
@@ -212,7 +220,10 @@ export function createStrategySearch({ dataDir, quant, env = process.env, now = 
           cagr=?, total_return=?, sharpe=?, drawdown=?, fills=?, report=? WHERE id=? AND token=?`).run(
           new Date(clock).toISOString(), p.cagr, p.totalReturn, Number.isFinite(p.sharpe) ? p.sharpe : null, p.maxDrawdown,
           Number.isInteger(report.fillCount) ? report.fillCount : null, JSON.stringify(report), id, token);
-        if (saved.changes) openGeneratedPaper(db, id, report.provenance.implementationSha256, clock, dataDir);
+        if (saved.changes) {
+          openGeneratedPaper(db, id, report.provenance.implementationSha256, clock, dataDir, p.cagr);
+          if (lastEntryReplay) queueEntryReplays(db, id);
+        }
       }
     });
     return !error;
@@ -229,7 +240,7 @@ export function createStrategySearch({ dataDir, quant, env = process.env, now = 
   async function runCycle(signal) {
     if (signal.aborted || !canRun()) return false;
     if (existsSync(file)) availableClose = availablePaperClose(dataDir, now());
-    const advancePaper = () => advanceGeneratedPaper({ write, quant, end: availableClose, now, signal, dataDir });
+    const advancePaper = () => advanceGeneratedPaper({ write, quant, end: availableClose, now, signal, dataDir, lastEntryReplay });
     if (paperStreak < 4 && await advancePaper()) { paperStreak++; return true; }
     const paperAlreadyChecked = paperStreak < 4;
     paperStreak = 0;
@@ -256,12 +267,17 @@ export function createStrategySearch({ dataDir, quant, env = process.env, now = 
     return list();
   }
 
-  function list({ sort, direction = "desc", query = "", minCagr = "", offset = 0, limit = 30, archived } = {},
+  function list({ sort, direction = "desc", query = "", minCagr = "", offset = 0, limit = 30, archived, holdings } = {},
     otherModels = null) {
     if (!Object.hasOwn(order, sort) && !(otherModels && sort === "holdout")) sort = otherModels ? "dailyReturn" : "backtestCagr";
     const column = order[sort] ?? "NULL";
     const text = String(query).trim().slice(0, 80).toLowerCase();
+    const holdingsMask = holdingsFilter(holdings);
+    const floor = Number(minCagr);
+    const growthFilter = minCagr !== "" && Number.isFinite(floor);
     const other = otherModels?.filter((model) => (!model.archived || archived === "1") &&
+      (holdingsMask == null || model.holdingsMask === holdingsMask) &&
+      (!growthFilter || Number.isFinite(model.backtestCagr) && model.backtestCagr >= floor) &&
       `${model.id} ${model.name} ${model.label ?? ""} ${model.family}`.toLowerCase().includes(text)) ?? [];
     limit = Math.trunc(Math.min(50, Math.max(1, Number(limit) || 30)));
     offset = Math.min(searchSize + other.length, Math.max(0, Math.trunc(Number(offset) || 0)));
@@ -270,19 +286,19 @@ export function createStrategySearch({ dataDir, quant, env = process.env, now = 
       .slice(offset - omitted, offset - omitted + limit);
     const page = read((db) => {
       const nameFilter = pattern !== "%%";
-      const floor = Number(minCagr);
-      const growthFilter = minCagr !== "" && Number.isFinite(floor);
-      const args = [...(nameFilter ? [pattern, pattern] : []), ...(growthFilter ? [floor] : [])];
+      const args = [...(nameFilter ? [pattern, pattern] : []), ...(growthFilter ? [floor] : []),
+        ...(holdingsMask == null ? [] : [holdingsMask])];
       const where = "t.status='complete'" + (nameFilter ? " AND (t.name LIKE ? OR CAST(t.id AS TEXT) LIKE ?)" : "") +
-        (growthFilter ? " AND t.cagr>=?" : "");
-      const found = db.prepare(`SELECT count(*) AS n FROM trials t WHERE ${where}`).get(...args).n;
+        (growthFilter ? " AND t.cagr>=?" : "") + (holdingsMask == null ? "" : " AND a.holdings_mask=?");
+      const countFrom = holdingsMask == null ? "trials t" : "generated_accounts a JOIN trials t ON t.id=a.trial";
+      const found = db.prepare(`SELECT count(*) AS n FROM ${countFrom} WHERE ${where}`).get(...args).n;
       // Even if every other model ranks first, these generated rows precede the requested page.
       const omitted = otherModels ? Math.min(found, Math.max(0, offset - other.length)) : offset;
       const byPaper = column.startsWith("a.");
       const from = byPaper ? "generated_accounts a CROSS JOIN trials t ON t.id=a.trial" :
         "trials t LEFT JOIN generated_accounts a ON a.trial=t.id";
       const rows = db.prepare(`SELECT t.id,t.name,t.cagr,t.total_return,t.sharpe,t.drawdown,t.completed_at,
-        a.state AS paper_state,a.as_of,a.equity,a.daily_return,a.forward_return,a.inception
+        a.state AS paper_state,a.as_of,a.equity,a.daily_return,a.forward_return,a.inception,a.holdings_mask
         FROM ${from} WHERE ${where}
         ORDER BY ${column} ${direction === "asc" ? "ASC NULLS LAST" : "DESC"}, ${byPaper ? "a.trial" : "t.id"} LIMIT ? OFFSET ?`)
         .all(...args, otherModels ? offset - omitted + limit : limit, omitted);
@@ -290,11 +306,12 @@ export function createStrategySearch({ dataDir, quant, env = process.env, now = 
       const models = rows.map((row) => ({ family: "generated", id: row.id, name: row.name, status: paperStateLabel(row.paper_state, row.as_of, row.inception),
         asOf: row.as_of ?? row.completed_at, dailyDate: row.as_of, equity: row.equity, dailyReturn: row.daily_return, forwardReturn: row.forward_return,
         backtestLabel: "Generated development backtest", backtestCagr: row.cagr, backtestReturn: row.total_return,
-        walkForward: row.sharpe, maxDrawdown: row.drawdown }));
+        walkForward: row.sharpe, maxDrawdown: row.drawdown, holdingTypes: paperHoldingTypes(row.holdings_mask) }));
       return { enabled: enabledIn(db), active: workingIn(db), campaign: campaignIn(db), counts, found: found + other.length,
         lastFailure: db.prepare("SELECT id, name, error FROM trials WHERE status='failed' ORDER BY completed_at DESC, id DESC LIMIT 1").get(),
         lastComplete: db.prepare("SELECT id, name, cagr FROM trials WHERE status='complete' ORDER BY completed_at DESC, id DESC LIMIT 1").get(),
-        paper: generatedPaperStatus(db, availableClose, now()),
+        paper: { ...generatedPaperStatus(db, availableClose, now()), pendingEntries: lastEntryReplay
+          ? db.prepare("SELECT count(*) AS n FROM generated_entry_replays WHERE state='pending'").get().n : 0 },
         models: otherModels ? mergePage(models, omitted) : models };
     });
     return { enabled: true, found: other.length, models: page ? [] : mergePage([]), counts: {}, ...page,
@@ -312,8 +329,15 @@ export function createStrategySearch({ dataDir, quant, env = process.env, now = 
     }) ?? null;
   }
 
+  function priorLedgers(id) {
+    if (!/^\d+$/.test(String(id)) || Number(id) > searchSize) return [];
+    return read((db) => db.prepare(`SELECT version,archived_at,ledger FROM generated_ledger_archive
+      WHERE trial=? ORDER BY archived_at,version`).all(Number(id)).map((row) =>
+      ({ version: row.version, archivedAt: row.archived_at, ...JSON.parse(row.ledger) }))) ?? [];
+  }
+
   return {
-    list, result, configure, step: () => runOne(execute), cycle: () => runOne(runCycle),
+    list, result, priorLedgers, configure, step: () => runOne(execute), cycle: () => runOne(runCycle),
     start() { if (!started) { started = true; schedule(0); } },
     async stop() { started = false; clearTimeout(timer); controller?.abort(); await pending; },
   };

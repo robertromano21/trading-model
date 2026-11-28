@@ -274,7 +274,7 @@ function intradayMarks(path, id, asOf) {
   } finally { db.close(); }
 }
 
-export function createPaperModels(dataDir, { generated = () => null } = {}) {
+export function createPaperModels(dataDir, { generated = () => null, legacy = () => null } = {}) {
   const root = join(dataDir, "Research");
   const swarm = join(root, "swarm"), crypto = join(root, "crypto"), paper = join(crypto, "paper");
   const catalog = () => {
@@ -656,7 +656,7 @@ export function createPaperModels(dataDir, { generated = () => null } = {}) {
         d.dollarReturn, d.equity, d.fill?.side, d.fill?.price, d.fill?.qty, d.fill?.fee, d.financing]) };
     if (key === "day-trades") return records(full.roundTrips ?? model.trades);
     if (key === "wizard-forward") return { columns: ["date", "equity"], rows: full.riskHistory };
-    if (key === "generated-forward") return { columns: ["date", "equity", "phase"], rows: full.riskHistory };
+    if (key === "generated-forward" || key === "legacy-entry-equity") return { columns: ["date", "equity", "phase"], rows: full.riskHistory };
     if (key === "wizard-equity") {
       const a = array(read(join(root, "experiments", "accounts.json"))?.accounts).find((row) => row.id === model.id);
       return { columns: ["date", "equity"], rows: Object.entries(a?.baseline?.monthlyEquity ?? {}) };
@@ -691,7 +691,8 @@ export function createPaperModels(dataDir, { generated = () => null } = {}) {
   };
   function model(family, id) {
     const data = family === "generated" ? null : catalog();
-    const row = data ? data.models.find((a) => a.family === family && String(a.id) === String(id)) : generatedModel(generated(id));
+    const original = data?.models.find((a) => a.family === family && String(a.id) === String(id));
+    const row = data ? original && displayModel(original) : generatedModel(generated(id));
     if (!row) return null;
     const downloads = [...row.downloads.filter(({ key }) => key === "crypto-decisions" ? existsSync(join(paper, "crypto_intraday.sqlite3"))
       : key === "crypto-candidate-replay" ? existsSync(join(paper, `crypto_candidate_${row.id}.csv`)) : series(row, key)?.rows?.length),
@@ -709,6 +710,36 @@ export function createPaperModels(dataDir, { generated = () => null } = {}) {
     const result = { ...details, evidenceManifest, downloads, ...(family === "stocks" ? { benchmarks: data.benchmarks } : {}) };
     Object.defineProperty(result, "seriesInputs", { value: { riskHistory, roundTrips } });
     return result;
+  }
+
+  function displayModel(model) {
+    const replay = legacy(model.family, model.id);
+    const book = verifiedBook(replay?.book);
+    if (!book) return model;
+    const { funding, inception, provenance } = replay;
+    const phase = (date) => date < inception ? "reconstructed" : "forward-paper";
+    const ledger = renderRecordedBook({ ...book, trades: book.fills.map((fill) => ({ ...fill, phase: phase(fill.fill_date.slice(0, 10)),
+      executionCost: Math.abs(fill.notional) * fill.cost_bps / 10000 })), source: "Native last-entry replay" });
+    if (!ledger) return model;
+    const marks = book.history.slice(1);
+    const firstForward = marks.find(({ date }) => date >= inception)?.date;
+    const history = [[funding, book.initialEquity, "opening"], ...marks.map(({ date, equity }) => [date, equity, phase(date)])];
+    const forwardBase = book.history.findLast(({ date }) => date < inception)?.equity;
+    const forwardReturn = firstForward && forwardBase > 0 ? book.equity / forwardBase - 1 : null;
+    const periods = model.periods.filter(({ label, phase }) => phase !== "forward-paper" && !label.startsWith("Forward"));
+    for (const [kind, label] of [["reconstructed", "Reconstructed paper"], ["forward-paper", "Prospective paper"]]) {
+      const base = kind === "reconstructed" ? book.initialEquity : forwardBase;
+      const stats = replayStats(marks.filter(({ date }) => phase(date) === kind).map(({ date: at, equity }) => ({ at, equity })), base);
+      if (stats) periods.push(...period(label, stats, kind === "reconstructed" ? "retrospective" : kind));
+    }
+    return { ...model, ...ledger, ...dailyChange(history, book.initialEquity), equity: book.equity, cash: book.cash, asOf: book.asOf,
+      status: firstForward ? "Forward paper" : "Paper · reconstructed", accountingNotice: replay.reason ?? null,
+      paperInception: inception, paperFundedOn: funding, firstForward, forwardReturn,
+      cumulativePaperReturn: book.equity / book.initialEquity - 1, periods, riskHistory: history,
+      hasPriorPaperLedger: true, forwardVersion: provenance,
+      evidence: [...model.evidence, { label: "Last qualifying historical fill", value: funding }],
+      evidenceMetadata: { ...model.evidenceMetadata, forwardStart: inception },
+      downloads: [{ key: "legacy-entry-equity", label: "Continuous paper equity" }, ...model.downloads] };
   }
 
   function generatedModel(run) {
@@ -748,10 +779,12 @@ export function createPaperModels(dataDir, { generated = () => null } = {}) {
     return { family: "generated", id, name: design.name, asOf: ledger?.accounting.asOf ?? p.end,
       status: paperStateLabel(paper?.state, book?.asOf, paper?.inception),
       createdAt: run.completedAt, paperInception: paper?.inception, paperFundedOn: paper?.funding, firstForward, comparison,
+      hasPriorPaperLedger: paper?.hasPriorLedger,
       cumulativePaperReturn: ledger ? ledger.accounting.equity / generatedCapital - 1 : null,
       equity: ledger?.accounting.equity, cash: ledger?.accounting.cash,
       forwardReturn: forward?.totalReturn, ...(history && dailyChange(history, generatedCapital)),
-      accountingNotice: paper?.reason ?? (!book && paper ? "The simulation opens in cash and waits for a qualifying signal." : null),
+      accountingNotice: paper?.reason ?? (paper?.entryState === "pending" ? "Waiting for the last-entry reconstruction." :
+        !book && paper ? "The simulation opens in cash and waits for a qualifying signal." : null),
       ...ledger, riskHistory: history, forwardVersion: paper?.provenance,
       backtestReturn: p.totalReturn, backtestCagr: p.cagr, walkForward: p.sharpe, maxDrawdown: p.maxDrawdown,
       backtestLabel: "Generated development backtest", settings: { ...design, ...(paper && { paperVersion: paper.version }) },
@@ -770,6 +803,7 @@ export function createPaperModels(dataDir, { generated = () => null } = {}) {
         { label: "Simulated fills", value: report.fillCount },
         { label: "SPY matched-period return", value: pct(report.benchmark.totalReturn) },
         ...value("Paper account enrolled", opened), ...value("Simulated funding date", paper?.funding),
+        ...value("Historical entry search through", paper?.entrySearchThrough), ...value("Last qualifying historical fill", paper?.entryDate),
         ...value("Prospective eligibility begins", paper?.inception), ...value("First prospective close", firstForward),
         ...value("Frozen paper version", paper?.version), ...value("Forward paper status", paper?.reason)],
       evidenceMetadata: { provenance: report.provenance, output: `Generated strategy ${id}`, capital: { initial: design.initialEquity },
@@ -814,7 +848,7 @@ export function createPaperModels(dataDir, { generated = () => null } = {}) {
     const observation = observedStrategies(join(root, "forward-observation"), models);
     return { ...buildForwardRisk(models, histories, since), observation };
   }
-  return { catalog, model, series, forwardRisk };
+  return { catalog, displayModel, model, series, forwardRisk };
 }
 
 export function encodeCsv({ columns, rows }) {

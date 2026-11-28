@@ -45,18 +45,28 @@
     <section id="model-leaderboard" class="model-box">
       <h2>Strategy leaderboard</h2>
       <div class="model-toolbar">
-        <label>Models <select id="model-group"><option value="">All models</option></select></label>
         <label>Find a strategy <input id="model-search" type="search" placeholder="Name or account number"></label>
         <label><input id="model-archive" type="checkbox"> Show archived strategies</label>
         <a href="/paper-wizard.html">Open Strategy lab</a>
         <a href="#paper-promotion">Managed paper promotion</a>
         <a href="#forward-risk">Combined forward risk</a>
       </div>
+      <fieldset class="model-toolbar model-holdings" id="model-holdings">
+        <legend>Current holdings</legend>
+        <label><input type="checkbox" value="stocks"> Stocks</label>
+        <label><input type="checkbox" value="bonds"> Bonds</label>
+        <label><input type="checkbox" value="crypto"> Crypto</label>
+        <label><input type="checkbox" value="commodities"> Commodities</label>
+        <label><input type="checkbox" value="currencies"> Currencies</label>
+        <label><input type="checkbox" value="options"> Options</label>
+        <label><input type="checkbox" value="other"> Other securities</label>
+        <label><input type="checkbox" value="cash"> Cash only</label>
+        <span class="muted">Select an exact mix. Clear all to show every strategy.</span>
+      </fieldset>
       <div class="model-toolbar" aria-label="Generated strategy search">
-        <button type="button" id="generated-view">Generated strategies</button>
         <button type="button" id="generated-toggle" title="Existing paper accounts keep running while the search is paused" disabled>Pause search</button>
         <span id="generated-status" class="muted" role="status">Checking strategy search…</span>
-        <label id="generated-growth" hidden>Minimum backtest CAGR
+        <label>Minimum backtest CAGR
           <select id="generated-cagr"><option value="">Any</option><option value="0.12">12%</option><option value="0.18">18%</option><option value="0.24">24%</option><option value="0.30">30%</option></select>
         </label>
       </div>

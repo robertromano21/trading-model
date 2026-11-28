@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { appendableForwardBook } from "./paper-accounting.js";
 import { configurationVersion } from "./paper-evidence.js";
+import { paperHoldingsMask } from "./paper-holdings.js";
+import { archiveGeneratedLedger, findGeneratedEntry, lastOpeningFill } from "./paper-entry-replay.js";
 
 export const generatedCapital = 10000;
 const dayMs = 86_400_000;
@@ -75,11 +77,33 @@ export function installHistoricalFunding(db, dataDir, clock) {
       AND (deadline IS NULL OR deadline<=?)`).run(funding, funding, funding, clock);
 }
 
-export function openGeneratedPaper(db, id, implementation, clock, dataDir) {
+export function installBackfillPriority(db) {
+  db.exec(`
+    ALTER TABLE generated_accounts ADD COLUMN backtest_cagr REAL;
+    UPDATE generated_accounts SET backtest_cagr=(SELECT cagr FROM trials WHERE id=generated_accounts.trial);
+    CREATE INDEX generated_backfill_priority ON generated_accounts(backtest_cagr DESC, next_session, trial)
+      WHERE state!='paused' AND as_of IS NULL AND funding_date<inception;
+    CREATE INDEX generated_marked_due ON generated_accounts(next_session, trial)
+      WHERE state!='paused' AND as_of IS NOT NULL;
+  `);
+}
+
+export function installGeneratedHoldings(db) {
+  const cash = paperHoldingsMask([]);
+  db.exec(`ALTER TABLE generated_accounts ADD COLUMN holdings_mask INTEGER DEFAULT ${cash};
+    CREATE INDEX generated_holdings ON generated_accounts(holdings_mask, trial);`);
+  const update = db.prepare("UPDATE generated_accounts SET holdings_mask=? WHERE trial=?");
+  for (const { trial, positions } of db.prepare(
+    "SELECT trial, json_extract(book,'$.positions') AS positions FROM generated_accounts WHERE book IS NOT NULL").iterate()) {
+    update.run(paperHoldingsMask(JSON.parse(positions)), trial);
+  }
+}
+
+export function openGeneratedPaper(db, id, implementation, clock, dataDir, cagr) {
   const date = new Date(clock).toISOString(), inception = shift(eastern.format(clock), 1);
   const funding = cohortFunding(db, dataDir) ?? inception;
-  db.prepare(`INSERT OR IGNORE INTO generated_accounts (trial,enrolled_at,inception,implementation,next_session,funding_date)
-    VALUES (?,?,?,?,?,?)`).run(id, date, inception, implementation, funding, funding);
+  db.prepare(`INSERT OR IGNORE INTO generated_accounts (trial,enrolled_at,inception,implementation,next_session,funding_date,backtest_cagr)
+    VALUES (?,?,?,?,?,?,?)`).run(id, date, inception, implementation, funding, funding, cagr);
 }
 
 export function availablePaperClose(dataDir, clock) {
@@ -106,9 +130,12 @@ export function generatedPaperAccount(db, id, design) {
   if (!row) return null;
   const { name, id: gridId, family, ...settings } = design;
   const funding = row.funding_date ?? row.inception;
+  const entry = db.prepare("SELECT state,entry_date,search_through FROM generated_entry_replays WHERE trial=?").get(id);
+  const archived = db.prepare("SELECT 1 FROM generated_ledger_archive WHERE trial=? LIMIT 1").get(id);
   return {
     enrolledAt: row.enrolled_at, openedOn: shift(row.inception, -1), inception: row.inception, funding, asOf: row.as_of, state: row.state,
     reason: row.reason, equity: row.equity, dailyReturn: row.daily_return, forwardReturn: row.forward_return,
+    entryDate: entry?.entry_date, entryState: entry?.state, entrySearchThrough: entry?.search_through, hasPriorLedger: !!archived,
     version: configurationVersion({ family, ...settings, implementation: row.implementation, inception: row.inception,
       ...(funding !== row.inception && { funding }) }),
     book: row.book ? JSON.parse(row.book) : null, provenance: row.provenance ? JSON.parse(row.provenance) : null,
@@ -122,56 +149,95 @@ export function generatedPaperStatus(db, end, clock) {
   return { accounts: Object.values(counts).reduce((a, b) => a + b, 0), counts, due, availableClose: end, active: active?.id ?? null };
 }
 
-export async function advanceGeneratedPaper({ write, quant, end, now, signal, dataDir }) {
+export async function advanceGeneratedPaper({ write, quant, end, now, signal, dataDir, lastEntryReplay = false }) {
   if (!end || signal.aborted) return false;
   const claimed = write((db) => {
     const clock = now();
     if (paperLocked(db, clock) || db.prepare("SELECT 1 FROM trials WHERE status='running' AND deadline>? LIMIT 1").get(clock)) return null;
-    const row = db.prepare(`SELECT a.*, t.design FROM generated_accounts a JOIN trials t ON t.id=a.trial
-      WHERE a.state!='paused' AND a.next_session<=? AND a.retry_at<=?
-      ORDER BY a.next_session, a.trial LIMIT 1`).get(end, clock);
+    const due = "SELECT * FROM generated_accounts WHERE state!='paused' AND next_session<=? AND retry_at<=?";
+    const pending = lastEntryReplay ? " AND trial NOT IN (SELECT trial FROM generated_entry_replays WHERE state='pending')" : "";
+    const existing = db.prepare(`${due}${pending} AND as_of IS NOT NULL ORDER BY next_session, trial LIMIT 1`).get(end, clock);
+    const entry = !existing && lastEntryReplay && db.prepare(`SELECT a.*, c.start AS search_start, c.warmup AS search_warmup
+      FROM generated_entry_replays e CROSS JOIN generated_accounts a ON e.trial=a.trial JOIN campaign c ON c.id=1
+      WHERE e.state='pending' AND a.retry_at<=? AND (a.as_of IS NULL OR a.as_of<=?)
+      ORDER BY e.priority DESC, e.trial LIMIT 1`).get(clock, end);
+    const row = existing ?? (entry || null) ??
+      db.prepare(`${due}${pending} AND as_of IS NULL AND funding_date<inception
+        ORDER BY backtest_cagr DESC, next_session, trial LIMIT 1`).get(end, clock) ??
+      db.prepare(`${due}${pending} ORDER BY next_session, trial LIMIT 1`).get(end, clock);
     if (!row) return null;
+    const { design } = db.prepare("SELECT design FROM trials WHERE id=?").get(row.trial);
     const token = randomUUID();
-    db.prepare("UPDATE generated_accounts SET token=?, deadline=? WHERE trial=?").run(token, clock + leaseMs, row.trial);
-    return { ...row, token, design: JSON.parse(row.design), prior: row.book ? JSON.parse(row.book) : null };
+    db.prepare("UPDATE generated_accounts SET token=?, deadline=? WHERE trial=?").run(token, clock + leaseMs + (entry ? timeoutMs : 0), row.trial);
+    const resolved = lastEntryReplay && db.prepare("SELECT 1 FROM generated_entry_replays WHERE trial=? AND state='resolved'").get(row.trial);
+    return { ...row, token, resolved, design: JSON.parse(design), prior: row.book ? JSON.parse(row.book) : null };
   });
   if (!claimed) return false;
   const { trial, token, design, inception, implementation, prior } = claimed;
-  const funding = claimed.funding_date ?? inception;
-  const crossesSeal = protectedReconstruction(dataDir, funding, inception);
-  let out;
+  const oldFunding = claimed.funding_date ?? inception;
+  let funding = oldFunding;
+  const entryMode = !!claimed.search_start;
+  const checkSeal = !entryMode && !claimed.resolved;
+  const crossesSeal = checkSeal && protectedReconstruction(dataDir, funding, inception);
+  let out, discovery;
   if (!crossesSeal) {
     try {
-      out = await quant.run("backtest", { wizard: true, research_stage: "forward", expected_implementation: implementation,
-        family: design.family, params: design.params, tickers: design.tickers, initial_equity: generatedCapital, allocations: design.allocations,
-        start: shift(funding, -850), forward_start: funding, end }, { timeoutMs, signal });
+      const runArgs = { wizard: true, research_stage: "forward", expected_implementation: implementation,
+        family: design.family, params: design.params, tickers: design.tickers, initial_equity: generatedCapital, allocations: design.allocations };
+      if (entryMode) {
+        discovery = await findGeneratedEntry({ claim: claimed, quant, end, signal, runArgs, initialEquity: generatedCapital, timeoutMs });
+        funding = discovery.entry ?? inception;
+        out = discovery.out;
+      }
+      if (!out && funding <= end && !signal.aborted) out = await quant.run("backtest",
+        { ...runArgs, start: shift(funding, -850), forward_start: funding, end }, { timeoutMs, signal });
     } catch (error) { out = { ok: false, error: { message: error.message } }; }
   }
   write((db) => {
-    const updateState = (state, reason, retryAt = 0) => db.prepare(`UPDATE generated_accounts
-      SET state=?, reason=?, retry_at=?, token=NULL, deadline=NULL WHERE trial=? AND token=?`).run(state, reason, retryAt, trial, token);
+    if (!db.prepare("SELECT 1 FROM generated_accounts WHERE trial=? AND token=?").get(trial, token)) return;
+    const updateState = (state, reason, retryAt = 0) => {
+      db.prepare(`UPDATE generated_accounts SET state=?, reason=?, retry_at=?, token=NULL, deadline=NULL
+        WHERE trial=? AND token=?`).run(state, reason, retryAt, trial, token);
+      if (entryMode && state === "paused") db.prepare("UPDATE generated_entry_replays SET state='blocked' WHERE trial=?").run(trial);
+    };
     if (signal.aborted) {
       db.prepare("UPDATE generated_accounts SET token=NULL, deadline=NULL WHERE trial=? AND token=?").run(trial, token);
       return;
     }
+    const resolveEntry = () => db.prepare("UPDATE generated_entry_replays SET state='resolved',entry_date=?,search_through=? WHERE trial=?")
+      .run(discovery.entry, discovery.through, trial);
+    if (discovery && !out && funding > end) {
+      archiveGeneratedLedger(db, claimed, now());
+      db.prepare(`UPDATE generated_accounts SET state='awaiting-close', reason='Awaiting the first qualifying entry',
+        funding_date=?, next_session=?, as_of=NULL, equity=?, daily_return=NULL, forward_return=NULL, book=NULL,
+        provenance=NULL, holdings_mask=?, token=NULL, deadline=NULL WHERE trial=? AND token=?`).run(
+        funding, funding, generatedCapital, paperHoldingsMask([]), trial, token);
+      resolveEntry();
+      return;
+    }
     const { book, provenance, waiting } = out?.result ?? {};
-    if (crossesSeal || protectedReconstruction(dataDir, funding, inception)) {
+    const rebased = entryMode && funding !== oldFunding;
+    if (crossesSeal || (checkSeal && protectedReconstruction(dataDir, funding, inception))) {
       updateState("paused", "The reconstruction window could now overlap the sealed holdout. Recorded history is preserved.");
     } else if (out?.error?.code === "VERSION_CHANGED" || (out?.ok && !waiting && provenance?.implementationSha256 !== implementation)) {
       updateState("paused", "The frozen engine version is unavailable. Recorded paper history is preserved.");
     } else if (waiting || !out?.ok) {
       updateState("retrying", waiting ? "Waiting for eligible price history." : (out?.error?.message || "Forward paper data is unavailable.").slice(0, 450),
         now() + retryMs);
-    } else if (book?.asOf !== end || !appendableForwardBook(book, { inception: funding, initialEquity: generatedCapital }, prior, end)) {
+    } else if (book?.asOf !== end || !appendableForwardBook(book, { inception: funding, initialEquity: generatedCapital }, rebased ? null : prior, end) ||
+        (discovery?.entry && lastOpeningFill(book.fills.filter((fill) => fill.fill_date.slice(0, 10) <= funding)) !== funding)) {
       updateState("paused", "The replay could not verify the dated paper ledger. Recorded paper history is preserved.");
     } else {
       const previous = book.history.at(-2).equity;
       const forwardBase = book.history.findLast((mark) => mark.date < inception)?.equity ?? generatedCapital;
+      if (rebased) archiveGeneratedLedger(db, claimed, now());
       db.prepare(`UPDATE generated_accounts SET state='observing', reason=NULL, retry_at=0, token=NULL, deadline=NULL,
-        next_session=?, as_of=?, equity=?, daily_return=?, forward_return=?, book=?, provenance=? WHERE trial=? AND token=?`).run(
-        shift(end, 1), end, book.equity, previous > 0 ? book.equity / previous - 1 : null,
+        funding_date=?, next_session=?, as_of=?, equity=?, daily_return=?, forward_return=?, book=?, provenance=?, holdings_mask=?
+        WHERE trial=? AND token=?`).run(
+        funding, shift(end, 1), end, book.equity, previous > 0 ? book.equity / previous - 1 : null,
         end >= inception && forwardBase > 0 ? book.equity / forwardBase - 1 : null,
-        JSON.stringify(book), JSON.stringify(provenance), trial, token);
+        JSON.stringify(book), JSON.stringify(provenance), paperHoldingsMask(book.positions), trial, token);
+      if (discovery) resolveEntry();
     }
   });
   return true;

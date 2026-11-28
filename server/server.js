@@ -29,6 +29,9 @@ import { createMassiveKeyRoutes } from "./massive-key-routes.js";
 import { installDashboardLifecycle, CRITICAL_JOB_NAMES } from "./dashboard-lifecycle.js";
 import { createExperiments } from "./experiments.js";
 import { createStrategySearch } from "./strategy-search.js";
+import { paperHoldingTypes, paperHoldingsMask } from "./paper-holdings.js";
+import { createLegacyPaperReplay } from "./legacy-paper-replay.js";
+import { createQuantRunner } from "./ai/quant.js";
 import { createAutonomousResearch } from "./autonomous-research.js";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -390,7 +393,8 @@ app.get("/api/crypto/status", (_request, response) => sendResearchFile(
   "No crypto paper accounts yet. Run engine/crypto_paper.py run --fetch."));
 app.get("/api/crypto/intraday", (_request, response) => sendResearchFile(
   response, join("crypto", "paper", "crypto_intraday_status.json"), "The crypto intraday runner is waiting for its first check."));
-const paperModels = createPaperModels(dataDir, { generated: (id) => strategySearch.result(id) });
+const paperModels = createPaperModels(dataDir, { generated: (id) => strategySearch.result(id),
+  legacy: (family, id) => legacyPaper.read(family, id) });
 const paperPromotion = createPaperPromotion({ dataDir, paperModels });
 app.get("/api/research/evidence/:study", (request, response) => {
   const manifest = researchEvidence(dataDir, request.params.study);
@@ -406,9 +410,11 @@ app.get("/api/paper/forward-risk.csv", (_request, response) => {
     columns: ["close_clock", "accounts", "date", "equity_usd", "drawdown"], rows,
   }));
 });
-const paperModelSummaries = () => paperModels.catalog().models.map((model) => {
+const paperModelSummaries = () => paperModels.catalog().models.map(paperModels.displayModel).map((model) => {
   const { family, id, name, label, status, rank, walkForward, holdout, backtestReturn, backtestLabel, dailyReturn, dailyDate, forwardReturn, maxDrawdown, equity, asOf, archived } = model;
-  return { family, id, name, label, status, rank, walkForward, holdout, backtestReturn, backtestLabel, dailyReturn, dailyDate, forwardReturn, maxDrawdown, equity, asOf, archived };
+  const holdingsMask = paperHoldingsMask(model.positions, family);
+  return { family, id, name, label, status, rank, walkForward, holdout, backtestReturn, backtestLabel, dailyReturn, dailyDate, forwardReturn, maxDrawdown, equity, asOf, archived,
+    holdingsMask, holdingTypes: paperHoldingTypes(holdingsMask) };
 });
 app.get("/api/paper/models", (_request, response) => response.json(paperModelSummaries()));
 app.get("/api/paper/models/:family/:id", (request, response) => {
@@ -782,12 +788,27 @@ app.post("/api/browser-logs", (request, response) => {
 
 // AI analyst (server/ai): Q&A, command prompt, red/green flags and the paper-trader advisory file. Advisory only.
 const aiKit = mountAi(app, { root, dataDir, python, paperModels, log: (level, message, meta) => serverLog.log(level, message, meta) });
-const strategySearch = createStrategySearch({ dataDir, quant: aiKit.quant,
+const strategySearch = createStrategySearch({ dataDir, quant: aiKit.quant, lastEntryReplay: true,
   canRun: () => (job?.status !== "running" || job.startup) && !activeBacktest && !autopilot.status()?.running,
   log: (level, message, meta) => serverLog.log(level, message, { source: "strategy-search", ...meta }) });
+const legacyPaper = createLegacyPaperReplay({ dataDir, catalog: paperModels.catalog,
+  quant: createQuantRunner({ root, python, dataDir, script: join(root, "engine", "legacy_last_entry.py") }),
+  canRun: () => job?.status !== "running" && !activeBacktest && !autopilot.status()?.running,
+  log: (level, message, meta) => serverLog.log(level, message, { source: "legacy-paper-replay", ...meta }) });
+app.get("/api/paper/models/:family/:id/prior-ledger.json", (request, response) => {
+  const { family, id } = request.params;
+  const original = legacyPaper.read(family, id)?.original;
+  if (!original) return response.status(404).json({ error: "This strategy has no prior paper ledger." });
+  response.attachment(`paper-${family}-${id}-prior-ledger.json`).json(original);
+});
 app.get("/api/paper/generated", (request, response) => {
   const others = request.query.scope === "all" ? paperModelSummaries() : null;
   response.json(strategySearch.list(request.query, others));
+});
+app.get("/api/paper/generated/:id/prior-ledgers.json", (request, response) => {
+  const ledgers = strategySearch.priorLedgers(request.params.id);
+  if (!ledgers.length) return response.status(404).json({ error: "This strategy has no prior paper ledgers." });
+  response.attachment(`generated-${request.params.id}-prior-ledgers.json`).json({ ledgers });
 });
 app.post("/api/paper/generated/settings", (request, response) => {
   if (typeof request.body?.enabled !== "boolean") return response.status(400).json({ error: "Choose whether to run the search." });
@@ -862,6 +883,7 @@ installDashboardLifecycle(app, {
   beforeClose: async () => {
     try { autopilot.stop(); } catch (error) { serverLog.warn("Autopilot did not stop cleanly", { error: error.message }); }
     try { await strategySearch.stop(); } catch (error) { serverLog.warn("Generated strategy search did not stop cleanly", { error: error.message }); }
+    try { await legacyPaper.stop(); } catch (error) { serverLog.warn("Legacy paper replay did not stop cleanly", { error: error.message }); }
     try { macroCalendar.stopWatcher(); } catch (error) { serverLog.warn("Macro watcher did not stop cleanly", { error: error.message }); }
     try { voiceFeed.stop(); } catch { /* already stopped */ }
     try {
@@ -912,6 +934,7 @@ server.listen(port, host, () => {
   if (process.env.PRICES_SKIP_LAUNCH_SYNC !== "1") syncPricesOnLaunch();
   autopilot.start();
   strategySearch.start();
+  legacyPaper.start();
   try { macroCalendar.startWatcher(); } catch (error) {
     serverLog.warn("Macro release watcher did not start", { error: error.message });
   }

@@ -70,7 +70,7 @@ async function renderChart() {
     if (version !== chartVersion) return;
     const columns = header.split(",");
     const isReturn = columns[1] === "return";
-    const continuous = key === "generated-forward";
+    const continuous = key === "generated-forward" || key === "legacy-entry-equity";
     let equity = 10000;
     const rows = body.map((line) => {
       const [date, raw, phase] = line.split(",");
@@ -115,10 +115,11 @@ function render(model, firstLoad) {
   document.title = `${model.name} · Trading Model`;
   const asOf = model.asOf?.includes("T") ? new Date(model.asOf).toLocaleString() : model.asOf;
   const generated = model.family === "generated";
+  const continuousPaper = generated || model.paperFundedOn != null;
   const created = model.createdAt && new Date(model.createdAt).toLocaleDateString();
   $("model-meta").textContent = [`${generated ? "Generated strategy" : "Paper account"} #${model.id}`, model.status,
     created && `Created ${created}`, asOf && `Through ${asOf}`].filter(Boolean).join(" · ");
-  const metrics = generated ? [
+  const metrics = continuousPaper ? [
     ["Paper equity", money(model.equity)], ["Cumulative paper return", pct(model.cumulativePaperReturn)],
     ["Simulated funding date", model.paperFundedOn ?? "—"], ["Prospective tracking", model.firstForward ?? "Awaiting first close",
       !model.firstForward && model.paperInception ? `Eligible from ${model.paperInception}` : null],
@@ -167,6 +168,13 @@ function render(model, firstLoad) {
   $("model-downloads").replaceChildren(...model.downloads.map((d) => {
     const li = el("li"); const a = el("a", d.label); a.href = csv(d.key); a.download = ""; li.append(a); return li;
   }));
+  if (model.hasPriorPaperLedger) {
+    const item = el("li"), link = el("a", "Download prior paper ledgers");
+    link.href = generated ? `/api/paper/generated/${encodeURIComponent(id)}/prior-ledgers.json` : `${api}/prior-ledger.json`;
+    link.download = "";
+    item.append(link);
+    $("model-downloads").append(item);
+  }
   $("model-evidence").replaceChildren(...model.evidence.flatMap(({ label, value }) => [el("dt", label),
     el("dd", typeof value === "number" ? num(value) : String(value))]));
   $("model-config").textContent = JSON.stringify(model.settings ?? {}, null, 2);
@@ -187,9 +195,9 @@ function render(model, firstLoad) {
     const fills = model.trades.slice(0, 60).map((t) => [crypto ? new Date(t.fill_date).toLocaleString() :
       t.fill_date?.includes(" ") ? t.fill_date : t.fill_date?.slice(0, 10),
       t.ticker, t.action, num(Math.abs(t.shares)), money(t.fill_price), t.reason?.replaceAll("_", " "),
-      ...(generated ? [t.phase === "reconstructed" ? "Reconstructed" : "Prospective"] : [])]);
+      ...(continuousPaper ? [t.phase === "reconstructed" ? "Reconstructed" : "Prospective"] : [])]);
     table($("model-trades"), [crypto ? "Fill time" : "Fill date", "Ticker", "Side", crypto ? "Quantity" : "Shares", "Effective price", "Reason",
-      ...(generated ? ["Source"] : [])], fills);
+      ...(continuousPaper ? ["Source"] : [])], fills);
     if (model.trades.length > fills.length) $("model-trade-summary").append(" Showing the latest 60. The trading history CSV includes all fills.");
   } else if (model.trades?.length) facts($("model-trades"), model.trades, 60);
   else $("model-trades").textContent = Array.isArray(model.trades) ? "No recorded fills yet." : "The fill record is unavailable.";
@@ -200,15 +208,17 @@ function render(model, firstLoad) {
   document.querySelector(".model-grid").hidden = false;
   if (firstLoad) mountBrief($("model-brief"), { kind: "model", family, id: model.id }, model.name);
   const series = model.downloads.filter((s) => ["stock-forward", "active-equity", "options-equity", "crypto-forward", "intraday-equity", "intraday-replay", "crypto-candidate-replay",
-    "stock-backtest", "orb-backtest", "crypto-backtest", "dollar-forward", "dollar-backtest", "wizard-equity", "wizard-forward", "generated-equity", "generated-forward"].includes(s.key));
+    "stock-backtest", "orb-backtest", "crypto-backtest", "dollar-forward", "dollar-backtest", "wizard-equity", "wizard-forward",
+    "generated-equity", "generated-forward", "legacy-entry-equity"].includes(s.key));
   const selected = select.value;
   if (series.length !== select.options.length || series.some(({ key }, i) => select.options[i].value !== key)) {
     select.replaceChildren(...series.map(({ key, label }) => new Option(label, key)));
     if (series.some(({ key }) => key === selected)) select.value = selected;
   }
-  if (generated && !pickedSeries && series.some(({ key }) => key === "generated-forward")) select.value = "generated-forward";
+  const primary = generated ? "generated-forward" : "legacy-entry-equity";
+  if (continuousPaper && !pickedSeries && series.some(({ key }) => key === primary)) select.value = primary;
   $("model-chart-controls").hidden = !series.length;
-  if (series.length && (select.value !== chartKey || /forward|intraday-equity|active-equity|options-equity/.test(select.value))) void renderChart();
+  if (series.length && (select.value !== chartKey || /forward|legacy-entry-equity|intraday-equity|active-equity|options-equity/.test(select.value))) void renderChart();
 }
 
 select.addEventListener("change", () => { pickedSeries = true; void renderChart(); });

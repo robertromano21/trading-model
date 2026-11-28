@@ -55,6 +55,12 @@ The November 28, 2026 server suite passed 200 tests. A migration fixture funded 
 
 An isolated dashboard replay used local prices to verify both phases, dated fills, reconciled cash and equity, the chart marker, and the phase column in the continuous equity CSV. The main database check found 94 completed generated strategies with 94 paper accounts and zero recorded closes before the upgrade.
 
+### Last-entry replay and holdings filters
+
+The November 28, 2026 server suite passed 204 tests. Fixtures verified that eligible generated accounts replay from highest to lowest after-cost backtest CAGR, that published ledgers are archived before replacement, and that an executed exit leaves the rebuilt account in cash. Holdings checks covered exact single and mixed exposures, short positions, funds classified by exposure, cash accounts, and missing position snapshots.
+
+An isolated dashboard replay found two earlier generated funding dates, July 31, 2025 and September 21, 2026. Both ledgers reconciled through November 27, 2026 and both were flat after their exits. Native stock swarm, daily spot crypto, and Strategy Lab replay probes also produced reconciled ledgers. The unified leaderboard's holdings controls were exercised independently. The native intraday, dollar, options, and scheduled-account runners have separate ledger formats and did not use the last-entry adapters in this pass.
+
 ## Cash reserve and profit trims
 
 This retrospective replay used the stock time-series momentum baseline on IWM, QQQ, SPY, and TLT. Each run started with $10,000 and used the same 980 sessions from January 3, 2023 through November 27, 2026. It used whole shares, next-open rebalances, simulated intraday limit trims, and the modeled stock cost schedule. Taxes were disabled. Execution costs shown below are included in the returns.

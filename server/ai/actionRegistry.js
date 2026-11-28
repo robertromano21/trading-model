@@ -221,6 +221,8 @@ export const INTERNAL = Object.freeze({
   "GET /api/crypto/intraday": "published intraday paper status", "GET /api/crypto/quote/:coin": "crypto chart mark",
   "GET /api/paper/models": "paper leaderboard", "GET /api/paper/models/:family/:id": "paper model page",
   "GET /api/paper/generated": "paginated generated-backtest leaderboard",
+  "GET /api/paper/generated/:id/prior-ledgers.json": "generated paper account prior ledger export",
+  "GET /api/paper/models/:family/:id/prior-ledger.json": "prior legacy paper ledger export",
   "GET /api/paper/research": "autonomous research status", "GET /api/paper/research/log": "autonomous research journal export",
   "GET /api/paper/promotion/journal": "managed paper decision journal export",
   "GET /api/paper/models/:family/:id/csv/:dataset": "paper model data export",
