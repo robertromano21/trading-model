@@ -18,6 +18,7 @@
       <p class="muted" id="model-meta"></p>
       <h1 id="model-name">Loading paper model…</h1>
       <div class="cards" id="model-metrics"></div>
+      <p id="model-paper-pace" class="muted" hidden></p>
     </header>
     <p id="model-refresh-error" class="error" role="status"></p>
     <p id="model-error" class="error" role="status"></p>
@@ -32,6 +33,7 @@
           <div id="model-chart-controls" hidden>
             <label>Chart series <select id="model-series"></select></label>
             <div class="model-chart"><canvas id="model-chart" aria-label="Paper model equity history" role="img"></canvas></div>
+            <p id="model-chart-phase" class="muted" hidden></p>
           </div>
         </section>
         <section id="model-facts-section" class="model-box" hidden><h2>Targets and decisions</h2><div id="model-facts" class="model-scroll"></div><div id="model-activity" class="model-scroll"></div></section>

@@ -1,3 +1,5 @@
+import { canonicalJson } from "./paper-evidence.js";
+
 const quantityTolerance = 1e-8;
 const cashMatches = (a, b) => Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) < 0.005;
 
@@ -14,6 +16,28 @@ export function verifiedBook(book) {
       executionCost: Number.isFinite(fill.cost_bps) && Number.isFinite(fill.notional) ? Math.abs(fill.notional) * fill.cost_bps / 10000 : null })),
     cashEvents: cashEvents.map(({ reason, notional }) => Number.isFinite(notional) && reason === "tax_payment" ? -notional : notional) });
   return reconciliation && { ...book, ...reconciliation };
+}
+
+function calendarDate(value) {
+  return /^\d{4}-\d{2}-\d{2}$/.test(value) && Number.isFinite(Date.parse(value)) &&
+    new Date(value).toISOString().slice(0, 10) === value;
+}
+
+// A replay may extend the ledger after the last verified close.
+export function appendableForwardBook(book, { inception, initialEquity }, prior, maxDate) {
+  if (!book || !calendarDate(book.asOf) || book.asOf < inception || book.asOf > maxDate ||
+      book.initialEquity !== initialEquity || !verifiedBook(book) || book.history[0].date >= inception) return false;
+  for (const key of ["history", "fills", "cashEvents"]) {
+    const dateOf = (row) => key === "history" ? row.date : row.fill_date?.slice(0, 10);
+    const entries = book[key];
+    if (entries.some((row, i) => {
+      const date = dateOf(row), previous = i && dateOf(entries[i - 1]);
+      return !calendarDate(date) || date > book.asOf || ((i || key !== "history") && date < inception) ||
+        (i && (key === "history" ? date <= previous : date < previous)) || (key === "history" && !Number.isFinite(row.equity));
+    })) return false;
+    if (prior && canonicalJson(entries.filter((row) => dateOf(row) <= prior.asOf)) !== canonicalJson(prior[key])) return false;
+  }
+  return true;
 }
 
 // Fills must be ordered oldest first. Effective prices incorporate the modeled execution costs.

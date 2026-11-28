@@ -4,8 +4,8 @@
 export const HUMAN_ONLY = Object.freeze({
   "POST /api/experiments/wizard/backtest": "The Strategy lab button runs the current draft.",
   "POST /api/experiments/wizard/publish": "Publishing a Strategy lab draft to forward paper is a user action.",
-  "POST /api/paper/research/settings": "Autonomous research is enabled or disabled in Strategy lab.",
-  "POST /api/paper/research/run": "Starting an autonomous research cycle is available in Strategy lab.",
+  "POST /api/paper/research/settings": "Legacy autonomous research settings route.",
+  "POST /api/paper/research/run": "Legacy autonomous research launch route.",
   "POST /api/paper/generated/settings": "The generated-backtest search is controlled on the paper leaderboard.",
   "POST /api/paper/promotion/settings": "The managed paper program is controlled in Paper trading.",
   "POST /api/paper/promotion/review": "An interactive managed paper review is run from Paper trading.",

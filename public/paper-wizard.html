@@ -44,16 +44,16 @@
 </section>
 </div>
 <section class="lab-panel" id="autonomous-research">
-  <header><h2>Autonomous paper research</h2></header>
-  <p>Screen ETF hypotheses in two development windows. Up to three qualifying designs can enter frozen forward paper observation.</p>
+  <header><h2>Generated strategies</h2></header>
+  <p>Follow automatically generated backtests and their $10,000 forward paper accounts on the strategy leaderboard.</p>
   <div class="lab-actions">
-    <label><input id="research-enabled" type="checkbox" disabled> Enable autonomous research</label>
-    <button id="research-run" type="button" disabled>Run today's cycle</button>
-    <a href="/api/paper/research/log" download>Download research journal</a>
+    <a href="/paper2.html?models=generated#model-leaderboard">Open generated strategy leaderboard</a>
+    <a href="/api/paper/research/log" download>Download legacy research journal</a>
   </div>
-  <p class="lab-caption">Opting in allows one cycle per Eastern date, either here or after a successful scheduled swing paper run. It can use your selected analyst provider to propose designs.</p>
-  <p id="research-status" role="status" aria-live="polite"></p>
-  <ul id="research-candidates"></ul>
-  <details><summary>Recent research activity</summary><ul id="research-events"></ul></details>
+  <details><summary>Legacy research accounts and activity</summary>
+    <p id="research-status" role="status"></p>
+    <ul id="research-candidates"></ul>
+    <ul id="research-events"></ul>
+  </details>
 </section>
 </main></body></html>

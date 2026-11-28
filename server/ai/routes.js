@@ -225,7 +225,7 @@ export function createBriefHandler(advisor, paperModels, { now = Date.now } = {}
       const { rules, periods, evidence: metrics, benchmarks, facts, recent, status, asOf,
         accounting, accountingNotice, equity, cash, positions, trades, evidenceManifest } = model;
       const fills = trades?.slice(0, 20).map((row) => row.fill_date ? { date: row.fill_date, ticker: row.ticker,
-        side: row.action, shares: row.shares, effectivePrice: row.fill_price, reason: row.reason } : row);
+        side: row.action, shares: row.shares, effectivePrice: row.fill_price, reason: row.reason, phase: row.phase } : row);
       const trading = { accounting, accountingNotice, equity, cash, positions, fillCount: trades?.length, fills };
       evidence = JSON.stringify({ label, status, asOf, evidenceManifest, trading, rules, periods, metrics, benchmarks, facts, recent: recent?.slice(0, 5) }).slice(0, 14_000);
     } else throw invalid("Choose a stock or paper model.");
@@ -235,7 +235,7 @@ export function createBriefHandler(advisor, paperModels, { now = Date.now } = {}
     if (!q && hit && (!hit.expires || hit.expires > t)) return hit.result;
     const record = {};
     const question = q || prompt;
-    const ledgerInstruction = "Use the evidence manifest's sample phases, dates, costs, and accounting coverage when interpreting the results. Unknown metadata cannot establish that a test was independent, cost-free, or profitable. Synthetic calculations and saved formulas are hypotheses until tested on market data. Use the selected model's dated fills, marks and cash breakdown to explain equity and returns. Distinguish backtests, forward paper simulations, and broker executions. An empty verified list means zero fills.";
+    const ledgerInstruction = "Use the evidence manifest's sample phases, dates, costs, and accounting coverage when interpreting the results. Unknown metadata cannot establish that a test was independent, cost-free, or profitable. Synthetic calculations and saved formulas are hypotheses until tested on market data. Use the selected model's dated fills, marks and cash breakdown to explain equity and returns. Distinguish reconstructed paper activity, prospectively tracked paper activity, and broker executions. When available, interpret backtest pace as the historical development CAGR compounded over the observed paper sessions. An empty verified list means zero fills.";
     const instruction = q ? `Answer this follow-up directly. Use the selected subject where relevant.${model ? " " + ledgerInstruction : ""}` : model
       ? `Focus on the selected paper model. Explain how it enters, sizes, and exits based on the recorded rules. Interpret its walk-forward, holdout and forward results separately, compare available benchmarks, and explain a specific weakness or evidence gap. ${ledgerInstruction}`
       : "Lead with your view in one sentence. Support it with the most relevant latest price, trend, risk, and company or news evidence available. Include dates where they matter, a condition that would change your view, and any missing or stale evidence. Keep it concise.";

@@ -6,6 +6,7 @@ import { buildEvidenceManifest } from "./paper-evidence.js";
 import { buildForwardRisk } from "./paper-risk.js";
 import { observedStrategies } from "./forward-observation.js";
 import { autonomousCandidates } from "./autonomous-research.js";
+import { generatedCapital, paperStateLabel } from "./generated-paper.js";
 
 const pct = (n) => `${+(100 * n).toFixed(2)}%`;
 const array = (values) => Array.isArray(values) ? values : [];
@@ -655,6 +656,7 @@ export function createPaperModels(dataDir, { generated = () => null } = {}) {
         d.dollarReturn, d.equity, d.fill?.side, d.fill?.price, d.fill?.qty, d.fill?.fee, d.financing]) };
     if (key === "day-trades") return records(full.roundTrips ?? model.trades);
     if (key === "wizard-forward") return { columns: ["date", "equity"], rows: full.riskHistory };
+    if (key === "generated-forward") return { columns: ["date", "equity", "phase"], rows: full.riskHistory };
     if (key === "wizard-equity") {
       const a = array(read(join(root, "experiments", "accounts.json"))?.accounts).find((row) => row.id === model.id);
       return { columns: ["date", "equity"], rows: Object.entries(a?.baseline?.monthlyEquity ?? {}) };
@@ -711,8 +713,30 @@ export function createPaperModels(dataDir, { generated = () => null } = {}) {
 
   function generatedModel(run) {
     if (!run) return null;
-    const { id, design, report, campaign } = run;
+    const { id, design, report, campaign, paper } = run;
     const p = report.performance;
+    const book = verifiedBook(paper?.book);
+    const opened = paper?.enrolledAt;
+    const phase = (date) => date < paper.inception ? "reconstructed" : "forward-paper";
+    const ledger = book ? renderRecordedBook({ ...book, trades: book.fills.map((fill) => ({ ...fill,
+      phase: phase(fill.fill_date.slice(0, 10)), executionCost: Math.abs(fill.notional) * fill.cost_bps / 10000 })),
+      cashEvents: book.cashEvents.map((event) => ({ ...event, phase: phase(event.fill_date.slice(0, 10)) })),
+      source: "Generated strategy continuous paper ledger" }) :
+      paper && !paper.book ? renderRecordedBook({ initialEquity: generatedCapital, cash: generatedCapital, equity: generatedCapital,
+        asOf: paper.funding < paper.inception ? paper.funding : paper.openedOn,
+        trades: [], positions: {}, cashEvents: [], source: "Generated paper opening balance" }) : null;
+    const closes = book && ledger ? book.history.slice(1) : [];
+    const history = closes.length ? [[paper.funding, generatedCapital, "opening"],
+      ...closes.map(({ date, equity }) => [date, equity, phase(date)])] : null;
+    const firstForward = closes.find(({ date }) => date >= paper.inception)?.date;
+    const reconstructed = replayStats(closes.filter(({ date }) => date < paper.inception)
+      .map(({ date: at, equity }) => ({ at, equity })), generatedCapital);
+    const forwardBase = firstForward && book.history.findLast(({ date }) => date < firstForward)?.equity;
+    const forward = firstForward && replayStats(closes.filter(({ date }) => date >= firstForward)
+      .map(({ date: at, equity }) => ({ at, equity })), forwardBase);
+    const pace = closes.length && Number.isFinite(p.cagr) && p.cagr >= -1
+      ? generatedCapital * (1 + p.cagr) ** (closes.length / 252) : null;
+    const comparison = Number.isFinite(pace) ? { sessions: closes.length, expectedEquity: pace, gap: book.equity - pace } : null;
     const raw = design.params;
     const revert = raw.lookback ? raw : {
       lookback: raw["meanrev.lookback"], entry_z: raw["meanrev.entry_z"],
@@ -721,28 +745,43 @@ export function createPaperModels(dataDir, { generated = () => null } = {}) {
     const ruleParams = { ...raw, horizons: raw.horizons ?? raw["tsmom.horizons"], rebalance: raw.rebalance ?? raw["tsmom.rebalance"],
       overlay: Boolean(revert.lookback), mr_entry_z: revert.entry_z, mr_lookback: revert.lookback, mr_max_hold: revert.max_hold,
       regime: raw.regime_model ?? (revert.lookback ? "fixed" : null) };
-    return { family: "generated", id, name: design.name, asOf: p.end, status: "Development backtest",
+    return { family: "generated", id, name: design.name, asOf: ledger?.accounting.asOf ?? p.end,
+      status: paperStateLabel(paper?.state, book?.asOf, paper?.inception),
+      createdAt: run.completedAt, paperInception: paper?.inception, paperFundedOn: paper?.funding, firstForward, comparison,
+      cumulativePaperReturn: ledger ? ledger.accounting.equity / generatedCapital - 1 : null,
+      equity: ledger?.accounting.equity, cash: ledger?.accounting.cash,
+      forwardReturn: forward?.totalReturn, ...(history && dailyChange(history, generatedCapital)),
+      accountingNotice: paper?.reason ?? (!book && paper ? "The simulation opens in cash and waits for a qualifying signal." : null),
+      ...ledger, riskHistory: history, forwardVersion: paper?.provenance,
       backtestReturn: p.totalReturn, backtestCagr: p.cagr, walkForward: p.sharpe, maxDrawdown: p.maxDrawdown,
-      backtestLabel: "Generated development backtest", settings: design,
+      backtestLabel: "Generated development backtest", settings: { ...design, ...(paper && { paperVersion: paper.version }) },
       rules: [...stockRules({ strategy: design.family, params: ruleParams }),
         ...(revert.stop_atr ? [`The mean-reversion entry uses a protective stop at ${revert.stop_atr} times average true range.`] : []),
         `Eligible positions in this backtest: ${design.tickers.join(", ")}.`,
         design.allocations ? `Target weights on an entry signal: ${Object.entries(design.allocations).map(([ticker, weight]) => `${ticker} ${pct(weight)}`).join(", ")}.`
           : `The strategy uses model sizing with a ${pct(raw.gross_cap)} exposure cap and a ${pct(raw.per_name_cap)} per-position cap.`,
         "Automatically tested on the shared development window."],
-      periods: period("Generated development backtest", { ...p, fills: report.fillCount }, "development"),
+      periods: [...period("Generated development backtest", { ...p, fills: report.fillCount }, "development"),
+        ...period("Reconstructed paper", reconstructed && { ...reconstructed, fills: ledger.trades.filter((trade) => trade.phase === "reconstructed").length },
+          "retrospective"),
+        ...period("Prospective paper", forward && { ...forward, fills: ledger.trades.filter((trade) => trade.phase === "forward-paper").length }, "forward-paper")],
       evidence: [{ label: "Search selection", value: run.selection },
         { label: "After-cost annualized growth", value: pct(p.cagr) },
         { label: "Simulated fills", value: report.fillCount },
-        { label: "SPY matched-period return", value: pct(report.benchmark.totalReturn) }],
+        { label: "SPY matched-period return", value: pct(report.benchmark.totalReturn) },
+        ...value("Paper account enrolled", opened), ...value("Simulated funding date", paper?.funding),
+        ...value("Prospective eligibility begins", paper?.inception), ...value("First prospective close", firstForward),
+        ...value("Frozen paper version", paper?.version), ...value("Forward paper status", paper?.reason)],
       evidenceMetadata: { provenance: report.provenance, output: `Generated strategy ${id}`, capital: { initial: design.initialEquity },
         input: { source: "Local daily stock and ETF prices", through: p.end, availability: "Development window before the sealed holdout" },
-        selection: { method: run.selection, cutoff: campaign.end },
+        selection: { method: run.selection, cutoff: campaign.end }, forwardStart: paper?.inception,
         benchmark: { label: "SPY", ...report.benchmark },
         execution: { costs: report.costModel, fillTiming: report.execution },
         metrics: { annualTurnover: report.annualTurnover, fillCount: report.fillCount },
-        research: { origin: "automated_growth_search", stage: "development", completedAt: run.completedAt, cagr: p.cagr } },
-      downloads: Object.keys(report.monthlyEquity ?? {}).length ? [{ key: "generated-equity", label: "Backtest monthly equity" }] : [] };
+        research: { origin: "automated_growth_search", stage: "development", completedAt: run.completedAt, cagr: p.cagr,
+          paperFundedOn: paper?.funding, firstProspectiveClose: firstForward, backtestPaceComparison: comparison } },
+      downloads: [...(Object.keys(report.monthlyEquity ?? {}).length ? [{ key: "generated-equity", label: "Backtest monthly equity" }] : []),
+        ...(history?.length ? [{ key: "generated-forward", label: "Continuous paper equity" }] : [])] };
   }
 
   function forwardRisk() {

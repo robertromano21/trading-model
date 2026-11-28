@@ -43,6 +43,18 @@ The November 28, 2026 server suite passed 196 tests. An isolated dashboard launc
 
 The highest result in those first 16 development runs was 13.46% net CAGR for 20/100-session momentum with 25% fixed targets each for QQQ and GLD. The July 8, 2025 to July 8, 2026 sample had 6.52% maximum drawdown, and the matched SPY benchmark returned 21.17%.
 
+### Generated forward paper accounts
+
+The November 28, 2026 server suite passed 198 tests. The upgrade fixture verified one prospective $10,000 account per previously completed result, including losing backtests. Controlled fills verified position and cash reconciliation, the forward CSV, and preservation of the last close when a replay changed an earlier mark.
+
+An isolated dashboard replay used local prices and two $10,000 accounts opened as of October 9, 2026. With new generation disabled, the worker recorded two fills per account through November 27 and published reconciled equity of $9,909.18 and $10,169.29. The dashboard check covered the shared leaderboard, the strategy pages, the forward equity CSV, and the legacy journal endpoints. No test balances were copied into the main account database.
+
+### Continuous generated paper accounts
+
+The November 28, 2026 server suite passed 200 tests. A migration fixture funded a waiting account after the sealed holdout, replayed its first qualifying trade, and carried the same position, cash, and configuration into the first prospective close. The fixture checked equity against the historical CAGR over the same number of sessions and verified that extending the sealed holdout preserved the last recorded ledger.
+
+An isolated dashboard replay used local prices to verify both phases, dated fills, reconciled cash and equity, the chart marker, and the phase column in the continuous equity CSV. The main database check found 94 completed generated strategies with 94 paper accounts and zero recorded closes before the upgrade.
+
 ## Cash reserve and profit trims
 
 This retrospective replay used the stock time-series momentum baseline on IWM, QQQ, SPY, and TLT. Each run started with $10,000 and used the same 980 sessions from January 3, 2023 through November 27, 2026. It used whole shares, next-open rebalances, simulated intraday limit trims, and the modeled stock cost schedule. Taxes were disabled. Execution costs shown below are included in the returns.

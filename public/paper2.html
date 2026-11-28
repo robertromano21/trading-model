@@ -53,13 +53,14 @@
         <a href="#forward-risk">Combined forward risk</a>
       </div>
       <div class="model-toolbar" aria-label="Generated strategy search">
-        <button type="button" id="generated-view">Generated backtests</button>
-        <button type="button" id="generated-toggle" disabled>Pause search</button>
+        <button type="button" id="generated-view">Generated strategies</button>
+        <button type="button" id="generated-toggle" title="Existing paper accounts keep running while the search is paused" disabled>Pause search</button>
         <span id="generated-status" class="muted" role="status">Checking strategy search…</span>
         <label id="generated-growth" hidden>Minimum backtest CAGR
           <select id="generated-cagr"><option value="">Any</option><option value="0.12">12%</option><option value="0.18">18%</option><option value="0.24">24%</option><option value="0.30">30%</option></select>
         </label>
       </div>
+      <p id="generated-paper-status" class="muted" role="status"></p>
       <p id="generated-latest" class="muted"></p>
       <p id="model-result-count" class="muted" role="status">Loading paper models…</p>
       <div id="model-results" class="model-scroll"></div>

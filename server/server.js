@@ -406,10 +406,11 @@ app.get("/api/paper/forward-risk.csv", (_request, response) => {
     columns: ["close_clock", "accounts", "date", "equity_usd", "drawdown"], rows,
   }));
 });
-app.get("/api/paper/models", (_request, response) => response.json(paperModels.catalog().models.map((model) => {
+const paperModelSummaries = () => paperModels.catalog().models.map((model) => {
   const { family, id, name, label, status, rank, walkForward, holdout, backtestReturn, backtestLabel, dailyReturn, dailyDate, forwardReturn, maxDrawdown, equity, asOf, archived } = model;
   return { family, id, name, label, status, rank, walkForward, holdout, backtestReturn, backtestLabel, dailyReturn, dailyDate, forwardReturn, maxDrawdown, equity, asOf, archived };
-})));
+});
+app.get("/api/paper/models", (_request, response) => response.json(paperModelSummaries()));
 app.get("/api/paper/models/:family/:id", (request, response) => {
   const model = paperModels.model(request.params.family, request.params.id);
   if (!model) return response.status(404).json({ error: "Paper model not found." });
@@ -610,12 +611,7 @@ createOptions({ root, dataDir, python, log: (level, message, meta) => serverLog.
 // Autonomous PAPER trading (never real orders): scheduled swing + day-trader runs and the decision chat log.
 const autopilot = createAutopilot({ root, dataDir, python, port, syncPrices: () => syncPricesOnLaunch(), advanceExperiments: () => experiments.advancePublished(),
   reviewPromotion: () => paperPromotion.review({ background: true }),
-  advanceResearch: async () => {
-    const forward = await autonomousResearch.advanceForward();
-    const { state, completion } = autonomousResearch.start("paper-schedule");
-    completion?.catch((error) => serverLog.warn("Autonomous research could not finish", { error: error.message }));
-    return { forward, state };
-  },
+  advanceResearch: () => autonomousResearch.advanceForward(),
   log: (level, message, meta) => serverLog.log(level, message, { source: "autopilot", ...meta }) });
 autopilot.mount(app);
 // Structured browser log intake and the log viewer (all streams, filters).
@@ -787,14 +783,17 @@ app.post("/api/browser-logs", (request, response) => {
 // AI analyst (server/ai): Q&A, command prompt, red/green flags and the paper-trader advisory file. Advisory only.
 const aiKit = mountAi(app, { root, dataDir, python, paperModels, log: (level, message, meta) => serverLog.log(level, message, meta) });
 const strategySearch = createStrategySearch({ dataDir, quant: aiKit.quant,
-  canRun: () => (job?.status !== "running" || job.startup) && !activeBacktest && !autopilot.status()?.running && !autonomousResearch.isRunning(),
+  canRun: () => (job?.status !== "running" || job.startup) && !activeBacktest && !autopilot.status()?.running,
   log: (level, message, meta) => serverLog.log(level, message, { source: "strategy-search", ...meta }) });
-app.get("/api/paper/generated", (request, response) => response.json(strategySearch.list(request.query)));
+app.get("/api/paper/generated", (request, response) => {
+  const others = request.query.scope === "all" ? paperModelSummaries() : null;
+  response.json(strategySearch.list(request.query, others));
+});
 app.post("/api/paper/generated/settings", (request, response) => {
   if (typeof request.body?.enabled !== "boolean") return response.status(400).json({ error: "Choose whether to run the search." });
   response.json(strategySearch.configure(request.body.enabled));
 });
-const autonomousResearch = createAutonomousResearch({ dataDir, quant: aiKit.quant, propose: aiKit.proposeResearch,
+const autonomousResearch = createAutonomousResearch({ dataDir, quant: aiKit.quant, legacy: true,
   log: (level, message, meta) => serverLog.log(level, message, { source: "autonomous-research", ...meta }) });
 autonomousResearch.mount(app);
 const alertsKit = mountAlerts(app, { root, log: serverLog });
@@ -832,7 +831,6 @@ function shutdownBusy() {
     return { reason: `Autopilot ${runningAutopilot.name || "task"} is running`, critical: true };
   }
   if (activeBacktest) return { reason: "A backtest is running", critical: false };
-  if (autonomousResearch.isRunning()) return { reason: "An autonomous research cycle is running", critical: true };
   if (activeAdxReplay) return { reason: "ADX replay is running", critical: false };
   if (syncingDividends) return { reason: "Dividend sync is running", critical: false };
   return null;

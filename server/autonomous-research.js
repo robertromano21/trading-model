@@ -2,8 +2,8 @@ import { existsSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { holdoutStartOf, dayBefore } from "./experiments.js";
-import { canonicalJson, configurationVersion } from "./paper-evidence.js";
-import { verifiedBook } from "./paper-accounting.js";
+import { configurationVersion } from "./paper-evidence.js";
+import { appendableForwardBook } from "./paper-accounting.js";
 
 export const RESEARCH_ORIGIN = "autonomous_research";
 export const limits = Object.freeze({ cycles: 18, proposals: 3, candidates: 3, perCycle: 1, minimumSessions: 120,
@@ -140,27 +140,7 @@ function eligibility(results) {
   return null;
 }
 
-function bookEvents(book, key) {
-  return book[key].map((row) => ({ row, date: key === "history" ? row.date : row.fill_date?.slice(0, 10) }));
-}
-
-function appendableBook(book, candidate, prior, maxDate) {
-  if (!book || !day(book.asOf) || book.asOf < candidate.inception || book.asOf > maxDate ||
-      book.initialEquity !== candidate.design.initialEquity || !verifiedBook(book)) return false;
-  if (book.history[0].date >= candidate.inception) return false;
-  for (const key of ["history", "fills", "cashEvents"]) {
-    const entries = bookEvents(book, key);
-    if (entries.some(({ date, row }, i) => !day(date) || date > book.asOf ||
-        ((i || key !== "history") && date < candidate.inception) ||
-        (i && (key === "history" ? date <= entries[i - 1].date : date < entries[i - 1].date)) ||
-        (key === "history" && !Number.isFinite(row.equity)))) return false;
-    if (prior && canonicalJson(entries.filter(({ date }) => date <= prior.asOf).map(({ row }) => row)) !== canonicalJson(prior[key]))
-      return false;
-  }
-  return true;
-}
-
-export function createAutonomousResearch({ dataDir, quant, propose, now = Date.now, log = () => {} }) {
+export function createAutonomousResearch({ dataDir, quant, propose, now = Date.now, log = () => {}, legacy = false }) {
   const file = pathFor(dataDir);
   const read = (fn) => database(file, fn);
   const write = (fn) => database(file, fn, true);
@@ -190,10 +170,11 @@ export function createAutonomousResearch({ dataDir, quant, propose, now = Date.n
       candidates: candidateRows(db, false),
       events: events(db, true),
     })) ?? { enabled: false, running: null, lastCycle: null, cycles: 0, trials: 0, candidates: [], events: [] };
-    return { ...state, limits: { ...limits, searchSpace }, today: today() };
+    return { ...state, ...(legacy && { enabled: false, running: null, legacy: true }), limits: { ...limits, searchSpace }, today: today() };
   };
 
   function configure(enabled) {
+    if (legacy) throw err(409, "Use Generated strategies on the paper leaderboard.");
     if (typeof enabled !== "boolean") throw err(400, "Choose whether to enable autonomous research.");
     write((db) => {
       if (!!settings(db).enabled === enabled) return;
@@ -296,6 +277,7 @@ export function createAutonomousResearch({ dataDir, quant, propose, now = Date.n
   }
 
   function start(trigger = "manual") {
+    if (legacy) return { state: "replaced" };
     if (!read((db) => settings(db).enabled)) return { state: "disabled" };
     const launch = write((db) => {
       const config = settings(db);
@@ -352,7 +334,8 @@ export function createAutonomousResearch({ dataDir, quant, propose, now = Date.n
               event(db, "version-paused", { message: "The engine implementation changed. Recorded observations are preserved." }, null, candidate.id);
             } else if (!result.ok) {
               event(db, "forward-error", { message: result.error?.message || "Forward replay unavailable." }, null, candidate.id);
-            } else if (!appendableBook(book, candidate, latest && parse(latest.book), maxDate)) {
+            } else if (!appendableForwardBook(book, { inception: candidate.inception, initialEquity: design.initialEquity },
+              latest && parse(latest.book), maxDate)) {
               event(db, "history-paused", { message: "The replay failed to reproduce the recorded ledger. Recorded observations are preserved." }, null, candidate.id);
             } else if (!latest || book.asOf > latest.date) {
               db.prepare("INSERT INTO observations VALUES (?,?,?,?)").run(candidate.id, book.asOf, JSON.stringify(book), JSON.stringify(provenance));

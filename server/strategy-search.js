@@ -4,6 +4,8 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { dayBefore, holdoutStartOf } from "./experiments.js";
 import { gridVersion, searchDesign, searchNeighbors, searchSize } from "./strategy-search-grid.js";
+import { advanceGeneratedPaper, availablePaperClose, generatedPaperAccount, generatedPaperStatus, installGeneratedPaper, installHistoricalFunding,
+  openGeneratedPaper, paperLocked, paperStateLabel } from "./generated-paper.js";
 
 const stage = "development";
 const testSessions = 252;
@@ -13,7 +15,17 @@ const leaseMs = timeoutMs + 30_000;
 const dateFormat = new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York", dateStyle: "short" });
 const busy = (error) => /database is (?:locked|busy)/i.test(error.message);
 const transient = new Set(["TIMEOUT", "BAD_OUTPUT", "SPAWN_FAILED"]);
-const order = { backtestCagr: "cagr", backtestReturn: "total_return", walkForward: "sharpe", maxDrawdown: "drawdown" };
+const order = { backtestCagr: "t.cagr", backtestReturn: "t.total_return", walkForward: "t.sharpe", maxDrawdown: "t.drawdown",
+  dailyReturn: "a.daily_return", forwardReturn: "a.forward_return", equity: "a.equity" };
+
+function compareLeaderboard(a, b, sort, direction) {
+  const left = a[sort], right = b[sort], hasLeft = Number.isFinite(left), hasRight = Number.isFinite(right);
+  if (hasLeft !== hasRight) return Number(hasRight) - Number(hasLeft);
+  if (hasLeft && left !== right) return direction === "asc" ? left - right : right - left;
+  const generatedA = a.family === "generated", generatedB = b.family === "generated";
+  if (generatedA !== generatedB) return Number(generatedA) - Number(generatedB);
+  return generatedA ? a.id - b.id : a.name.localeCompare(b.name);
+}
 
 const schema = `
   CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK (id=1), enabled INTEGER NOT NULL);
@@ -31,7 +43,7 @@ const schema = `
   CREATE INDEX IF NOT EXISTS search_recent ON trials(status, completed_at DESC, id);
 `;
 
-function searchStore(file, mode, perform) {
+function searchStore(file, mode, perform, now, dataDir) {
   if (mode === "read" && !existsSync(file)) return null;
   if (mode === "write") mkdirSync(dirname(file), { recursive: true });
   const db = new DatabaseSync(file, { readOnly: mode === "read" });
@@ -44,6 +56,12 @@ function searchStore(file, mode, perform) {
     db.exec("BEGIN IMMEDIATE");
     try {
       if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='settings'").get()) db.exec(schema);
+      const version = db.prepare("PRAGMA user_version").get().user_version;
+      if (version === 0) installGeneratedPaper(db, now());
+      if (version < 2) {
+        installHistoricalFunding(db, dataDir, now());
+        db.exec("PRAGMA user_version=2");
+      }
       const result = perform(db);
       db.exec("COMMIT");
       return result;
@@ -118,13 +136,14 @@ function checkCoverage(dataDir, design, campaign) {
 export function createStrategySearch({ dataDir, quant, env = process.env, now = Date.now, canRun = () => true,
   intervalMs = 1500, log = () => {} }) {
   const file = join(dataDir, "Research", "experiments", `strategy-search-v${gridVersion}.sqlite3`);
-  const read = (fn) => searchStore(file, "read", fn), write = (fn) => searchStore(file, "write", fn);
+  const read = (fn) => searchStore(file, "read", fn), write = (fn) => searchStore(file, "write", fn, now, dataDir);
+  if (existsSync(file)) write(() => undefined);
   const forcedOff = String(env.TRADING_STRATEGY_SEARCH ?? "").toLowerCase() === "off";
   const cutoff = () => {
     const today = dateFormat.format(now()), seal = holdoutStartOf(dataDir);
     return dayBefore(today < seal ? today : seal);
   };
-  let timer, pending, controller, started = false, waiting = null;
+  let timer, pending, controller, started = false, waiting = null, availableClose = null, paperStreak = 0;
 
   function claim() {
     const cap = cutoff();
@@ -137,7 +156,7 @@ export function createStrategySearch({ dataDir, quant, env = process.env, now = 
       return null;
     }
     return write((db) => {
-      if (!enabledIn(db)) return null;
+      if (!enabledIn(db) || paperLocked(db, now())) return null;
       db.prepare("INSERT OR IGNORE INTO campaign(id,warmup,start,end) VALUES(1,?,?,?)").run(window.warmup, window.start, window.end);
       const campaign = campaignIn(db);
       if (campaign.end > cap) return null;
@@ -161,17 +180,17 @@ export function createStrategySearch({ dataDir, quant, env = process.env, now = 
     });
   }
 
-  async function execute() {
+  async function execute(signal) {
+    if (signal.aborted) return false;
     const trial = claim();
     if (!trial) return false;
     const { id, token, campaign, design } = trial;
-    const run = controller = new AbortController();
     let out, report, error, retryable;
     try {
       checkCoverage(dataDir, design, campaign);
       out = await quant.run("backtest", { wizard: true, research_stage: stage, family: design.family, params: design.params,
         tickers: design.tickers, initial_equity: design.initialEquity, allocations: design.allocations, start: campaign.warmup,
-        evaluation_start: campaign.start, end: campaign.end, development_cutoff: campaign.end }, { timeoutMs, signal: run.signal });
+        evaluation_start: campaign.start, end: campaign.end, development_cutoff: campaign.end }, { timeoutMs, signal });
       if (!out?.ok) throw new Error(out?.error?.message || "The backtest failed.");
       if (campaign.end > cutoff()) throw new Error("The sealed holdout changed while the backtest was running.");
       report = reportFor(out.result, campaign);
@@ -179,29 +198,43 @@ export function createStrategySearch({ dataDir, quant, env = process.env, now = 
       error = String(failure.message || failure).slice(0, 500);
       retryable = transient.has(out?.error?.code) || busy(failure);
     }
-    finally { controller = null; }
     write((db) => {
-      if (run.signal.aborted || (error && retryable && trial.tries < 3)) {
+      if (signal.aborted || (error && retryable && trial.tries < 3)) {
         db.prepare(`UPDATE trials SET status='queued', token=NULL, deadline=NULL, error=?, tries=tries-? WHERE id=? AND token=?`)
-          .run(run.signal.aborted ? null : error, Number(run.signal.aborted), id, token);
+          .run(signal.aborted ? null : error, Number(signal.aborted), id, token);
       } else if (error) {
         db.prepare(`UPDATE trials SET status='failed', token=NULL, deadline=NULL, error=?, completed_at=? WHERE id=? AND token=?`)
           .run(error, new Date(now()).toISOString(), id, token);
       } else {
         const p = report.performance;
-        db.prepare(`UPDATE trials SET status='complete', token=NULL, deadline=NULL, error=NULL, completed_at=?,
+        const clock = now();
+        const saved = db.prepare(`UPDATE trials SET status='complete', token=NULL, deadline=NULL, error=NULL, completed_at=?,
           cagr=?, total_return=?, sharpe=?, drawdown=?, fills=?, report=? WHERE id=? AND token=?`).run(
-          new Date(now()).toISOString(), p.cagr, p.totalReturn, Number.isFinite(p.sharpe) ? p.sharpe : null, p.maxDrawdown,
+          new Date(clock).toISOString(), p.cagr, p.totalReturn, Number.isFinite(p.sharpe) ? p.sharpe : null, p.maxDrawdown,
           Number.isInteger(report.fillCount) ? report.fillCount : null, JSON.stringify(report), id, token);
+        if (saved.changes) openGeneratedPaper(db, id, report.provenance.implementationSha256, clock, dataDir);
       }
     });
     return !error;
   }
 
-  function step() {
+  function runOne(work) {
     if (pending) return pending;
-    pending = execute().finally(() => { pending = null; });
+    controller = new AbortController();
+    const { signal } = controller;
+    pending = Promise.resolve().then(() => work(signal)).finally(() => { pending = null; controller = null; });
     return pending;
+  }
+
+  async function runCycle(signal) {
+    if (signal.aborted || !canRun()) return false;
+    if (existsSync(file)) availableClose = availablePaperClose(dataDir, now());
+    const advancePaper = () => advanceGeneratedPaper({ write, quant, end: availableClose, now, signal, dataDir });
+    if (paperStreak < 4 && await advancePaper()) { paperStreak++; return true; }
+    const paperAlreadyChecked = paperStreak < 4;
+    paperStreak = 0;
+    if (await execute(signal)) return true;
+    return !paperAlreadyChecked && advancePaper();
   }
 
   function schedule(delay = intervalMs) {
@@ -209,8 +242,8 @@ export function createStrategySearch({ dataDir, quant, env = process.env, now = 
     clearTimeout(timer);
     timer = setTimeout(async () => {
       let advanced = false;
-      try { advanced = await step(); }
-      catch (error) { if (!busy(error)) log("warn", "Generated strategy search could not advance", { error: error.message }); }
+      try { advanced = await runOne(runCycle); }
+      catch (error) { if (!busy(error)) log("warn", "Generated strategy worker could not advance", { error: error.message }); }
       schedule(advanced ? intervalMs : 10_000);
     }, delay);
     timer.unref?.();
@@ -223,44 +256,65 @@ export function createStrategySearch({ dataDir, quant, env = process.env, now = 
     return list();
   }
 
-  function list({ sort = "backtestCagr", direction = "desc", query = "", minCagr = "", offset = 0, limit = 30 } = {}) {
-    limit = Math.min(50, Math.max(1, Number(limit) || 30));
-    offset = Math.min(searchSize, Math.max(0, Math.trunc(Number(offset) || 0)));
-    const column = Object.hasOwn(order, sort) ? order[sort] : order.backtestCagr;
-    const pattern = `%${String(query).trim().slice(0, 80)}%`;
+  function list({ sort, direction = "desc", query = "", minCagr = "", offset = 0, limit = 30, archived } = {},
+    otherModels = null) {
+    if (!Object.hasOwn(order, sort) && !(otherModels && sort === "holdout")) sort = otherModels ? "dailyReturn" : "backtestCagr";
+    const column = order[sort] ?? "NULL";
+    const text = String(query).trim().slice(0, 80).toLowerCase();
+    const other = otherModels?.filter((model) => (!model.archived || archived === "1") &&
+      `${model.id} ${model.name} ${model.label ?? ""} ${model.family}`.toLowerCase().includes(text)) ?? [];
+    limit = Math.trunc(Math.min(50, Math.max(1, Number(limit) || 30)));
+    offset = Math.min(searchSize + other.length, Math.max(0, Math.trunc(Number(offset) || 0)));
+    const pattern = `%${text}%`;
+    const mergePage = (models, omitted = 0) => [...models, ...other].sort((a, b) => compareLeaderboard(a, b, sort, direction))
+      .slice(offset - omitted, offset - omitted + limit);
     const page = read((db) => {
       const nameFilter = pattern !== "%%";
       const floor = Number(minCagr);
       const growthFilter = minCagr !== "" && Number.isFinite(floor);
       const args = [...(nameFilter ? [pattern, pattern] : []), ...(growthFilter ? [floor] : [])];
-      const where = "status='complete'" + (nameFilter ? " AND (name LIKE ? OR CAST(id AS TEXT) LIKE ?)" : "") +
-        (growthFilter ? " AND cagr>=?" : "");
-      const found = db.prepare(`SELECT count(*) AS n FROM trials WHERE ${where}`).get(...args).n;
-      const rows = db.prepare(`SELECT id, name, cagr, total_return, sharpe, drawdown, completed_at FROM trials WHERE ${where}
-        ORDER BY ${column} ${direction === "asc" ? "ASC NULLS LAST" : "DESC"}, id LIMIT ? OFFSET ?`).all(...args, Math.trunc(limit), offset);
+      const where = "t.status='complete'" + (nameFilter ? " AND (t.name LIKE ? OR CAST(t.id AS TEXT) LIKE ?)" : "") +
+        (growthFilter ? " AND t.cagr>=?" : "");
+      const found = db.prepare(`SELECT count(*) AS n FROM trials t WHERE ${where}`).get(...args).n;
+      // Even if every other model ranks first, these generated rows precede the requested page.
+      const omitted = otherModels ? Math.min(found, Math.max(0, offset - other.length)) : offset;
+      const byPaper = column.startsWith("a.");
+      const from = byPaper ? "generated_accounts a CROSS JOIN trials t ON t.id=a.trial" :
+        "trials t LEFT JOIN generated_accounts a ON a.trial=t.id";
+      const rows = db.prepare(`SELECT t.id,t.name,t.cagr,t.total_return,t.sharpe,t.drawdown,t.completed_at,
+        a.state AS paper_state,a.as_of,a.equity,a.daily_return,a.forward_return,a.inception
+        FROM ${from} WHERE ${where}
+        ORDER BY ${column} ${direction === "asc" ? "ASC NULLS LAST" : "DESC"}, ${byPaper ? "a.trial" : "t.id"} LIMIT ? OFFSET ?`)
+        .all(...args, otherModels ? offset - omitted + limit : limit, omitted);
       const counts = Object.fromEntries(db.prepare("SELECT status,count(*) AS n FROM trials GROUP BY status").all().map((row) => [row.status, row.n]));
-      return { enabled: enabledIn(db), active: workingIn(db), campaign: campaignIn(db), counts, found,
+      const models = rows.map((row) => ({ family: "generated", id: row.id, name: row.name, status: paperStateLabel(row.paper_state, row.as_of, row.inception),
+        asOf: row.as_of ?? row.completed_at, dailyDate: row.as_of, equity: row.equity, dailyReturn: row.daily_return, forwardReturn: row.forward_return,
+        backtestLabel: "Generated development backtest", backtestCagr: row.cagr, backtestReturn: row.total_return,
+        walkForward: row.sharpe, maxDrawdown: row.drawdown }));
+      return { enabled: enabledIn(db), active: workingIn(db), campaign: campaignIn(db), counts, found: found + other.length,
         lastFailure: db.prepare("SELECT id, name, error FROM trials WHERE status='failed' ORDER BY completed_at DESC, id DESC LIMIT 1").get(),
         lastComplete: db.prepare("SELECT id, name, cagr FROM trials WHERE status='complete' ORDER BY completed_at DESC, id DESC LIMIT 1").get(),
-        models: rows.map((row) => ({ family: "generated", id: row.id, name: row.name, status: "Development backtest",
-          asOf: row.completed_at, backtestLabel: "Generated development backtest", backtestCagr: row.cagr, backtestReturn: row.total_return,
-          walkForward: row.sharpe, maxDrawdown: row.drawdown })) };
+        paper: generatedPaperStatus(db, availableClose, now()),
+        models: otherModels ? mergePage(models, omitted) : models };
     });
-    return { enabled: true, found: 0, models: [], counts: {}, ...page, forcedOff, waiting, gridVersion, total: searchSize, offset, limit };
+    return { enabled: true, found: other.length, models: page ? [] : mergePage([]), counts: {}, ...page,
+      forcedOff, waiting, gridVersion, total: searchSize, offset, limit };
   }
 
   function result(id) {
     if (!/^\d+$/.test(String(id)) || Number(id) < 1 || Number(id) > searchSize) return null;
     return read((db) => {
       const row = db.prepare("SELECT * FROM trials WHERE id=? AND status='complete'").get(Number(id));
-      return row && { id: row.id, design: JSON.parse(row.design), report: JSON.parse(row.report),
-        selection: row.selected, completedAt: row.completed_at, campaign: campaignIn(db) };
+      if (!row) return null;
+      const design = JSON.parse(row.design);
+      return { id: row.id, design, report: JSON.parse(row.report),
+        selection: row.selected, completedAt: row.completed_at, campaign: campaignIn(db), paper: generatedPaperAccount(db, row.id, design) };
     }) ?? null;
   }
 
   return {
-    list, result, configure, step,
-    start() { if (!started && !forcedOff) { started = true; schedule(0); } },
+    list, result, configure, step: () => runOne(execute), cycle: () => runOne(runCycle),
+    start() { if (!started) { started = true; schedule(0); } },
     async stop() { started = false; clearTimeout(timer); controller?.abort(); await pending; },
   };
 }

@@ -14,7 +14,29 @@ const num = (v) => Number.isFinite(v) ? Number(v.toFixed(4)).toLocaleString("en-
 const money = (v) => Number.isFinite(v) ? usd.format(v) : "—";
 const el = (name, text) => { const node = document.createElement(name); if (text != null) node.textContent = text; return node; };
 const csv = (key) => `${api}/csv/${encodeURIComponent(key)}`;
-let chart, chartKey, chartVersion = 0, lastSnapshot, loading = false;
+let chart, chartKey, chartVersion = 0, lastSnapshot, loading = false, pickedSeries = false;
+
+const trackingMarker = {
+  id: "paperTracking",
+  afterDraw(chart) {
+    const index = chart.data.paperTrackingIndex;
+    if (index == null || index < 0) return;
+    const { ctx, chartArea: { top, bottom, left, right }, scales } = chart;
+    const x = scales.x.getPixelForValue(index);
+    ctx.save();
+    ctx.strokeStyle = "#b4c4d3";
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    ctx.moveTo(x, top);
+    ctx.lineTo(x, bottom);
+    ctx.stroke();
+    ctx.fillStyle = "#dae6ef";
+    ctx.font = "12px system-ui";
+    const label = "Live paper tracking began here";
+    ctx.fillText(label, Math.max(left, Math.min(x + 5, right - ctx.measureText(label).width)), top - 5);
+    ctx.restore();
+  },
+};
 
 function table(root, headers, rows) {
   if (!rows.length) { root.textContent = "No records are available for this model."; return; }
@@ -48,6 +70,7 @@ async function renderChart() {
     if (version !== chartVersion) return;
     const columns = header.split(",");
     const isReturn = columns[1] === "return";
+    const continuous = key === "generated-forward";
     let equity = 10000;
     const rows = body.map((line) => {
       const [date, raw, phase] = line.split(",");
@@ -55,22 +78,32 @@ async function renderChart() {
       if (isReturn) equity *= 1 + value;
       return [date, isReturn ? equity : value, isReturn ? value : null, phase || ""];
     });
-    const label = isReturn ? "Backtest equity from $10,000" : key === "generated-equity" ? "Simulated backtest equity" : "Recorded equity";
-    const data = { labels: rows.map((r) => r[0]), datasets: [{ label,
+    const label = isReturn ? "Backtest equity from $10,000" : key === "generated-equity" ? "Simulated backtest equity"
+      : continuous ? "Continuous paper equity" : "Recorded equity";
+    const trackingIndex = continuous ? rows.findIndex((row) => row[3] === "forward-paper") : -1;
+    const data = { labels: rows.map((r) => r[3] === "opening" ? `${r[0]} opening` : r[0]), paperTrackingIndex: trackingIndex,
+      datasets: [{ label,
       data: rows.map((r) => r[1]), borderColor: "#77ddbd", pointRadius: rows.length === 1 ? 4 : 0, borderWidth: 2,
-      segment: { borderDash: (ctx) => rows[ctx.p1DataIndex]?.[3] === "holdout" ? [5, 4] : undefined } }] };
+      segment: { borderDash: (ctx) => ["holdout", "reconstructed"].includes(rows[ctx.p1DataIndex]?.[3]) ? [5, 4] : undefined } }] };
     if (chart && chartKey === key) {
       chart.data = data;
       chart.update("none");
     } else {
       chart?.destroy();
-      chart = new window.Chart(canvas, { type: "line", data, options: { responsive: true, maintainAspectRatio: false,
+      chart = new window.Chart(canvas, { type: "line", data, plugins: continuous ? [trackingMarker] : [],
+        options: { responsive: true, maintainAspectRatio: false, layout: { padding: { top: continuous ? 12 : 0 } },
         scales: { x: { ticks: { maxTicksLimit: 7 } }, y: { ticks: { callback: (v) => money(v) } } } } });
       chartKey = key;
     }
+    const phaseNote = $("model-chart-phase");
+    phaseNote.hidden = !continuous;
+    const dashed = rows.some((row) => row[3] === "reconstructed") ? " Dashed equity is reconstructed." : "";
+    phaseNote.textContent = trackingIndex >= 0 ? `The first prospectively tracked close was ${rows[trackingIndex][0]}.${dashed}` :
+      "The historical equity is reconstructed. The chart marks the first close after live paper tracking begins.";
     chartCsv(canvas, `paper-${family}-${id}-${key}-chart`, () => isReturn
       ? [["date", "equity", "return", "evaluation"], rows]
-      : [["date", "equity"], rows.map((r) => r.slice(0, 2))], { anchor: canvas.parentElement, empty: !rows.length });
+      : continuous ? [["date", "equity", "phase"], rows.map(([date, amount, , phase]) => [date, amount, phase])]
+        : [["date", "equity"], rows.map((r) => r.slice(0, 2))], { anchor: canvas.parentElement, empty: !rows.length });
     $("model-error").textContent = "";
   } catch (error) {
     if (version === chartVersion) $("model-error").textContent = error.message;
@@ -82,12 +115,13 @@ function render(model, firstLoad) {
   document.title = `${model.name} · Trading Model`;
   const asOf = model.asOf?.includes("T") ? new Date(model.asOf).toLocaleString() : model.asOf;
   const generated = model.family === "generated";
-  $("model-meta").textContent = [`${generated ? "Generated strategy" : "Paper account"} #${model.id}`, model.status, asOf && `Through ${asOf}`].filter(Boolean).join(" · ");
-  $("model-positions").closest("section").hidden = generated;
-  $("model-trades").closest("section").hidden = generated;
+  const created = model.createdAt && new Date(model.createdAt).toLocaleDateString();
+  $("model-meta").textContent = [`${generated ? "Generated strategy" : "Paper account"} #${model.id}`, model.status,
+    created && `Created ${created}`, asOf && `Through ${asOf}`].filter(Boolean).join(" · ");
   const metrics = generated ? [
-    ["Backtest CAGR", pct(model.backtestCagr), model.backtestLabel], ["Backtest return", pct(model.backtestReturn)],
-    ["Backtest Sharpe", num(model.walkForward)], ["Backtest drawdown", pct(model.maxDrawdown)],
+    ["Paper equity", money(model.equity)], ["Cumulative paper return", pct(model.cumulativePaperReturn)],
+    ["Simulated funding date", model.paperFundedOn ?? "—"], ["Prospective tracking", model.firstForward ?? "Awaiting first close",
+      !model.firstForward && model.paperInception ? `Eligible from ${model.paperInception}` : null],
   ] : [
     ["Daily return", pct(model.dailyReturn), model.dailyDate], ["Forward return", pct(model.forwardReturn)],
     ["Backtest return", pct(model.backtestReturn), model.backtestLabel], ["Equity", money(model.equity)],
@@ -100,6 +134,14 @@ function render(model, firstLoad) {
     if (date) { const small = el("small", date); small.className = "muted"; card.append(small); }
     return card;
   }));
+  const comparison = model.comparison;
+  const paceNote = $("model-paper-pace");
+  paceNote.hidden = !comparison;
+  if (comparison) {
+    const { sessions, expectedEquity, gap } = comparison;
+    const difference = Math.abs(gap) < .005 ? "level with" : `${money(Math.abs(gap))} ${gap > 0 ? "above" : "below"}`;
+    paceNote.textContent = `After ${sessions} paper ${sessions === 1 ? "session" : "sessions"}, equity is ${difference} the ${money(expectedEquity)} implied by the historical backtest’s growth rate.`;
+  }
   $("model-rules").replaceChildren(...model.rules.map((r) => el("li", r)));
   const evidence = model.evidenceManifest;
   const phases = { development: "Development", validation: "Validation", holdout: "Holdout", retrospective: "Retrospective", "forward-paper": "Forward paper" };
@@ -133,6 +175,7 @@ function render(model, firstLoad) {
     $("model-cash").textContent = `${money(a.cash)} cash + ${money(a.markedValue)} marked positions = ${money(a.equity)} simulated equity. Started with ${money(a.initialEquity)}.`;
     $("model-trade-summary").textContent = `${a.fillCount} simulated ${a.fillCount === 1 ? "fill" : "fills"} through ${a.asOf}. Fill prices include modeled execution costs.`;
     if (Number.isFinite(a.realized)) $("model-trade-summary").append(` Realized P&L ${money(a.realized)}. Unrealized P&L ${money(a.unrealized)}. Net cash adjustments ${money(a.cashAdjustments)}.`);
+    if (model.accountingNotice) $("model-trade-summary").append(` ${model.accountingNotice}`);
   } else {
     $("model-cash").textContent = Number.isFinite(model.cash) ? `Reported cash ${money(model.cash)}` : "";
     $("model-trade-summary").textContent = model.accountingNotice || "";
@@ -143,8 +186,10 @@ function render(model, firstLoad) {
     const crypto = model.family === "intraday";
     const fills = model.trades.slice(0, 60).map((t) => [crypto ? new Date(t.fill_date).toLocaleString() :
       t.fill_date?.includes(" ") ? t.fill_date : t.fill_date?.slice(0, 10),
-      t.ticker, t.action, num(Math.abs(t.shares)), money(t.fill_price), t.reason?.replaceAll("_", " ")]);
-    table($("model-trades"), [crypto ? "Fill time" : "Fill date", "Ticker", "Side", crypto ? "Quantity" : "Shares", "Effective price", "Reason"], fills);
+      t.ticker, t.action, num(Math.abs(t.shares)), money(t.fill_price), t.reason?.replaceAll("_", " "),
+      ...(generated ? [t.phase === "reconstructed" ? "Reconstructed" : "Prospective"] : [])]);
+    table($("model-trades"), [crypto ? "Fill time" : "Fill date", "Ticker", "Side", crypto ? "Quantity" : "Shares", "Effective price", "Reason",
+      ...(generated ? ["Source"] : [])], fills);
     if (model.trades.length > fills.length) $("model-trade-summary").append(" Showing the latest 60. The trading history CSV includes all fills.");
   } else if (model.trades?.length) facts($("model-trades"), model.trades, 60);
   else $("model-trades").textContent = Array.isArray(model.trades) ? "No recorded fills yet." : "The fill record is unavailable.";
@@ -155,17 +200,18 @@ function render(model, firstLoad) {
   document.querySelector(".model-grid").hidden = false;
   if (firstLoad) mountBrief($("model-brief"), { kind: "model", family, id: model.id }, model.name);
   const series = model.downloads.filter((s) => ["stock-forward", "active-equity", "options-equity", "crypto-forward", "intraday-equity", "intraday-replay", "crypto-candidate-replay",
-    "stock-backtest", "orb-backtest", "crypto-backtest", "dollar-forward", "dollar-backtest", "wizard-equity", "wizard-forward", "generated-equity"].includes(s.key));
+    "stock-backtest", "orb-backtest", "crypto-backtest", "dollar-forward", "dollar-backtest", "wizard-equity", "wizard-forward", "generated-equity", "generated-forward"].includes(s.key));
   const selected = select.value;
   if (series.length !== select.options.length || series.some(({ key }, i) => select.options[i].value !== key)) {
     select.replaceChildren(...series.map(({ key, label }) => new Option(label, key)));
     if (series.some(({ key }) => key === selected)) select.value = selected;
   }
+  if (generated && !pickedSeries && series.some(({ key }) => key === "generated-forward")) select.value = "generated-forward";
   $("model-chart-controls").hidden = !series.length;
   if (series.length && (select.value !== chartKey || /forward|intraday-equity|active-equity|options-equity/.test(select.value))) void renderChart();
 }
 
-select.addEventListener("change", renderChart);
+select.addEventListener("change", () => { pickedSeries = true; void renderChart(); });
 async function refreshModel() {
   if (loading || document.hidden) return;
   loading = true;
