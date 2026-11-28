@@ -12,12 +12,31 @@ const implementations = {
   intraday: ["crypto_intraday.py", "crypto_signals.py", "paper_cash.py", "forward_observation.py"],
 };
 
-function strategyVersion(model, family) {
+export function strategyVersion(model, family = model.family) {
   if (!implementations[family]) throw new Error("This strategy family has no versioned observation adapter.");
   const implementation = Object.fromEntries(implementations[family].map((file) => [file,
     createHash("sha256").update(readFileSync(join(engine, file), "utf8").replaceAll("\r\n", "\n")).digest("hex")]));
   const configuration = model.forwardConfiguration ?? model.settings;
   return { implementation, configuration, version: configurationVersion({ implementation, configuration }) };
+}
+
+export function readRegisteredObservation(directory, { family, id, version }) {
+  if (!Object.hasOwn(implementations, family) || !/^\d+$/.test(String(id)) || !/^[a-f0-9]{64}$/.test(version)) return null;
+  const stem = `${family}-${id}-${version}`;
+  try {
+    const entry = JSON.parse(readFileSync(join(directory, stem + ".json"), "utf8"));
+    if (entry.id !== id || entry.family !== family || entry.version !== version) return null;
+    let files = [];
+    try { files = readdirSync(join(directory, "marks", stem)).filter((file) => /^\d{4}-\d{2}-\d{2}\.json$/.test(file)).sort(); }
+    catch (error) { if (error.code !== "ENOENT") throw error; }
+    return { ...entry, marks: files.map((file) => {
+      const mark = JSON.parse(readFileSync(join(directory, "marks", stem, file), "utf8"));
+      return { ...mark, fileDate: file.slice(0, -5) };
+    }) };
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  }
 }
 
 export function registerObservation(directory, model, now = new Date()) {

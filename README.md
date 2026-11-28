@@ -98,6 +98,24 @@ Each candidate uses two disjoint development windows ending before the sealed ho
 
 The dedicated SQLite journal lives in `Massive/Research/experiments/`. Admitted designs freeze their parameters, engine sources and runtime versions. The separate paper ledger starts after admission and appends dated snapshots. A changed implementation or a replay that alters an earlier mark or fill pauses that candidate and preserves its saved snapshots. The workflow contains only paper simulations. Broker execution stays in the manual ticket.
 
+### Generated strategy backtests
+
+The dashboard starts the search in the background at launch. Open **Paper trading → Generated backtests** to watch each run, sort by after-cost CAGR, filter by a 12%, 18%, 24%, or 30% CAGR floor, and open the strategy page for rules, provenance, and CSV data. The **Pause search** setting persists across launches and lets any in-progress run finish. Set `TRADING_STRATEGY_SEARCH=off` to disable the worker for a server instance.
+
+The first grid has 658,125 combinations. It tests momentum, mean reversion, and combined rules with different lookbacks, rebalance schedules, exits, regimes, model sizing, and fixed weights. It covers every one- to three-position basket from ten stock, bond, commodity, and dollar instruments. After the initial trials, the search spends up to two turns out of three testing variants of the highest-growth results. The remaining turns explore previously untested grid points. Each completed trial appears on the generated leaderboard, including flat and losing trials. These are historical development results. Forward paper observation and funding use their separate controls.
+
+The search pins a matched 252-session window before the sealed holdout, with 150 earlier SPY sessions for indicator warmup. It saves a cursor, outstanding lease, errors, and result evidence in `Massive/Research/experiments/strategy-search-v1.sqlite3`. The simulator uses local data and modeled Schwab stock execution costs. Rankings describe the common development window and use each trial's recorded data fingerprint.
+
+### Managed paper promotion
+
+Open **Paper trading → Managed paper promotion** to compare the saved stock swing holdout with newly observed paper returns, inspect each gate, and download the decision journal. The program starts off. Once enabled, the dashboard scheduler and `run-paper-daily.ps1` review the program after a successful swing run and swarm publication. Use **Review now** to check already published data. The analyst can explain the saved evidence from the command prompt.
+
+The research gate reviews the challenger selected before holdout against stock trend account #1. It requires matched dated holdout results, an identified design, data and implementation, one research look, a pre-holdout deflated Sharpe probability of at least 95%, PBO below 50%, and holdout SPA and challenger Holm-adjusted p-values of 0.05 or less. The challenger also needs positive holdout return and a higher holdout Sharpe than the baseline.
+
+Each qualifying challenger starts a prospective comparison against the frozen baseline. The program reviews after 60, 90, 120, and 180 matched daily returns. Each review uses a one-sided paired excess-return test with Newey–West standard errors and a Bonferroni allocation of the 5% error budget across the four planned looks. The challenger also needs to lead on cumulative return, reach a Sharpe of at least 0.50, and keep maximum drawdown at or below 15%.
+
+The managed paper account starts with $10,000 simulated cash. A passing challenger can receive up to 75% of that balance at a later verified close. The account holds simulated units in the existing strategy, whose underlying positions and fills are on its model page. The program requests an exit after a 10% managed peak-to-trough drawdown, 5% relative underperformance over 20 sessions for three consecutive closes, a version change, or when you turn it off. Exits use a subsequent verified close from the originally funded version. Local state and decisions are in `Massive/Research/paper_promotion/pipeline.sqlite3`. The pilot covers stock swing strategies and has no broker execution path.
+
 ## Safety
 
 - Automated Schwab workflows read market data. The manual live ticket can submit real orders after preview and typed confirmation. Enable it by starting the dashboard with `LIVE_TRADING_ALLOWED=1` and turning on the live switch in the panel.

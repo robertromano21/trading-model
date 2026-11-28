@@ -175,6 +175,24 @@ test("autopilot advances autonomous research only after a successful swing run",
   assert.equal(checked, 1);
 });
 
+test("autopilot reviews promotion after a successful swing run and swarm publication", async () => {
+  for (const scenario of ["success", "paper_trader.py", "swarm.py", "disabled"]) {
+    const root = tempRoot();
+    const calls = [];
+    let reviewed = 0;
+    const ap = createAutopilot({ root, dataDir: join(root, "Massive"), now: () => T0,
+      env: scenario === "disabled" ? { TRADING_SWARM: "off" } : {},
+      spawnImpl: fakeSpawn(calls, { code: (args) => Number(args[2] === scenario) }),
+      reviewPromotion: () => {
+        assert.deepEqual(calls.at(-1).args.slice(2), ["swarm.py", "forward"]);
+        reviewed++;
+      } });
+    const result = await ap.runTask("swing", "test");
+    assert.equal(result.ok, scenario !== "paper_trader.py");
+    assert.equal(reviewed, Number(scenario === "success"));
+  }
+});
+
 test("stock and crypto watches run independently of the swing job, and crypto also ticks on weekends", async () => {
   const root = tempRoot();
   const calls = [];

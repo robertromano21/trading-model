@@ -167,6 +167,7 @@ export function fallbackAdjudicate(text) {
   if (/\bdollar\b.*\bcrypto\b|\bcrypto\b.*\bdollar\b/.test(l) && /\b(try|test|filter|study|backtest|run)\b/.test(l)) return out("OPS_RUN", { job: "crypto_research_pre" });
   if ((m = l.match(/\bdeflated sharpe\b.*\baccount\s+(\d{1,3})\b/))) return out("MATH_ACCOUNT_SHARPE", { account: m[1] });
   if (/\b(pbo|probability of (backtest )?overfitting|overfit)/.test(l) && /\bswarm\b/.test(l)) return out("MATH_SWARM_OVERFIT");
+  if (/\b(paper champion|paper challenger|managed paper|promotion gates)\b/.test(l)) return out("PAPER_PROMOTION_STATUS");
   if ((m = l.match(/\bregime (?:model )?on\s+\$?([a-z]{1,5})\b/))) return out("MATH_REGIME", { tickers: [m[1].toUpperCase()] });
   if ((m = l.match(/\bprice (?:a |an )?(\d+)[- ]?day\s+\$?([a-z]{1,5})\s+(\d+(?:\.\d+)?)\s+(call|put)\b/))) return out("MATH_OPTION_PRICE", { tickers: [m[2].toUpperCase()], dte: m[1], strike: m[3], kind: m[4] });
   if ((m = l.match(/\bbeta of\s+\$?([a-z]{1,5})\s+(?:to|vs\.?|against)\s+\$?([a-z]{1,5})\b/))) return out("MATH_BETA", { tickers: [m[1].toUpperCase(), m[2].toUpperCase()] });

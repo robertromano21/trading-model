@@ -19,6 +19,7 @@ import { mountAlerts } from "./alerts/index.js";
 import { createVoiceFeed } from "./alerts/voice-feed.js";
 import { createAnalystScoring } from "./analyst-scoring.js";
 import { createPaperModels, encodeCsv } from "./paper-models.js";
+import { createPaperPromotion } from "./paper-promotion.js";
 import { researchEvidence } from "./research-evidence.js";
 import { attachMacroRoutes } from "./macro-routes.js";
 import { createMacroCalendar } from "./macro-calendar.js";
@@ -27,6 +28,7 @@ import { createNowcastRoutes } from "./nowcast-routes.js";
 import { createMassiveKeyRoutes } from "./massive-key-routes.js";
 import { installDashboardLifecycle, CRITICAL_JOB_NAMES } from "./dashboard-lifecycle.js";
 import { createExperiments } from "./experiments.js";
+import { createStrategySearch } from "./strategy-search.js";
 import { createAutonomousResearch } from "./autonomous-research.js";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -388,7 +390,8 @@ app.get("/api/crypto/status", (_request, response) => sendResearchFile(
   "No crypto paper accounts yet. Run engine/crypto_paper.py run --fetch."));
 app.get("/api/crypto/intraday", (_request, response) => sendResearchFile(
   response, join("crypto", "paper", "crypto_intraday_status.json"), "The crypto intraday runner is waiting for its first check."));
-const paperModels = createPaperModels(dataDir);
+const paperModels = createPaperModels(dataDir, { generated: (id) => strategySearch.result(id) });
+const paperPromotion = createPaperPromotion({ dataDir, paperModels });
 app.get("/api/research/evidence/:study", (request, response) => {
   const manifest = researchEvidence(dataDir, request.params.study);
   if (!manifest) return response.status(404).json({ error: "This research evidence is unavailable." });
@@ -589,6 +592,7 @@ app.use("/api", (request, response, next) => {
   const parseJson = largeBody ? largeApiJson : standardApiJson;
   parseJson(request, response, next);
 });
+paperPromotion.mount(app);
 
 // Manual, user-confirmed Schwab orders only (ticket -> preview -> Confirm); OFF by default. See server/live-trading.js.
 createLiveTrading({ root, dataDir, log: serverLog }).mount(app);
@@ -605,6 +609,7 @@ createMassiveKeyRoutes({ root, log: (level, message, meta) => serverLog.log(leve
 createOptions({ root, dataDir, python, log: (level, message, meta) => serverLog.log(level, message, { source: "options", ...meta }) }).mount(app);
 // Autonomous PAPER trading (never real orders): scheduled swing + day-trader runs and the decision chat log.
 const autopilot = createAutopilot({ root, dataDir, python, port, syncPrices: () => syncPricesOnLaunch(), advanceExperiments: () => experiments.advancePublished(),
+  reviewPromotion: () => paperPromotion.review({ background: true }),
   advanceResearch: async () => {
     const forward = await autonomousResearch.advanceForward();
     const { state, completion } = autonomousResearch.start("paper-schedule");
@@ -781,6 +786,14 @@ app.post("/api/browser-logs", (request, response) => {
 
 // AI analyst (server/ai): Q&A, command prompt, red/green flags and the paper-trader advisory file. Advisory only.
 const aiKit = mountAi(app, { root, dataDir, python, paperModels, log: (level, message, meta) => serverLog.log(level, message, meta) });
+const strategySearch = createStrategySearch({ dataDir, quant: aiKit.quant,
+  canRun: () => (job?.status !== "running" || job.startup) && !activeBacktest && !autopilot.status()?.running && !autonomousResearch.isRunning(),
+  log: (level, message, meta) => serverLog.log(level, message, { source: "strategy-search", ...meta }) });
+app.get("/api/paper/generated", (request, response) => response.json(strategySearch.list(request.query)));
+app.post("/api/paper/generated/settings", (request, response) => {
+  if (typeof request.body?.enabled !== "boolean") return response.status(400).json({ error: "Choose whether to run the search." });
+  response.json(strategySearch.configure(request.body.enabled));
+});
 const autonomousResearch = createAutonomousResearch({ dataDir, quant: aiKit.quant, propose: aiKit.proposeResearch,
   log: (level, message, meta) => serverLog.log(level, message, { source: "autonomous-research", ...meta }) });
 autonomousResearch.mount(app);
@@ -850,6 +863,7 @@ installDashboardLifecycle(app, {
   },
   beforeClose: async () => {
     try { autopilot.stop(); } catch (error) { serverLog.warn("Autopilot did not stop cleanly", { error: error.message }); }
+    try { await strategySearch.stop(); } catch (error) { serverLog.warn("Generated strategy search did not stop cleanly", { error: error.message }); }
     try { macroCalendar.stopWatcher(); } catch (error) { serverLog.warn("Macro watcher did not stop cleanly", { error: error.message }); }
     try { voiceFeed.stop(); } catch { /* already stopped */ }
     try {
@@ -899,6 +913,7 @@ server.listen(port, host, () => {
   // PRICES_SKIP_LAUNCH_SYNC=1 starts without the launch price sync (used for a side-by-side test server).
   if (process.env.PRICES_SKIP_LAUNCH_SYNC !== "1") syncPricesOnLaunch();
   autopilot.start();
+  strategySearch.start();
   try { macroCalendar.startWatcher(); } catch (error) {
     serverLog.warn("Macro release watcher did not start", { error: error.message });
   }

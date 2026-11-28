@@ -62,6 +62,7 @@ export const ROUTE_ACTIONS = Object.freeze({
   DAYTRADE_STATUS: { route: "GET /api/daytrade/status", kind: "read", label: "Day-trading paper status", args: { dry: e(["0", "1"], "1 = last dry run") }, example: "day-trading paper status" },
   DAYTRADE_RESEARCH: { route: "GET /api/daytrade/research", kind: "read", label: "Day-trading research summary", args: {}, example: "day-trading research summary" },
   SWARM_STATUS: { route: "GET /api/swarm/status", kind: "read", label: "Swarm shadow accounts leaderboard", args: {}, example: "show the swarm leaderboard" },
+  PAPER_PROMOTION_STATUS: { route: "GET /api/paper/promotion", kind: "read", label: "Managed paper champion and promotion evidence", args: {}, example: "why is the paper challenger blocked?" },
   CRYPTO_PAPER_STATUS: { route: "GET /api/crypto/status", kind: "read", label: "Crypto paper accounts (200-219)", args: {}, example: "how are the crypto paper accounts doing?" },
   REGIME_ALLOCATION: { route: "GET /api/regime-allocation", kind: "read", label: "Regime-allocation study", args: {}, example: "show the regime allocation study" },
   AUTOPILOT_STATUS: { route: "GET /api/autopilot", kind: "read", label: "Autopilot (scheduled PAPER runs) state", args: {}, example: "is autopilot on?" },
@@ -219,7 +220,9 @@ export const INTERNAL = Object.freeze({
   "GET /api/chart-references": "chart-link resolution", "GET /api/macro/series/:id": "macro chart data",
   "GET /api/crypto/intraday": "published intraday paper status", "GET /api/crypto/quote/:coin": "crypto chart mark",
   "GET /api/paper/models": "paper leaderboard", "GET /api/paper/models/:family/:id": "paper model page",
+  "GET /api/paper/generated": "paginated generated-backtest leaderboard",
   "GET /api/paper/research": "autonomous research status", "GET /api/paper/research/log": "autonomous research journal export",
+  "GET /api/paper/promotion/journal": "managed paper decision journal export",
   "GET /api/paper/models/:family/:id/csv/:dataset": "paper model data export",
   "GET /api/paper/models/:family/:id/evidence.json": "strategy evidence export",
   "GET /api/paper/forward-risk": "combined paper risk view", "GET /api/paper/forward-risk.csv": "combined paper risk export",
@@ -237,7 +240,9 @@ export const INTERNAL = Object.freeze({
 
 // Belt and braces: even if someone adds one of these to ROUTE_ACTIONS, actions.js refuses to call it.
 export const FORBIDDEN = Object.freeze([
+  /^POST \/api\/paper\/promotion\/(settings|review)$/,
   /^POST \/api\/paper\/research\/(settings|run)$/,
+  /^POST \/api\/paper\/generated\/settings$/,
   /^POST \/api\/experiments\/wizard\/(backtest|publish)$/,
   /\/live\//,                                                          // anything under the live API
   /^POST \/api\/keys\//, /provider-key/, /app-keys/, /^POST .*reauth/,   // secrets and Schwab sign-in

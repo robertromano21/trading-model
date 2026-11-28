@@ -55,7 +55,8 @@ async function renderChart() {
       if (isReturn) equity *= 1 + value;
       return [date, isReturn ? equity : value, isReturn ? value : null, phase || ""];
     });
-    const data = { labels: rows.map((r) => r[0]), datasets: [{ label: isReturn ? "Backtest equity from $10,000" : "Recorded equity",
+    const label = isReturn ? "Backtest equity from $10,000" : key === "generated-equity" ? "Simulated backtest equity" : "Recorded equity";
+    const data = { labels: rows.map((r) => r[0]), datasets: [{ label,
       data: rows.map((r) => r[1]), borderColor: "#77ddbd", pointRadius: rows.length === 1 ? 4 : 0, borderWidth: 2,
       segment: { borderDash: (ctx) => rows[ctx.p1DataIndex]?.[3] === "holdout" ? [5, 4] : undefined } }] };
     if (chart && chartKey === key) {
@@ -80,11 +81,18 @@ function render(model, firstLoad) {
   $("model-name").textContent = model.name;
   document.title = `${model.name} · Trading Model`;
   const asOf = model.asOf?.includes("T") ? new Date(model.asOf).toLocaleString() : model.asOf;
-  $("model-meta").textContent = [`Paper account #${model.id}`, model.status, asOf && `Through ${asOf}`].filter(Boolean).join(" · ");
-  $("model-metrics").replaceChildren(...[
+  const generated = model.family === "generated";
+  $("model-meta").textContent = [`${generated ? "Generated strategy" : "Paper account"} #${model.id}`, model.status, asOf && `Through ${asOf}`].filter(Boolean).join(" · ");
+  $("model-positions").closest("section").hidden = generated;
+  $("model-trades").closest("section").hidden = generated;
+  const metrics = generated ? [
+    ["Backtest CAGR", pct(model.backtestCagr), model.backtestLabel], ["Backtest return", pct(model.backtestReturn)],
+    ["Backtest Sharpe", num(model.walkForward)], ["Backtest drawdown", pct(model.maxDrawdown)],
+  ] : [
     ["Daily return", pct(model.dailyReturn), model.dailyDate], ["Forward return", pct(model.forwardReturn)],
     ["Backtest return", pct(model.backtestReturn), model.backtestLabel], ["Equity", money(model.equity)],
-  ].map(([label, text, date]) => {
+  ];
+  $("model-metrics").replaceChildren(...metrics.map(([label, text, date]) => {
     const card = el("div"); card.className = "card";
     const title = el("div", label); title.className = "label";
     const n = el("div", text); n.className = "value";
@@ -147,7 +155,7 @@ function render(model, firstLoad) {
   document.querySelector(".model-grid").hidden = false;
   if (firstLoad) mountBrief($("model-brief"), { kind: "model", family, id: model.id }, model.name);
   const series = model.downloads.filter((s) => ["stock-forward", "active-equity", "options-equity", "crypto-forward", "intraday-equity", "intraday-replay", "crypto-candidate-replay",
-    "stock-backtest", "orb-backtest", "crypto-backtest", "dollar-forward", "dollar-backtest", "wizard-equity", "wizard-forward"].includes(s.key));
+    "stock-backtest", "orb-backtest", "crypto-backtest", "dollar-forward", "dollar-backtest", "wizard-equity", "wizard-forward", "generated-equity"].includes(s.key));
   const selected = select.value;
   if (series.length !== select.options.length || series.some(({ key }, i) => select.options[i].value !== key)) {
     select.replaceChildren(...series.map(({ key, label }) => new Option(label, key)));

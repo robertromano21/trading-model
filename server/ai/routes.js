@@ -45,6 +45,13 @@ function resultFallback(result) {
     const holdout = facts.has("design.holdoutStart") ? ` Results on or after ${facts.get("design.holdoutStart")} are the holdout sample.` : "";
     return `This report describes the swarm research setup.${sample}${holdout} The number of variants shows the breadth of the search; performance needs to be judged against the held-out results and a benchmark.`;
   }
+  if (result.action === "PAPER_PROMOTION_STATUS") {
+    const phase = facts.get("summary.phase") || "unavailable";
+    const enabled = facts.get("summary.programEnabled") === "yes" ? "enabled" : "off";
+    const decision = facts.get("summary.reason") || facts.get("summary.latestDecision") || "";
+    const blocked = facts.get("summary.researchEligible") === "no" ? " The current study did not pass the research gates shown below." : "";
+    return [`Managed paper promotion is ${enabled}. The current phase is ${phase}.${blocked}`, decision].filter(Boolean).join(" ");
+  }
   const rows = result.table?.rows?.length;
   if (facts.size || rows) {
     const first = [...facts].slice(0, 2).map(([key, value]) => `${key.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[._]/g, " ")} of ${value}`);
@@ -208,7 +215,8 @@ export function createBriefHandler(advisor, paperModels, { now = Date.now } = {}
       target = { kind: "ticker", symbol };
       prompt = `What is your current take on ${symbol}?`;
     } else if (body.kind === "model") {
-      if (!/^(stocks|active|crypto|intraday|options|experiments|dollar|autonomous)$/.test(body.family) || !/^\d{1,4}$/.test(String(body.id))) throw invalid("Choose a valid paper model.");
+      const validId = body.family === "generated" ? /^\d{1,6}$/ : /^\d{1,4}$/;
+      if (!/^(stocks|active|crypto|intraday|options|experiments|dollar|autonomous|generated)$/.test(body.family) || !validId.test(String(body.id))) throw invalid("Choose a valid paper model.");
       model = paperModels?.model(body.family, body.id);
       if (!model) throw invalid("Paper model not found.", 404);
       label = model.name;

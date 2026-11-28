@@ -1,0 +1,266 @@
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { dayBefore, holdoutStartOf } from "./experiments.js";
+import { gridVersion, searchDesign, searchNeighbors, searchSize } from "./strategy-search-grid.js";
+
+const stage = "development";
+const testSessions = 252;
+const warmupSessions = 150;
+const timeoutMs = 120_000;
+const leaseMs = timeoutMs + 30_000;
+const dateFormat = new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York", dateStyle: "short" });
+const busy = (error) => /database is (?:locked|busy)/i.test(error.message);
+const transient = new Set(["TIMEOUT", "BAD_OUTPUT", "SPAWN_FAILED"]);
+const order = { backtestCagr: "cagr", backtestReturn: "total_return", walkForward: "sharpe", maxDrawdown: "drawdown" };
+
+const schema = `
+  CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK (id=1), enabled INTEGER NOT NULL);
+  INSERT OR IGNORE INTO settings VALUES (1, 1);
+  CREATE TABLE IF NOT EXISTS campaign (id INTEGER PRIMARY KEY CHECK (id=1), warmup TEXT NOT NULL,
+    start TEXT NOT NULL, end TEXT NOT NULL, cursor INTEGER NOT NULL DEFAULT 1, issued INTEGER NOT NULL DEFAULT 0);
+  CREATE TABLE IF NOT EXISTS trials (id INTEGER PRIMARY KEY, name TEXT NOT NULL, design TEXT NOT NULL, selected TEXT NOT NULL,
+    status TEXT NOT NULL, token TEXT, deadline INTEGER, tries INTEGER NOT NULL DEFAULT 0, completed_at TEXT, error TEXT,
+    cagr REAL, total_return REAL, sharpe REAL, drawdown REAL, fills INTEGER, report TEXT);
+  CREATE INDEX IF NOT EXISTS search_state ON trials(status, id);
+  CREATE INDEX IF NOT EXISTS search_cagr ON trials(status, cagr DESC, id);
+  CREATE INDEX IF NOT EXISTS search_return ON trials(status, total_return DESC, id);
+  CREATE INDEX IF NOT EXISTS search_sharpe ON trials(status, sharpe DESC, id);
+  CREATE INDEX IF NOT EXISTS search_drawdown ON trials(status, drawdown DESC, id);
+  CREATE INDEX IF NOT EXISTS search_recent ON trials(status, completed_at DESC, id);
+`;
+
+function searchStore(file, mode, perform) {
+  if (mode === "read" && !existsSync(file)) return null;
+  if (mode === "write") mkdirSync(dirname(file), { recursive: true });
+  const db = new DatabaseSync(file, { readOnly: mode === "read" });
+  try {
+    db.exec("PRAGMA busy_timeout=1000");
+    if (mode === "read") {
+      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='settings'").get()) return null;
+      return perform(db);
+    }
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='settings'").get()) db.exec(schema);
+      const result = perform(db);
+      db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+  } finally { db.close(); }
+}
+
+const enabledIn = (db) => !!db.prepare("SELECT enabled FROM settings WHERE id=1").get().enabled;
+const campaignIn = (db) => db.prepare("SELECT warmup, start, end, cursor, issued FROM campaign WHERE id=1").get();
+const workingIn = (db) => db.prepare("SELECT id, name, status, deadline FROM trials WHERE status IN ('queued','running') LIMIT 1").get();
+
+function developmentWindow(dataDir, cutoff) {
+  const path = join(dataDir, "prices.sqlite3");
+  if (!existsSync(path)) return null;
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    db.exec("PRAGMA busy_timeout=1000");
+    if (db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name IN ('daily_prices','market_sessions')").get().n !== 2) return null;
+    const dates = db.prepare(`SELECT p.date FROM daily_prices p JOIN market_sessions m ON m.date=p.date
+      WHERE ticker='SPY' AND p.date<=? AND close>0 AND m.bar_count>0 ORDER BY p.date DESC LIMIT ?`)
+      .all(cutoff, testSessions + warmupSessions).map((row) => row.date);
+    return dates.length === testSessions + warmupSessions
+      ? { warmup: dates.at(-1), start: dates[testSessions - 1], end: dates[0] } : null;
+  } finally { db.close(); }
+}
+
+function pickTrial(db, campaign) {
+  const tried = db.prepare("SELECT 1 FROM trials WHERE id=?");
+  if (campaign.issued >= 12 && campaign.issued % 3 !== 0) {
+    const leaders = db.prepare(`SELECT id FROM trials WHERE status='complete' AND cagr>0 AND fills>0
+      ORDER BY cagr DESC, id LIMIT 5`).all();
+    for (const { id } of leaders) {
+      const next = searchNeighbors(id).find((candidate) => !tried.get(candidate));
+      if (next) return { id: next, selected: `Higher-growth variant of #${id}`, cursor: campaign.cursor };
+    }
+  }
+  for (let id = campaign.cursor; id <= searchSize; id++) {
+    if (!tried.get(id)) return { id, selected: "Grid coverage", cursor: id + 1 };
+  }
+  return null;
+}
+
+function reportFor(result, campaign) {
+  const p = result?.performance, benchmark = result?.benchmarkSPY;
+  if (p?.start !== campaign.start || p.end !== campaign.end || result.lastDate !== campaign.end ||
+      p.sessions !== testSessions || benchmark?.start !== p.start || benchmark.end !== p.end ||
+      ![p.cagr, p.totalReturn, p.maxDrawdown, benchmark.totalReturn].every(Number.isFinite) ||
+      !result.provenance?.implementationSha256 || !result.provenance?.dataVersion)
+    throw new Error("Backtest did not verify against the pinned development dates, benchmark, and provenance.");
+  return { performance: p, benchmark, fillCount: result.fillCount, annualTurnover: result.annualTurnover,
+    monthlyEquity: result.monthlyEquity, provenance: result.provenance, costModel: result.costModel, execution: result.execution };
+}
+
+function checkCoverage(dataDir, design, campaign) {
+  const db = new DatabaseSync(join(dataDir, "prices.sqlite3"), { readOnly: true });
+  try {
+    db.exec("PRAGMA busy_timeout=1000");
+    const count = db.prepare(`SELECT count(*) AS n FROM daily_prices
+      WHERE ticker=? AND date BETWEEN ? AND ? AND close>0`);
+    const canCheckAnomalies = db.prepare("SELECT 1 FROM sqlite_master WHERE name='price_anomalies'").get();
+    const excluded = canCheckAnomalies && db.prepare(`SELECT 1 FROM price_anomalies WHERE ticker=?
+      AND status IN ('open','persists') AND kind IN ('jump_reversal','unadjusted_split','split_basis_mismatch') LIMIT 1`);
+    const missing = design.tickers.filter((ticker) => count.get(ticker, campaign.start, campaign.end).n < testSessions * .95 ||
+      (excluded && excluded.get(ticker)));
+    if (missing.length) throw new Error(`Usable price coverage is insufficient for ${missing.join(", ")}.`);
+  } finally { db.close(); }
+}
+
+export function createStrategySearch({ dataDir, quant, env = process.env, now = Date.now, canRun = () => true,
+  intervalMs = 1500, log = () => {} }) {
+  const file = join(dataDir, "Research", "experiments", `strategy-search-v${gridVersion}.sqlite3`);
+  const read = (fn) => searchStore(file, "read", fn), write = (fn) => searchStore(file, "write", fn);
+  const forcedOff = String(env.TRADING_STRATEGY_SEARCH ?? "").toLowerCase() === "off";
+  const cutoff = () => {
+    const today = dateFormat.format(now()), seal = holdoutStartOf(dataDir);
+    return dayBefore(today < seal ? today : seal);
+  };
+  let timer, pending, controller, started = false, waiting = null;
+
+  function claim() {
+    const cap = cutoff();
+    const saved = read((db) => ({ enabled: enabledIn(db), campaign: campaignIn(db) }));
+    if (forcedOff || saved?.enabled === false || !canRun()) return null;
+    const window = saved?.campaign ?? developmentWindow(dataDir, cap);
+    if (!existsSync(join(dataDir, "prices.sqlite3")) || !window || window.end > cap) {
+      waiting = window?.end > cap ? "The sealed holdout now begins inside the saved development window."
+        : `Waiting for ${testSessions + warmupSessions} local SPY sessions before the sealed holdout.`;
+      return null;
+    }
+    return write((db) => {
+      if (!enabledIn(db)) return null;
+      db.prepare("INSERT OR IGNORE INTO campaign(id,warmup,start,end) VALUES(1,?,?,?)").run(window.warmup, window.start, window.end);
+      const campaign = campaignIn(db);
+      if (campaign.end > cap) return null;
+      const inFlight = workingIn(db);
+      if (inFlight?.deadline > now()) return null;
+      let id = inFlight?.id;
+      if (!id) {
+        const next = pickTrial(db, campaign);
+        if (!next) return null;
+        id = next.id;
+        const design = searchDesign(id);
+        db.prepare("INSERT INTO trials(id,name,design,selected,status) VALUES(?,?,?,?,'queued')")
+          .run(id, design.name, JSON.stringify(design), next.selected);
+        db.prepare("UPDATE campaign SET cursor=?, issued=issued+1 WHERE id=1").run(next.cursor);
+      }
+      const token = randomUUID();
+      const trial = db.prepare(`UPDATE trials SET status='running', token=?, deadline=?, tries=tries+1 WHERE id=?
+        RETURNING design, tries`).get(token, now() + leaseMs, id);
+      waiting = null;
+      return { id, token, campaign, design: JSON.parse(trial.design), tries: trial.tries };
+    });
+  }
+
+  async function execute() {
+    const trial = claim();
+    if (!trial) return false;
+    const { id, token, campaign, design } = trial;
+    const run = controller = new AbortController();
+    let out, report, error, retryable;
+    try {
+      checkCoverage(dataDir, design, campaign);
+      out = await quant.run("backtest", { wizard: true, research_stage: stage, family: design.family, params: design.params,
+        tickers: design.tickers, initial_equity: design.initialEquity, allocations: design.allocations, start: campaign.warmup,
+        evaluation_start: campaign.start, end: campaign.end, development_cutoff: campaign.end }, { timeoutMs, signal: run.signal });
+      if (!out?.ok) throw new Error(out?.error?.message || "The backtest failed.");
+      if (campaign.end > cutoff()) throw new Error("The sealed holdout changed while the backtest was running.");
+      report = reportFor(out.result, campaign);
+    } catch (failure) {
+      error = String(failure.message || failure).slice(0, 500);
+      retryable = transient.has(out?.error?.code) || busy(failure);
+    }
+    finally { controller = null; }
+    write((db) => {
+      if (run.signal.aborted || (error && retryable && trial.tries < 3)) {
+        db.prepare(`UPDATE trials SET status='queued', token=NULL, deadline=NULL, error=?, tries=tries-? WHERE id=? AND token=?`)
+          .run(run.signal.aborted ? null : error, Number(run.signal.aborted), id, token);
+      } else if (error) {
+        db.prepare(`UPDATE trials SET status='failed', token=NULL, deadline=NULL, error=?, completed_at=? WHERE id=? AND token=?`)
+          .run(error, new Date(now()).toISOString(), id, token);
+      } else {
+        const p = report.performance;
+        db.prepare(`UPDATE trials SET status='complete', token=NULL, deadline=NULL, error=NULL, completed_at=?,
+          cagr=?, total_return=?, sharpe=?, drawdown=?, fills=?, report=? WHERE id=? AND token=?`).run(
+          new Date(now()).toISOString(), p.cagr, p.totalReturn, Number.isFinite(p.sharpe) ? p.sharpe : null, p.maxDrawdown,
+          Number.isInteger(report.fillCount) ? report.fillCount : null, JSON.stringify(report), id, token);
+      }
+    });
+    return !error;
+  }
+
+  function step() {
+    if (pending) return pending;
+    pending = execute().finally(() => { pending = null; });
+    return pending;
+  }
+
+  function schedule(delay = intervalMs) {
+    if (!started) return;
+    clearTimeout(timer);
+    timer = setTimeout(async () => {
+      let advanced = false;
+      try { advanced = await step(); }
+      catch (error) { if (!busy(error)) log("warn", "Generated strategy search could not advance", { error: error.message }); }
+      schedule(advanced ? intervalMs : 10_000);
+    }, delay);
+    timer.unref?.();
+  }
+
+  function configure(enabled) {
+    if (typeof enabled !== "boolean") throw Object.assign(new Error("Choose whether to run the search."), { status: 400 });
+    write((db) => db.prepare("UPDATE settings SET enabled=? WHERE id=1").run(Number(enabled)));
+    if (!pending) schedule(0);
+    return list();
+  }
+
+  function list({ sort = "backtestCagr", direction = "desc", query = "", minCagr = "", offset = 0, limit = 30 } = {}) {
+    limit = Math.min(50, Math.max(1, Number(limit) || 30));
+    offset = Math.min(searchSize, Math.max(0, Math.trunc(Number(offset) || 0)));
+    const column = Object.hasOwn(order, sort) ? order[sort] : order.backtestCagr;
+    const pattern = `%${String(query).trim().slice(0, 80)}%`;
+    const page = read((db) => {
+      const nameFilter = pattern !== "%%";
+      const floor = Number(minCagr);
+      const growthFilter = minCagr !== "" && Number.isFinite(floor);
+      const args = [...(nameFilter ? [pattern, pattern] : []), ...(growthFilter ? [floor] : [])];
+      const where = "status='complete'" + (nameFilter ? " AND (name LIKE ? OR CAST(id AS TEXT) LIKE ?)" : "") +
+        (growthFilter ? " AND cagr>=?" : "");
+      const found = db.prepare(`SELECT count(*) AS n FROM trials WHERE ${where}`).get(...args).n;
+      const rows = db.prepare(`SELECT id, name, cagr, total_return, sharpe, drawdown, completed_at FROM trials WHERE ${where}
+        ORDER BY ${column} ${direction === "asc" ? "ASC NULLS LAST" : "DESC"}, id LIMIT ? OFFSET ?`).all(...args, Math.trunc(limit), offset);
+      const counts = Object.fromEntries(db.prepare("SELECT status,count(*) AS n FROM trials GROUP BY status").all().map((row) => [row.status, row.n]));
+      return { enabled: enabledIn(db), active: workingIn(db), campaign: campaignIn(db), counts, found,
+        lastFailure: db.prepare("SELECT id, name, error FROM trials WHERE status='failed' ORDER BY completed_at DESC, id DESC LIMIT 1").get(),
+        lastComplete: db.prepare("SELECT id, name, cagr FROM trials WHERE status='complete' ORDER BY completed_at DESC, id DESC LIMIT 1").get(),
+        models: rows.map((row) => ({ family: "generated", id: row.id, name: row.name, status: "Development backtest",
+          asOf: row.completed_at, backtestLabel: "Generated development backtest", backtestCagr: row.cagr, backtestReturn: row.total_return,
+          walkForward: row.sharpe, maxDrawdown: row.drawdown })) };
+    });
+    return { enabled: true, found: 0, models: [], counts: {}, ...page, forcedOff, waiting, gridVersion, total: searchSize, offset, limit };
+  }
+
+  function result(id) {
+    if (!/^\d+$/.test(String(id)) || Number(id) < 1 || Number(id) > searchSize) return null;
+    return read((db) => {
+      const row = db.prepare("SELECT * FROM trials WHERE id=? AND status='complete'").get(Number(id));
+      return row && { id: row.id, design: JSON.parse(row.design), report: JSON.parse(row.report),
+        selection: row.selected, completedAt: row.completed_at, campaign: campaignIn(db) };
+    }) ?? null;
+  }
+
+  return {
+    list, result, configure, step,
+    start() { if (!started && !forcedOff) { started = true; schedule(0); } },
+    async stop() { started = false; clearTimeout(timer); controller?.abort(); await pending; },
+  };
+}

@@ -37,7 +37,7 @@ export const TASKS = {
     steps: [["schwab_daily.py", ["backfill", "--budget-minutes", "20", "--ok-if-auth-missing"]]] },
 };
 
-export function createAutopilot({ root, dataDir, python = "python", port = 3003, log = () => {}, env = process.env, advanceExperiments = null, advanceResearch = null,
+export function createAutopilot({ root, dataDir, python = "python", port = 3003, log = () => {}, env = process.env, advanceExperiments = null, advanceResearch = null, reviewPromotion = null,
   spawnImpl = spawn, now = () => Date.now(), syncPrices = null, fetchImpl = globalThis.fetch, sqlite = null, memoryIngest = null } = {}) {
   const engineDir = join(root, "engine");
   const settingsPath = join(dataDir, "Research", "autopilot.json");
@@ -178,6 +178,10 @@ export function createAutopilot({ root, dataDir, python = "python", port = 3003,
         try { record.swarm = JSON.parse(s.out.slice(s.out.lastIndexOf("{"))); }
         catch { record.swarm = { error: (s.err || s.out || "").trim().slice(-300), code: s.code }; }
         if (s.code !== 0) log("warn", "Swarm forward failed (paper run kept)", { task: name, code: s.code });
+        else if (record.ok !== false && reviewPromotion) {
+          try { await reviewPromotion(); }
+          catch (error) { log("warn", "Managed paper review failed", { error: error.message }); }
+        }
       }
       // Crypto PAPER shadow accounts (engine/crypto_paper.py, ids 200-219; no orders). Never fails the paper run.
       if (name === "swing" && String(env.TRADING_CRYPTO_PAPER ?? "").toLowerCase() !== "off") {

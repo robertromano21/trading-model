@@ -77,5 +77,7 @@ test("automatic analyst reviews are coalesced and remain scoped to the selected 
   const trading = JSON.parse(calls[1][2].modelEvidence).trading;
   assert.equal(trading.positions[0].ticker, "XLF");
   assert.equal(trading.fills[0].effectivePrice, 50);
+  const generated = await brief({ kind: "model", family: "generated", id: 658125 });
+  assert.deepEqual(generated.target, { kind: "model", family: "generated", id: 658125 });
   await assert.rejects(() => brief({ kind: "model", family: "../secrets", id: 1 }), { status: 400 });
 });

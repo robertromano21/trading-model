@@ -30,6 +30,7 @@ const sources = {
   options: "Options paper status",
   experiments: "Strategy lab account and published run",
   autonomous: "Autonomous development screens and frozen forward ledger",
+  generated: "Generated growth-search development backtest",
 };
 
 export function buildEvidenceManifest(model, metadata = {}) {

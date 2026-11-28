@@ -10,7 +10,7 @@ import { autonomousCandidates } from "./autonomous-research.js";
 const pct = (n) => `${+(100 * n).toFixed(2)}%`;
 const array = (values) => Array.isArray(values) ? values : [];
 const value = (label, data) => data == null ? [] : [{ label, value: data }];
-const frequency = { D: "daily", "W-FRI": "weekly", M: "monthly" };
+const frequency = { D: "daily", "W-FRI": "weekly", M: "monthly", ME: "monthly" };
 const familyNames = {
   production: "Original production strategy", tsmom_baseline: "50/100-day trend baseline",
   old_overlay_fixed: "Trend with prior mean-reversion overlay", sleeve_meanrev: "Mean reversion",
@@ -273,7 +273,7 @@ function intradayMarks(path, id, asOf) {
   } finally { db.close(); }
 }
 
-export function createPaperModels(dataDir) {
+export function createPaperModels(dataDir, { generated = () => null } = {}) {
   const root = join(dataDir, "Research");
   const swarm = join(root, "swarm"), crypto = join(root, "crypto"), paper = join(crypto, "paper");
   const catalog = () => {
@@ -659,6 +659,9 @@ export function createPaperModels(dataDir) {
       const a = array(read(join(root, "experiments", "accounts.json"))?.accounts).find((row) => row.id === model.id);
       return { columns: ["date", "equity"], rows: Object.entries(a?.baseline?.monthlyEquity ?? {}) };
     }
+    if (key === "generated-equity") {
+      return { columns: ["date", "equity"], rows: Object.entries(generated(model.id)?.report.monthlyEquity ?? {}) };
+    }
     if (key === "options-equity") return { columns: ["date", "equity"], rows: array(read(join(dataDir, "PaperOptions",
       model.id === 0 ? "vol_sleeve_paper.json" : "overlay_paper.json"))?.equityHistory).map((r) => [r.date, r.equity]) };
     if (key === "active-equity") {
@@ -685,8 +688,8 @@ export function createPaperModels(dataDir) {
     return { columns, rows: data.map((r) => columns.map((c) => typeof r[c] === "object" && r[c] != null ? JSON.stringify(r[c]) : r[c])) };
   };
   function model(family, id) {
-    const data = catalog();
-    const row = data.models.find((a) => a.family === family && String(a.id) === String(id));
+    const data = family === "generated" ? null : catalog();
+    const row = data ? data.models.find((a) => a.family === family && String(a.id) === String(id)) : generatedModel(generated(id));
     if (!row) return null;
     const downloads = [...row.downloads.filter(({ key }) => key === "crypto-decisions" ? existsSync(join(paper, "crypto_intraday.sqlite3"))
       : key === "crypto-candidate-replay" ? existsSync(join(paper, `crypto_candidate_${row.id}.csv`)) : series(row, key)?.rows?.length),
@@ -704,6 +707,42 @@ export function createPaperModels(dataDir) {
     const result = { ...details, evidenceManifest, downloads, ...(family === "stocks" ? { benchmarks: data.benchmarks } : {}) };
     Object.defineProperty(result, "seriesInputs", { value: { riskHistory, roundTrips } });
     return result;
+  }
+
+  function generatedModel(run) {
+    if (!run) return null;
+    const { id, design, report, campaign } = run;
+    const p = report.performance;
+    const raw = design.params;
+    const revert = raw.lookback ? raw : {
+      lookback: raw["meanrev.lookback"], entry_z: raw["meanrev.entry_z"],
+      max_hold: raw["meanrev.max_hold"], stop_atr: raw["meanrev.stop_atr"],
+    };
+    const ruleParams = { ...raw, horizons: raw.horizons ?? raw["tsmom.horizons"], rebalance: raw.rebalance ?? raw["tsmom.rebalance"],
+      overlay: Boolean(revert.lookback), mr_entry_z: revert.entry_z, mr_lookback: revert.lookback, mr_max_hold: revert.max_hold,
+      regime: raw.regime_model ?? (revert.lookback ? "fixed" : null) };
+    return { family: "generated", id, name: design.name, asOf: p.end, status: "Development backtest",
+      backtestReturn: p.totalReturn, backtestCagr: p.cagr, walkForward: p.sharpe, maxDrawdown: p.maxDrawdown,
+      backtestLabel: "Generated development backtest", settings: design,
+      rules: [...stockRules({ strategy: design.family, params: ruleParams }),
+        ...(revert.stop_atr ? [`The mean-reversion entry uses a protective stop at ${revert.stop_atr} times average true range.`] : []),
+        `Eligible positions in this backtest: ${design.tickers.join(", ")}.`,
+        design.allocations ? `Target weights on an entry signal: ${Object.entries(design.allocations).map(([ticker, weight]) => `${ticker} ${pct(weight)}`).join(", ")}.`
+          : `The strategy uses model sizing with a ${pct(raw.gross_cap)} exposure cap and a ${pct(raw.per_name_cap)} per-position cap.`,
+        "Automatically tested on the shared development window."],
+      periods: period("Generated development backtest", { ...p, fills: report.fillCount }, "development"),
+      evidence: [{ label: "Search selection", value: run.selection },
+        { label: "After-cost annualized growth", value: pct(p.cagr) },
+        { label: "Simulated fills", value: report.fillCount },
+        { label: "SPY matched-period return", value: pct(report.benchmark.totalReturn) }],
+      evidenceMetadata: { provenance: report.provenance, output: `Generated strategy ${id}`, capital: { initial: design.initialEquity },
+        input: { source: "Local daily stock and ETF prices", through: p.end, availability: "Development window before the sealed holdout" },
+        selection: { method: run.selection, cutoff: campaign.end },
+        benchmark: { label: "SPY", ...report.benchmark },
+        execution: { costs: report.costModel, fillTiming: report.execution },
+        metrics: { annualTurnover: report.annualTurnover, fillCount: report.fillCount },
+        research: { origin: "automated_growth_search", stage: "development", completedAt: run.completedAt, cagr: p.cagr } },
+      downloads: Object.keys(report.monthlyEquity ?? {}).length ? [{ key: "generated-equity", label: "Backtest monthly equity" }] : [] };
   }
 
   function forwardRisk() {

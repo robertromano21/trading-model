@@ -11,6 +11,7 @@
   <script src="/assets/chart.umd.js" defer></script>
   <script type="module" src="/paper2.js"></script>
   <script type="module" src="/paper-leaderboard.js"></script>
+  <script type="module" src="/paper-promotion.js"></script>
   <script type="module" src="/paper-forward-risk.js"></script>
   <script type="module" src="/research-evidence.js"></script>
   <script type="module" src="/live.js"></script>
@@ -48,10 +49,36 @@
         <label>Find a strategy <input id="model-search" type="search" placeholder="Name or account number"></label>
         <label><input id="model-archive" type="checkbox"> Show archived strategies</label>
         <a href="/paper-wizard.html">Open Strategy lab</a>
+        <a href="#paper-promotion">Managed paper promotion</a>
         <a href="#forward-risk">Combined forward risk</a>
       </div>
+      <div class="model-toolbar" aria-label="Generated strategy search">
+        <button type="button" id="generated-view">Generated backtests</button>
+        <button type="button" id="generated-toggle" disabled>Pause search</button>
+        <span id="generated-status" class="muted" role="status">Checking strategy search…</span>
+        <label id="generated-growth" hidden>Minimum backtest CAGR
+          <select id="generated-cagr"><option value="">Any</option><option value="0.12">12%</option><option value="0.18">18%</option><option value="0.24">24%</option><option value="0.30">30%</option></select>
+        </label>
+      </div>
+      <p id="generated-latest" class="muted"></p>
       <p id="model-result-count" class="muted" role="status">Loading paper models…</p>
       <div id="model-results" class="model-scroll"></div>
+      <div id="generated-pages" class="model-toolbar" hidden>
+        <button id="generated-previous" type="button">Previous</button>
+        <span id="generated-page" class="muted"></span>
+        <button id="generated-next" type="button">Next</button>
+      </div>
+    </section>
+    <section id="paper-promotion" class="model-box">
+      <h2>Managed paper promotion</h2>
+      <p class="muted">Review the stock challenger against its registered trend benchmark. A qualifying challenger can manage a separate simulated allocation.</p>
+      <div class="model-toolbar">
+        <label><input type="checkbox" id="promotion-enabled" disabled> Enable managed paper promotion</label>
+        <button type="button" id="promotion-review" disabled>Review now</button>
+        <a href="/api/paper/promotion/journal" download>Download journal</a>
+      </div>
+      <p id="promotion-status" class="muted" role="status"></p>
+      <div id="promotion-content">Loading managed paper evidence…</div>
     </section>
     <section id="forward-risk" class="model-box">
       <h2>Combined forward risk</h2>

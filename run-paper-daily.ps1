@@ -14,6 +14,7 @@ Daily paper-trading run for the TSMOM + mean-reversion strategy (local simulatio
    Massive\Research\paper_daily.log.
 6. Runs engine\swarm.py forward: advances the 50 simulated $10k shadow accounts (no orders) through the new
    session(s) so they build live out-of-sample records (Massive\Research\swarm\forward). Never fails the run.
+   Reviews managed paper promotion after a successful swing run and swarm publication.
 7. Refreshes our macro nowcasts (engine\macro_nowcast.py refresh; TRADING_MACRO_NOWCAST=off skips) and the long
    Schwab index history (engine\index_long.py). Never fails the run.
 Safe to re-run: a session that was already processed is skipped; missed days are caught up in order.
@@ -63,7 +64,8 @@ try {
     & $python -u (Join-Path $projectRoot 'engine\dilution.py') scan 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $log -Append
     if ($LASTEXITCODE -ne 0) { "==== dilution scan exit $LASTEXITCODE (paper run kept) ====" | Add-Content -Path $log }
     & $python @arguments 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $log -Append
-    $code = $LASTEXITCODE
+    $swingCode = $LASTEXITCODE
+    $code = $swingCode
     if (-not $NoDayTrade) {
         # Day trader: refresh Schwab bars/quotes (market data only) and paper-trade today's session after the close.
         $dayArguments = @('-u', (Join-Path $projectRoot 'engine\daytrader.py'), 'run', '--advisory', $Advisory)
@@ -81,6 +83,20 @@ try {
     if (-not $DryRun -and $env:TRADING_SWARM -ne 'off') {
         & $python -u (Join-Path $projectRoot 'engine\swarm.py') forward 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $log -Append
         if ($LASTEXITCODE -ne 0) { "==== swarm forward exit $LASTEXITCODE (paper run kept) ====" | Add-Content -Path $log }
+        elseif ($swingCode -eq 0) {
+            $node = (Get-Command node.exe -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+            if (-not $node) {
+                $node = Get-ChildItem -LiteralPath (Join-Path $projectRoot '.runtime') -Directory -Filter 'node-*' -ErrorAction SilentlyContinue |
+                    ForEach-Object { Join-Path $_.FullName 'node.exe' } |
+                    Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+            }
+            if ($node) {
+                & $node (Join-Path $projectRoot 'server\review-paper-promotion.mjs') 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $log -Append
+                if ($LASTEXITCODE -ne 0) { "==== managed paper review exit $LASTEXITCODE (paper run kept) ====" | Add-Content -Path $log }
+            } else {
+                '==== managed paper review skipped: Node.js unavailable ====' | Add-Content -Path $log
+            }
+        }
     }
     # Crypto PAPER shadow accounts (ids 200-219): refresh Coinbase/FRED/Schwab market data, then replay all 20 (no orders).
     if (-not $DryRun -and $env:TRADING_CRYPTO_PAPER -ne 'off') {

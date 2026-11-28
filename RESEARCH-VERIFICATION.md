@@ -31,6 +31,18 @@ The follow-up also checked the PowerShell launcher against an isolated health en
 
 The November 28, 2026 run passed 186 Node tests and 398 Python tests. The isolated HTTP check verified that Strategy Lab serves the opt-in control, rejects a run while disabled, and exports the journal. A separate temporary journal tested a real development cycle against the local data and admitted one qualifying rule. The two screen windows ended on July 7, 2025 and July 8, 2026, before the sealed holdout. Forward append and pause behavior used controlled fixtures. Raw logs are in `logs/baseline-autonomous-research/`.
 
+### Managed paper promotion
+
+The November 28, 2026 run passed 192 Node tests and 398 Python tests. The isolated HTTP and command-line checks exercised the panel, disabled default, same-origin settings, review, journal export, and opt-out. Controlled paper records verified funding at a later close, idempotent review, drift-triggered demotion, and redemption at a subsequent verified close. The scheduler tests check that a failed swing or swarm run skips the review.
+
+The local saved stock report selected trend baseline account #1 and had no qualifying challenger. Its pre-holdout deflated Sharpe probability was 70.19%, its PBO was 89.83%, and its holdout Hansen SPA p-value against the trend baseline was 0.8605. The local program remained off. Raw test logs are in `logs/baseline-paper-promotion/`.
+
+### Generated strategy backtests
+
+The November 28, 2026 server suite passed 196 tests. An isolated dashboard launch completed its first 16 backtests against local prices with zero errors. It published both the sequential trials and variants chosen from growth leaders, served model evidence and equity CSV, and preserved the paused setting and results across restart. Resuming continued the same search.
+
+The highest result in those first 16 development runs was 13.46% net CAGR for 20/100-session momentum with 25% fixed targets each for QQQ and GLD. The July 8, 2025 to July 8, 2026 sample had 6.52% maximum drawdown, and the matched SPY benchmark returned 21.17%.
+
 ## Cash reserve and profit trims
 
 This retrospective replay used the stock time-series momentum baseline on IWM, QQQ, SPY, and TLT. Each run started with $10,000 and used the same 980 sessions from January 3, 2023 through November 27, 2026. It used whole shares, next-open rebalances, simulated intraday limit trims, and the modeled stock cost schedule. Taxes were disabled. Execution costs shown below are included in the returns.

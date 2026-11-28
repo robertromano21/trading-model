@@ -14,9 +14,11 @@ export function pythonFor(root, fallback) {
 
 export function createQuantRunner({ root, python, dataDir, script = join(root, "engine", "quant_tools.py"), spawnImpl = spawn } = {}) {
   const exe = pythonFor(root, python);
-  function run(op, args = {}, { timeoutMs = 120000 } = {}) {
+  function run(op, args = {}, { timeoutMs = 120000, signal } = {}) {
     const started = Date.now();
     return new Promise((resolve) => {
+      const cancelled = { ok: false, op, error: { code: "CANCELLED", message: `${op} was stopped` } };
+      if (signal?.aborted) { resolve({ ...cancelled, ms: 0 }); return; }
       let child;
       try {
         child = spawnImpl(exe, [script], { cwd: join(root, "engine"), windowsHide: true,
@@ -27,11 +29,19 @@ export function createQuantRunner({ root, python, dataDir, script = join(root, "
       }
       const out = [], err = [];
       let size = 0, done = false;
-      const finish = (value) => { if (done) return; done = true; clearTimeout(timer); resolve({ ...value, ms: Date.now() - started }); };
+      const abort = () => { try { child.kill(); } catch { /* already gone */ } };
+      const finish = (value) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
+        resolve({ ...value, ms: Date.now() - started });
+      };
       const timer = setTimeout(() => {
         try { child.kill(); } catch { /* already gone */ }
         finish({ ok: false, op, error: { code: "TIMEOUT", message: `${op} did not finish within ${Math.round(timeoutMs / 1000)} s` } });
       }, timeoutMs);
+      signal?.addEventListener("abort", abort, { once: true });
       child.stdout.on("data", (chunk) => {
         size += chunk.length;
         if (size > MAX_OUTPUT_BYTES) { try { child.kill(); } catch { /* ignore */ } finish({ ok: false, op, error: { code: "OUTPUT_TOO_LARGE", message: "result exceeded 32 MB" } }); }
@@ -40,6 +50,7 @@ export function createQuantRunner({ root, python, dataDir, script = join(root, "
       child.stderr.on("data", (chunk) => { if (err.length < 200) err.push(chunk); });
       child.on("error", (error) => finish({ ok: false, op, error: { code: "SPAWN_FAILED", message: error.message } }));
       child.on("close", () => {
+        if (signal?.aborted) { finish(cancelled); return; }
         const text = Buffer.concat(out).toString("utf8").trim();
         try {
           const parsed = JSON.parse(text);
