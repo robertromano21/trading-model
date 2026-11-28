@@ -58,8 +58,9 @@ class SimResult:
 def simulate(panel, weights, stops=None, cost_model=None, initial_equity=100_000.0, execution="next_open",
              start=None, end=None, stale_sessions=5, breaker=None, min_trade_weight=0.02, sleeve_of=None,
              stop_cooldown=True, tax_config=None, tax_ledger=None, whole_shares=False, min_order_value=0.0,
-             paper_policy=False):
-    from paper_cash import FORWARD_START, MAX_INVESTED, PROFIT_TRIGGER, deployment, profit_size
+             paper_policy=False, record_cash_events=False):
+    from paper_cash import PROFIT_TRIGGER, StockPaperPolicy, deployment, profit_size
+    policy = StockPaperPolicy() if paper_policy is True else paper_policy
     cost_model = cost_model or CostModel()
     breaker = breaker or CircuitBreaker()
     ledger = None
@@ -170,9 +171,11 @@ def simulate(panel, weights, stops=None, cost_model=None, initial_equity=100_000
                     "adjust", act.get("kind"), act.get("toWeight"), act.get("fromWeight"),
                     prices.get(act.get("ticker")), None, None, 0, None, None, "tax_adjusted"))
         traded = cost_total = 0.0
-        use_policy = paper_policy and str(day.date()) >= FORWARD_START
-        if use_policy and np.abs(wanted).sum() > MAX_INVESTED:
-            wanted = wanted * (MAX_INVESTED / np.abs(wanted).sum())
+        use_policy = policy and str(day.date()) >= policy.start
+        cash_fraction = policy.cash_fraction if use_policy else 0.0
+        max_invested = 1 - cash_fraction
+        if cash_fraction and np.abs(wanted).sum() > max_invested:
+            wanted = wanted * (max_invested / np.abs(wanted).sum())
         names = set(shares) | {columns[j] for j in np.flatnonzero(wanted)}
         for ticker in sorted(names):
             j = col[ticker]
@@ -188,7 +191,7 @@ def simulate(panel, weights, stops=None, cost_model=None, initial_equity=100_000
             current_weight = current * ref / equity_ref if equity_ref else 0.0
             trim = 0
             record = open_trades.get(ticker)
-            if use_policy and record and w > 0:
+            if use_policy and policy.trim_profits and record and w > 0:
                 if record.get("profit_taken"):
                     w = min(w, current_weight)
                 else:
@@ -217,8 +220,8 @@ def simulate(panel, weights, stops=None, cost_model=None, initial_equity=100_000
                 continue
             notional = abs(delta) * price
             bps = trade_cost(notional, decision_row, j, "buy" if delta > 0 else "sell", price)
-            if use_policy and delta > 0:
-                affordable = deployment(cash, equity_ref) / (price * (1 + bps / 1e4))
+            if cash_fraction and delta > 0:
+                affordable = deployment(cash, equity_ref, cash_fraction=cash_fraction) / (price * (1 + bps / 1e4))
                 delta = min(delta, math.floor(affordable) if whole_shares else affordable)
                 if delta <= 1e-12 or delta * price < min_order_value:
                     continue
@@ -288,11 +291,11 @@ def simulate(panel, weights, stops=None, cost_model=None, initial_equity=100_000
                     open_trades[ticker]["dividends"] = open_trades[ticker].get("dividends", 0.0) + shares[ticker] * divs[i, j]
                 if ledger is not None:
                     ledger.dividend(ticker, float(divs[i, j]), day, shares[ticker])
-                if paper_policy:
+                if paper_policy or record_cash_events:
                     decisions.append(_decision(day, day, ticker, sleeve(day, ticker), "adjust", "dividend", None, None,
                                                float(divs[i, j]), shares[ticker], None, shares[ticker] * divs[i, j], 0.0, None, "booked"))
             record = open_trades.get(ticker)
-            if (paper_policy and str(day.date()) >= FORWARD_START and record and record["entry_date"] < day
+            if (policy and policy.trim_profits and str(day.date()) >= policy.start and record and record["entry_date"] < day
                     and not record.get("profit_taken")):
                 basis = record["cost_basis"] / record["bought"]
                 quantity = profit_size(shares[ticker], highs[i, j], basis, whole=whole_shares)

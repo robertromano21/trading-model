@@ -128,6 +128,7 @@ def write_chat(rows):
 def run_sleeve(panel, cfg, asof):
     import vix_data
     import vol_sleeve
+    from report_provenance import frame_version, provenance
     vs = cfg["volSleeve"]
     vixf = vix_data.features(vix_data.load())
     st = {}
@@ -143,6 +144,13 @@ def run_sleeve(panel, cfg, asof):
                                      **{k: (None if pd.isna(v) else float(v)) for k, v in vix_last.items()}},
            "vixStale": str(vixf.dropna(subset=["vix"]).index[-1].date()) < asof,
            "params": st.get("sleeve", {}).get("params"),
+           "ledger": {"initialEquity": float(vs["equity"]), "fills": st.get("fills", []),
+                      "positions": {t: {"shares": n, "last": st["marks"][t], "marketValue": n * st["marks"][t]}
+                                    for t, n in st.get("shares", {}).items()}, "cashEvents": []},
+           "provenance": provenance(("options_paper.py", "vol_sleeve.py", "paper_cash.py", "costs.py", "vix_data.py"),
+                                    frame_version({"close": panel.close, "open": panel.open, "low": panel.low, "high": panel.high,
+                                                   "volume": panel.volume, "vix": vixf}),
+                                    "Indexed stock price, volume and VIX inputs"),
            "note": "Paper only. Real ETF prices; decisions at the close, fills at the next open; Schwab cost model."}
     save_json(SLEEVE_PATH, out)
     return out

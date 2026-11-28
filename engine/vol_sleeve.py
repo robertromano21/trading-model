@@ -196,7 +196,7 @@ def simulate(panel, vixf, params=None, start=None, end=None, equity0=10_000.0, e
     cash, shares = equity0, {}
     eq_prev = equity0
     rets, eqs, trades, pending = [], [], [], []
-    open_trades = {}
+    open_trades, fills = {}, []
     profit_cash = 0.0
     from paper_cash import FORWARD_START, deployment, profit_size, PROFIT_TRIGGER
     for d in dates:
@@ -217,6 +217,8 @@ def simulate(panel, vixf, params=None, start=None, end=None, equity0=10_000.0, e
                     continue
                 fee = n * px * cost.cost_bps(n * px, dv.at[d, t] if t in dv else None, vol20.at[d, t] if t in vol20 else None, "buy", px) / 1e4
                 cash -= n * px + fee
+                if state_out is not None:
+                    fills.append({"date": str(d.date()), "side": "buy", "ticker": t, "shares": n, "price": px, "fee": fee, "reason": order["reason"]})
                 shares[t] = n
                 sl.filled(order, px, n, d)
                 open_trades[t] = {"ticker": t, "entryDate": str(d.date()), "entry": px, "shares": n, "entryReason": order["reason"],
@@ -227,6 +229,8 @@ def simulate(panel, vixf, params=None, start=None, end=None, equity0=10_000.0, e
                     continue
                 fee = n * px * cost.cost_bps(n * px, dv.at[d, t], vol20.at[d, t], "sell", px) / 1e4
                 cash += n * px - fee
+                if state_out is not None:
+                    fills.append({"date": str(d.date()), "side": "sell", "ticker": t, "shares": n, "price": px, "fee": fee, "reason": order["reason"]})
                 sl.filled(order, px, n, d)
                 tr = open_trades.pop(t)
                 tr.update({"exitDate": str(d.date()), "exit": px, "exitReason": order["reason"], "fees": tr["fees"] + fee,
@@ -241,6 +245,8 @@ def simulate(panel, vixf, params=None, start=None, end=None, equity0=10_000.0, e
                 n = shares.pop(t)
                 fee = n * px * cost.cost_bps(n * px, dv.at[d, t], vol20.at[d, t], "sell", px) / 1e4
                 cash += n * px - fee
+                if state_out is not None:
+                    fills.append({"date": str(d.date()), "side": "sell", "ticker": t, "shares": n, "price": px, "fee": fee, "reason": "hard stop"})
                 sl.filled({"action": "sell", "ticker": t}, px, n, d)
                 tr = open_trades.pop(t)
                 tr.update({"exitDate": str(d.date()), "exit": px, "exitReason": "hard_stop" + ("_gap" if o[t] < stop else ""),
@@ -255,6 +261,8 @@ def simulate(panel, vixf, params=None, start=None, end=None, equity0=10_000.0, e
                     assigned = tr["fees"] * n / shares[t]
                     pnl = n * (px - tr["entry"]) - assigned - fee
                     cash += n * px - fee
+                    if state_out is not None:
+                        fills.append({"date": str(d.date()), "side": "sell", "ticker": t, "shares": n, "price": px, "fee": fee, "reason": "profit take"})
                     profit_cash += max(0.0, pnl) / 2
                     shares[t] -= n
                     sl.pos[t]["shares"] = shares[t]
@@ -273,7 +281,8 @@ def simulate(panel, vixf, params=None, start=None, end=None, equity0=10_000.0, e
         trades.append(tr)
     if state_out is not None:
         state_out.update({"sleeve": sl.state(), "cash": cash, "shares": dict(shares), "pending": pending,
-                          "hardStops": {t: sl.hard_stop(t) for t in shares}, "profitCash": profit_cash})
+                          "hardStops": {t: sl.hard_stop(t) for t in shares}, "profitCash": profit_cash, "fills": fills,
+                          "marks": {t: float(panel.close.at[dates[-1], t]) for t in shares}})
     return pd.Series(rets, index=dates), pd.Series(eqs, index=dates), trades
 
 

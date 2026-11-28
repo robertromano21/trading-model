@@ -217,6 +217,14 @@ def data_fingerprint():
     return stable_hash(parts)
 
 
+def report_provenance(fingerprint):
+    from report_provenance import provenance
+    return provenance(("swarm.py", "market_data.py", "portfolio_sim.py", "paper_cash.py", "costs.py", "risk.py",
+                       "strategies/tsmom.py", "strategies/base.py", "strategies/combined.py", "strategies/meanrev.py",
+                       "strategies/growth_meanrev.py", "forward_observation.py"),
+                      fingerprint, "Stock price SQLite and WAL file size/mtime cache identity")
+
+
 def load_panel_cached(refresh=False):
     """load_panel() takes ~100 s; the swarm and its workers share one pickled copy keyed by the database stat."""
     from market_data import load_panel
@@ -429,7 +437,7 @@ def _sparse(frame):
     return frame[keep]
 
 
-def forward_book(result, panel):
+def forward_book(result, panel, initial_equity=INITIAL_EQUITY):
     """Export one reconciled snapshot from the same simulation as its fills."""
     if len(result.equity) < 2:
         return None
@@ -448,9 +456,9 @@ def forward_book(result, panel):
     market_value = sum(position["marketValue"] for position in positions.values())
     if not math.isclose(cash + market_value, equity, abs_tol=0.005):
         raise ValueError("forward equity does not reconcile to cash plus marked positions")
-    if not fills and not cash_events and (positions or abs(equity - INITIAL_EQUITY) >= 0.005):
+    if not fills and not cash_events and (positions or abs(equity - initial_equity) >= 0.005):
         raise ValueError("forward equity changed without a recorded fill or cash event")
-    return {"initialEquity": INITIAL_EQUITY, "asOf": str(end.date()), "cash": cash, "equity": equity,
+    return {"initialEquity": initial_equity, "asOf": str(end.date()), "cash": cash, "equity": equity,
             "positions": positions, "fills": fills, "cashEvents": cash_events,
             "history": [{"date": str(day.date()), "equity": float(value)} for day, value in result.equity.items()]}
 
@@ -1011,6 +1019,7 @@ def run(n=DEFAULT_N, seed=DEFAULT_SEED, workers=None, redesign=False, with_orb=T
                           "orbSeconds": round(t_orb, 1), "totalSeconds": round(time.time() - started, 1),
                           "workers": workers, "perAccountSeconds": _quantiles(np.array([r.get("seconds", 0) for r in swing_list]))}}
     warnings = list(getattr(panel, "warnings", None) or [])
+    status["provenance"] = report_provenance(fingerprint)
     if warnings:
         status["dataWarnings"] = warnings
         status["usedLongHistory"] = bool(getattr(panel, "used_long_history", False))
@@ -1279,6 +1288,7 @@ def forward(workers=None):
     fingerprint = data_fingerprint()
     # forwardExtras: variants added after the design was frozen (e.g. growth-adjusted mean reversion); they do not
     # change the design hash or the holdout study, they only collect live shadow records.
+    status["provenance"] = report_provenance(fingerprint)
     forward_accounts = design["accounts"] + list(design.get("forwardExtras", []))
     labels = {a["id"]: a.get("label") for a in forward_accounts}
     tasks = [{"account": a, "start": design["dataEnd"], "paperPolicy": True,
@@ -1346,6 +1356,13 @@ def forward(workers=None):
         log(f"regime allocation forward shadows failed: {type(error).__name__}: {error}")
         status["regimeAllocation"] = {"status": "error", "error": f"{type(error).__name__}: {error}"}
     write_json(FORWARD_DIR / "forward_status.json", status)
+    from forward_observation import record_marks
+    configs = {a["id"]: a["swing"] for a in forward_accounts}
+    record_marks(SWARM_DIR.parent / "forward-observation", "stocks", status["provenance"], {
+        row["id"]: ({"design": design["designHash"], "swing": configs[row["id"]], "execution": "next open with paper cash policy"},
+                    row["book"]["asOf"], row["book"]["equity"], fingerprint)
+        for row in table if row.get("book")
+    })
     if STATUS_PATH.exists():
         doc = json.loads(STATUS_PATH.read_text())
         doc["forward"] = _forward_summary()

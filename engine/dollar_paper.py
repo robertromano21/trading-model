@@ -116,7 +116,13 @@ def backtest(scores, opening, close, profile):
 def new_account(day):
     return {"last": day, "cash": INITIAL, "ticker": "", "shares": 0, "equity": INITIAL, "basis": 0.0,
             "profitCash": 0.0, "taken": False, "heldBars": 0, "expired": "", "pending": "",
-            "history": [{"date": day, "equity": INITIAL}], "fills": []}
+            "history": [{"date": day, "equity": INITIAL}], "fills": [], "cashEvents": []}
+
+
+def book_distribution(state, ticker, stamp, amount):
+    state["cash"] += amount
+    if amount:
+        state.setdefault("cashEvents", []).append({"ticker": ticker, "date": stamp, "reason": "ETF distribution", "notional": amount})
 
 
 def execute(state, desired, prices, stamp, profile, max_bars, *, final=False, cost=COST, stop=None, entry_reason="Forecast cleared costs", tick=True):
@@ -175,8 +181,9 @@ def advance(state, scores, opening, close, profile, now_date=None):
         if now_date is not None and day >= now_date:
             break
         execute(state, state["pending"], opening.loc[date], day, profile, MAX_SESSIONS)
-        equity = state["cash"] + (state["shares"] * float(prices[state["ticker"]]) if state["ticker"] else 0)
-        state.update(last=day, equity=equity, pending=desired.at[date])
+        mark = float(prices[state["ticker"]]) if state["ticker"] else None
+        equity = state["cash"] + (state["shares"] * mark if mark is not None else 0)
+        state.update(last=day, equity=equity, pending=desired.at[date], markPrice=mark)
         state["history"].append({"date": day, "equity": equity})
     return state
 
@@ -192,21 +199,22 @@ def advance_rule(state, rule, desired, opening, close, dividends, cost=COST):
         if watched:
             if symbol := state.pop("intradayDividendSymbol", ""):
                 owed = dividends.at[day, symbol] - state.pop("intradayDividendPaid", 0)
-                state["cash"] += owed * state.pop("intradayDividendShares", 0)
+                book_distribution(state, symbol, stamp, owed * state.pop("intradayDividendShares", 0))
                 if held == symbol:
                     state["dividendsPerShare"] = state.get("dividendsPerShare", 0) + owed
             for key in ("intradaySession", "intradayMinute"):
                 state.pop(key, None)
         elif held:
             payout = dividends.at[day, held]
-            state["cash"] += payout * state["shares"]
+            book_distribution(state, held, stamp, payout * state["shares"])
             state["dividendsPerShare"] = state.get("dividendsPerShare", 0) + payout
         if not watched:
             execute(state, pending.at[day], opening.loc[day], stamp, (rule.target, rule.trim), rule.hold,
                     cost=cost, stop=rule.stop, entry_reason="Strategy entry condition met")
         held = state["ticker"]
-        equity = state["cash"] + (state["shares"] * close.at[day, held] if held else 0)
-        state.update(last=stamp, equity=equity, pending=desired.at[day])
+        mark = float(close.at[day, held]) if held else None
+        equity = state["cash"] + (state["shares"] * mark if mark is not None else 0)
+        state.update(last=stamp, equity=equity, pending=desired.at[day], markPrice=mark)
         state["history"].append({"date": stamp, "equity": equity})
     return state
 
@@ -257,6 +265,7 @@ def currency_research(panel):
 
 
 def run(book=BOOK):
+    from report_provenance import frame_version, provenance
     panel = load_panel(start="2012-01-01", tickers=TICKERS + EXTRA_TICKERS, min_avg_dollar_volume=0, min_avg_price=0)
     close = quotes(panel)
     opening = panel.open.reindex(close.index)[TICKERS]
@@ -289,6 +298,9 @@ def run(book=BOOK):
             actual=(proxy.DXY.shift(-HORIZON - 1) / proxy.DXY.shift(-1) - 1)))
     report = {"asOf": last, "comparisons": [c for c in comparisons if c], "accounts": []}
     candidates, study_rows = currency_research(panel)
+    report["provenance"] = provenance(("dollar_paper.py", "dollar_rules.py", "paper_cash.py", "market_data.py"),
+                                      frame_version({"open": panel.open, "close": panel.close, "dividends": panel.dividends}),
+                                      "Hash of indexed opening, closing and dividend inputs for the ETF strategies")
     chart_rows.extend(study_rows)
     book.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(book / "book.sqlite3", timeout=30)) as db, db:

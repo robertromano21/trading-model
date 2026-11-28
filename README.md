@@ -60,13 +60,31 @@ math tools); the server re-validates the action and its arguments and asks a cla
 ## Tests
 
 ```powershell
-cd server; $env:TRADING_CRYPTO_SNAPSHOT='off'; node --test (Get-ChildItem -Recurse -Include *.test.mjs,*.test.js -File | ? FullName -notmatch 'node_modules' | % FullName); cd ..
-cd engine; $env:PYTHONPATH=(Get-Location).Path; ..\.venv\Scripts\python.exe -m unittest discover -p "test_*.py"; cd ..
+.\test-baseline.ps1
 ```
+
+The runner writes both suite logs and a machine-readable summary under `logs/test-baseline-*`. The summary records the Git revision, hashes of changed files, runtime versions, test files, timings, and exit codes. See [Verification baseline](RESEARCH-VERIFICATION.md) for the recorded run and cash-policy comparison.
+
+## Research to paper trading
+
+1. Explore research and read the evidence manifest for its sample dates, costs, benchmarks, and available provenance.
+2. Open **Strategy lab** to set assumptions and save a pre-holdout backtest. Placement uses published runs with matching dates, starting capital, input version, and execution.
+3. Publish a design to paper trading. Open it from the leaderboard to review positions, fills, and the separate forward results.
+4. Open **Combined forward risk** for closing equity, drawdown, marked exposure, loss overlap, and registered observations.
+5. For an optional real order, use the manual live ticket and review its preview before confirming.
+
+Evidence JSON is available on strategy pages, saved Strategy lab runs, and the linked research panels. Older reports can have unrecorded inputs or code versions. To reproduce a run, retain the exact code, parameters, runtime and dependency versions, and a private copy of the corresponding market inputs. For SQLite sources in use, take an online backup that includes committed WAL transactions. Keep the copy and generated publications outside Git. A file-stat identity records the source observed by the stock cache. A panel fingerprint identifies the processed values supplied to a run.
+
+### Frozen forward observations
+
+```powershell
+node server/register-forward.mjs stocks/1 intraday/224 intraday/227
+```
+
+Registration saves the selected account configuration and execution code hashes under `Massive/Research/forward-observation/` or the equivalent configured data folder. Scheduled publishers record matching closes strictly after the UTC registration date. Repeating the command for an existing version keeps the original timestamp. A changed configuration or implementation needs a new registration. Prior versions retain their recorded marks. Observations start from the existing paper account at its first eligible close, including any positions it already held.
 
 ## Safety
 
-- The Schwab client is market data only. The only order path is the manual live ticket (preview, then typed Confirm). It is
-  off unless the dashboard is started with `LIVE_TRADING_ALLOWED=1` and you enable it in the panel.
+- Automated Schwab workflows read market data. The manual live ticket can submit real orders after preview and typed confirmation. Enable it by starting the dashboard with `LIVE_TRADING_ALLOWED=1` and turning on the live switch in the panel.
 - The research uses a sealed holdout window. Every look at it is logged in `Massive/Research/swarm/holdout_ledger.json`.
 - This is research software, not investment advice.

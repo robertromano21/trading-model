@@ -280,6 +280,7 @@ def leaderboard(events):
 
 
 def run(directory=PAPER_DIR, now=None, load=candles, load_dollar=dollar_candles, load_hourly=hourly_candles):
+    from report_provenance import frame_version, provenance
     now = time.time() if now is None else now
     latest = int((now - 60) // INTERVAL) * INTERVAL - INTERVAL
     feeds = {}
@@ -321,6 +322,11 @@ def run(directory=PAPER_DIR, now=None, load=candles, load_dollar=dollar_candles,
                                              for hours, direction in {(rule.hours, rule.direction) for _, rule in rules}}
             except (RuntimeError, OSError, ValueError, TypeError) as error:
                 hourly_errors[symbol] = str(error)
+    inputs = {f"15m:{symbol}": pd.DataFrame.from_dict(bars, orient="index").sort_index() for symbol, (bars, _) in feeds.items()}
+    inputs.update({f"1h:{symbol}": frame for symbol, frame in hourly_frames.items()})
+    inputs["UUP"] = pd.Series(dollar_bars, dtype=float).sort_index()
+    publication = provenance(("crypto_intraday.py", "crypto_signals.py", "paper_cash.py", "forward_observation.py"), frame_version(inputs),
+                             "Hash of this update's loaded candles. Earlier inputs remain in prior decisions.")
     accounts, n_new, n_fills = [], 0, 0
     with closing(sqlite3.connect(database, timeout=30)) as db, db:
         db.execute("BEGIN IMMEDIATE")
@@ -354,6 +360,9 @@ def run(directory=PAPER_DIR, now=None, load=candles, load_dollar=dollar_candles,
                 bars, error = feeds[symbol]
                 decisions, message = advance(state, bars, latest, strategy, dollar_bars) if not error else ([], error)
             if decisions:
+                for _, decision in decisions:
+                    decision["implementationSha256"] = publication["implementationSha256"]
+                    decision["dataVersion"] = publication["dataVersion"]
                 db.executemany("INSERT INTO decisions VALUES (?, ?, ?)",
                                [(account, stamp, json.dumps(decision)) for stamp, decision in decisions])
                 db.execute("INSERT OR REPLACE INTO accounts VALUES (?, ?)", (account, json.dumps(state)))
@@ -381,7 +390,8 @@ def run(directory=PAPER_DIR, now=None, load=candles, load_dollar=dollar_candles,
         status = {"status": "waiting" if all(a["message"] for a in accounts) else
                   "partial" if any(a["message"] for a in accounts) else "tracking",
                   "updatedAt": iso(now), "intervalMinutes": INTERVAL // 60, "initialEquity": INITIAL,
-                  "fees": {"perSide": FEE, "slippage": SLIP}, "accounts": accounts,
+                  "fees": {"perSide": FEE, "slippage": SLIP, "annualShortCarry": hourly.SHORT_CARRY}, "accounts": accounts,
+                  "provenance": publication,
                   "recentFills": [{"account": i, "symbol": (ACCOUNTS | candidates)[i][0], **json.loads(payload)["fill"]}
                                   for i, payload in recent if i in ACCOUNTS or i in candidates],
                   "dollar": {"symbol": "UUP", "lastBar": iso(max(dollar_bars) + 60) if dollar_bars else None,
@@ -406,6 +416,27 @@ def run(directory=PAPER_DIR, now=None, load=candles, load_dollar=dollar_candles,
                          for i, events in replay.items()},
         })
         write_json(path, status)
+    # A retry can recover a journaled close. The provenance was stamped when the decision was booked.
+    observation = directory.parent.parent / "forward-observation"
+    if observation.is_dir():
+        from forward_observation import record_marks
+        samples = {}
+        with closing(sqlite3.connect(database, timeout=30)) as db:
+            for a in accounts:
+                row = db.execute("""SELECT payload FROM decisions WHERE account=? AND candle BETWEEN ? AND ?
+                                 AND (candle % 86400) IN (85500, 82800)
+                                 AND unixepoch(json_extract(payload, '$.at')) % 86400 = 0
+                                 ORDER BY candle DESC LIMIT 1""", (a["id"], latest - 86400, latest)).fetchone()
+                if not row:
+                    continue
+                decision = json.loads(row[0])
+                if decision.get("implementationSha256") != publication["implementationSha256"]:
+                    continue
+                day = iso(int(datetime.fromisoformat(decision["at"]).timestamp()) - 1)[:10]
+                config = {"coin": a["symbol"], "strategy": a["strategy"], "barMinutes": a.get("intervalMinutes", INTERVAL // 60),
+                          "costs": {"fee": FEE, "slippage": SLIP}, "parameters": a.get("parameters", {})}
+                samples[a["id"]] = (config, day, decision["equity"], decision.get("dataVersion"))
+        record_marks(observation, "intraday", publication, samples)
     return {**status, "message": f"Crypto intraday: {n_new} new decision(s), {n_fills} paper fill(s)."}
 
 

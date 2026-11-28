@@ -1,0 +1,59 @@
+# Research and paper-trading verification
+
+## Reproduce the verification
+
+```powershell
+.\test-baseline.ps1
+```
+
+Use the project virtual environment and the Node version recorded in the baseline summary. The runner records the test files, runtime versions, Git revision, changed-file hashes, timings, and exit codes under `logs/test-baseline-*`. Tests exercise deterministic fixtures and local integrations. Market-data licenses and account state stay with the local installation.
+
+### Recorded baseline
+
+The November 28, 2026 run started at 11:08 a.m. Eastern on checkout `db2b5f3f3f4229e6cd3c103ec8e6c568edfde4d4` with the research-verification changes applied. The exact changed-file hashes and raw logs are in `logs/baseline-complete/`.
+
+| Suite | Runtime | Passed | Failed | Suite time |
+| --- | --- | ---: | ---: | ---: |
+| Server | Node v24.12.0 | 173 | 0 | 8.5 s |
+| Engine | Python 3.14.10 | 395 | 0 | 137.6 s |
+
+Seven isolated HTTP checks also exercised the leaderboard and strategy page, model evidence JSON, published research evidence, combined-risk endpoint, and drawdown CSV. The full engine suite emitted pandas warnings and a missing-token notice during its fixtures.
+
+The initial engine run found a headline freshness test whose expected result expired with the wall clock. The fixture now pins its clock. The server's API classification test also found dashboard routes missing from the route registry. The classification now covers the dashboard flows and keeps manual publication outside the analyst's direct action list.
+
+## Cash reserve and profit trims
+
+This retrospective replay used the stock time-series momentum baseline on IWM, QQQ, SPY, and TLT. Each run started with $10,000 and used the same 980 sessions from January 3, 2023 through November 27, 2026. It used whole shares, next-open rebalances, simulated intraday limit trims, and the modeled stock cost schedule. Taxes were disabled. Execution costs shown below are included in the returns.
+
+| Policy | Net return | Max drawdown | Average gross exposure | Execution costs | Fills |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 26.44% | −8.64% | 62.33% | $41.69 | 292 |
+| 25% entry reserve | 25.46% | −8.41% | 59.28% | $40.99 | 315 |
+| Profit trims | 14.41% | −4.37% | 24.35% | $18.54 | 114 |
+| Both | 14.94% | −4.35% | 24.13% | $18.33 | 116 |
+
+The reserve alone reduced return by 0.98 percentage points. The trim policy reduced it by 12.03 points and substantially lowered average exposure. Both controls together reduced return by 11.50 points and reduced the depth of the maximum drawdown by 4.29 points. The standalone replay measures the trade-off for one stock strategy and one period.
+
+```powershell
+.\.venv\Scripts\python.exe engine/cash_policy_study.py --start 2023-01-03 --end 2026-11-27 --output logs/cash-policy-study.json
+```
+
+Panel fingerprint `632093b0594e5aa35accbe12fa493215308d4507abc345924fc9bbbdc3972cbe`. Implementation fingerprint `44a4e635dd8e2ce74100dd04e58f6d000015cb2c7b76986abc0e95f4212162a4`. The JSON records individual file hashes, the short list of inputs, and the arithmetic for each policy effect. Matching these results requires the same private input snapshot.
+
+## Forward observation
+
+The initial local registrations were recorded November 28, 2026 at 11:07 a.m. Eastern.
+
+| Account | Strategy | Version |
+| --- | --- | --- |
+| Stock shadow #1 | 50/100-day trend baseline | `8dcd9b17752d` |
+| Intraday #224 | BTC moving-average momentum | `b7f8175a5c79` |
+| Intraday #227 | ETH price breakout | `4cbb62d5fcca` |
+
+The next closed sessions will establish their first marks. A return requires two subsequent marks on the registered version. Registration records configuration and scoped source hashes and keeps one immutable published mark per close. Positions and balances come from each existing simulated account.
+
+## Reading combined risk
+
+The view includes accounts with a reconciled ledger and dated closing equity. Some legacy publications contain recent fills or position snapshots only. The coverage counts show how many books qualified in each family. Drawdown aggregates the recorded paper capital by closing clock and uses shared dates across a fixed set of accounts. Loss overlap pairs returns on shared date intervals of up to four calendar days. Cross-market returns use each market's own closing time. Exposure uses signed instrument market values at a common mark and can differ from the economic exposure of leveraged or inverse instruments.
+
+The local check found one common stock close and two common crypto closes. Those observations are too few for a return-correlation estimate.

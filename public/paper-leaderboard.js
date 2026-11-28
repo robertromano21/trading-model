@@ -63,7 +63,7 @@ function show() {
     }
   }
   list.replaceChildren(table);
-  note.textContent = `${shown.length} of ${models.length} models. Daily returns show the latest recorded close for each account.`;
+  note.textContent = `${shown.length} of ${models.length} models. Daily returns use each account's last close. Backtest periods and costs vary. Open a strategy for its evidence.`;
   if (!shown.length) list.append(el("p", "No paper models match this view."));
 }
 

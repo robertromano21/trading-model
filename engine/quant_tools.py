@@ -927,6 +927,7 @@ def op_backtest(args):
     panel, universe = _panel_for_family(family, args)
     if args.get("wizard"):
         from costs import CostModel
+        from report_provenance import frame_version, provenance
         equity = _num(args, "initial_equity", 10000, 1000, 1e6)
         allocations = args.get("allocations") or None
         selection = _tickers(args, required=False, maximum=600)
@@ -952,7 +953,8 @@ def op_backtest(args):
         if allocations:
             weights = weights.gt(0).mul(pd.Series(allocations).reindex(weights.columns).fillna(0), axis=1)
         result = simulate(panel, weights, strategy.stops(panel), sleeve_of=getattr(strategy, "sleeve_of", None), start=seed_date,
-                                     initial_equity=equity, whole_shares=True, cost_model=CostModel.for_broker("schwab"))
+                                     initial_equity=equity, whole_shares=True, cost_model=CostModel.for_broker("schwab"),
+                                     record_cash_events=bool(args.get("forward_start")))
         benchmark = None
         if "SPY" in panel.close.columns and not args.get("forward_start"):
             benchmark = summarize(simulate(panel, R.benchmark_weights(panel, "spy"), start=seed_date, initial_equity=equity), eval_start)["performance"]
@@ -961,6 +963,17 @@ def op_backtest(args):
                    "lastDate": str(panel.dates[-1].date()), "equity": float(result.equity.iloc[-1]),
                    "positions": [{"ticker": t, "shares": q, "last": float(panel.close[t].dropna().iloc[-1])} for t, q in result.final_positions.items()]}
         details["fills"] = _records(result.decisions[result.decisions.status == "filled"].dropna(subset=["fill_date"]), 60)
+        fields = {name: getattr(panel, name) for name in ("open", "close", "high", "low", "volume", "dividends", "masked_returns")
+                  if getattr(panel, name, None) is not None}
+        details["provenance"] = provenance(("quant_tools.py", "research.py", "portfolio_sim.py", "costs.py", "market_data.py",
+                                            "strategies/tsmom.py", "strategies/meanrev.py", "strategies/combined.py"),
+                                           frame_version(fields), "Indexed values in the tested stock price panel")
+        details["costModel"] = "Schwab stock model with spread, impact, SEC and FINRA TAF"
+        details["execution"] = "next open"
+        details["annualTurnover"] = float(result.turnover.loc[eval_start:].mean() * 252)
+        if args.get("forward_start"):
+            from swarm import forward_book
+            details["book"] = forward_book(result, panel, float(equity))
         return details
     if len(panel.dates) <= R.WARMUP + 20:
         raise ToolError("NO_DATA", f"need more than {R.WARMUP + 20} sessions (warm-up {R.WARMUP})")
@@ -1368,7 +1381,10 @@ def run(request):
             warnings.simplefilter("ignore")
             with np.errstate(all="ignore"):
                 result = OPS[op](args)
-        return {"ok": True, "op": op, "result": result if op == "calculate" else clean(result),
+        output = result if op == "calculate" else clean(result)
+        if op == "backtest" and result.get("book") is not None:
+            output["book"] = result["book"]
+        return {"ok": True, "op": op, "result": output,
                 "seconds": round(time.time() - started, 2)}
     except ToolError as error:
         return {"ok": False, "op": op, "error": {"code": error.code, "message": str(error)}}

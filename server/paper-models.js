@@ -1,6 +1,10 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { reconcilePaperBook } from "./paper-accounting.js";
+import { buildEvidenceManifest } from "./paper-evidence.js";
+import { buildForwardRisk } from "./paper-risk.js";
+import { observedStrategies } from "./forward-observation.js";
 
 const pct = (n) => `${+(100 * n).toFixed(2)}%`;
 const array = (values) => Array.isArray(values) ? values : [];
@@ -79,7 +83,7 @@ function cryptoRules(a) {
   return [...rules, detail].filter(Boolean);
 }
 
-const period = (label, row) => row ? [{ label, start: row.start, end: row.end, sessions: row.sessions ?? row.days ?? row.hours,
+const period = (label, row, phase) => row ? [{ label, phase, start: row.start, end: row.end, sessions: row.sessions ?? row.days ?? row.hours,
   sharpe: row.sharpe, return: row.totalReturn, maxDrawdown: row.maxDrawdown, afterTaxSharpe: row.afterTaxSharpe, fills: row.fills }] : [];
 
 function replayStats(rows, initial) {
@@ -123,28 +127,15 @@ function verifiedBook(book) {
   const { initialEquity, equity, cash, positions, fills, cashEvents, history } = book ?? {};
   if (!(initialEquity > 0) || !Number.isFinite(equity) || !Number.isFinite(cash) || !positions ||
       !Array.isArray(fills) || !Array.isArray(cashEvents) || !Array.isArray(history) || history.length < 2) return null;
-  const quantities = new Map();
-  let recordedCash = initialEquity;
-  for (const { ticker, shares, fill_price: price } of fills) {
-    if (!ticker || !Number.isFinite(shares) || !Number.isFinite(price)) return null;
-    quantities.set(ticker, (quantities.get(ticker) ?? 0) + shares);
-    recordedCash -= shares * price;
-  }
-  for (const { reason, notional } of cashEvents) {
-    if (!Number.isFinite(notional)) return null;
-    recordedCash += reason === "tax_payment" ? -notional : notional;
-  }
-  if (Math.abs(recordedCash - cash) >= .005 || [...quantities].some(([ticker, shares]) => Math.abs(shares - (positions[ticker]?.shares ?? 0)) > 1e-8)) return null;
-  const marks = Object.values(positions);
-  if (Object.entries(positions).some(([ticker, row]) => !Number.isFinite(row.marketValue) || !Number.isFinite(row.shares) ||
-      !Number.isFinite(row.last) || Math.abs((quantities.get(ticker) ?? 0) - row.shares) > 1e-8 ||
-      Math.abs(row.marketValue - row.shares * row.last) >= .005)) return null;
   const equityPath = history.at(-1);
-  const markedValue = marks.reduce((sum, position) => sum + position.marketValue, 0);
   if (equityPath?.date !== book.asOf || !Number.isFinite(equityPath?.equity) || !Number.isFinite(history[0]?.equity) || Math.abs(equityPath.equity - equity) >= .005 ||
-      Math.abs(cash + markedValue - equity) >= .005 || Math.abs(history[0].equity - initialEquity) >= .005 ||
-      (!fills.length && !cashEvents.length && (marks.length || Math.abs(equity - initialEquity) >= .005))) return null;
-  return { ...book, markedValue };
+      Math.abs(history[0].equity - initialEquity) >= .005 ||
+      (!fills.length && !cashEvents.length && (Object.keys(positions).length || Math.abs(equity - initialEquity) >= .005))) return null;
+  const reconciliation = reconcilePaperBook({ initialEquity, equity, cash, positions,
+    fills: fills.map((fill) => ({ ticker: fill.ticker, quantity: fill.shares, effectivePrice: fill.fill_price,
+      executionCost: Number.isFinite(fill.cost_bps) && Number.isFinite(fill.notional) ? Math.abs(fill.notional) * fill.cost_bps / 10000 : null })),
+    cashEvents: cashEvents.map(({ reason, notional }) => Number.isFinite(notional) && reason === "tax_payment" ? -notional : notional) });
+  return reconciliation && { ...book, ...reconciliation };
 }
 
 function withTradingEvidence(model) {
@@ -155,6 +146,68 @@ function withTradingEvidence(model) {
     accountingNotice: "Forward equity is unavailable until the trade or cash activity that changed it is published.",
     periods: array(model.periods).filter((period) => !period.label.startsWith("Forward")),
     downloads: array(model.downloads).filter(({ key }) => !key.includes("forward") && !["active-equity", "options-equity", "intraday-equity"].includes(key)) };
+}
+
+function renderRecordedBook({ initialEquity, equity, cash, asOf, positions, trades, cashEvents, source }) {
+  if (!Array.isArray(trades) || !Array.isArray(cashEvents)) return null;
+  const audit = reconcilePaperBook({ initialEquity, equity, cash, positions,
+    fills: trades.map(({ ticker, shares, fill_price, executionCost }) => ({ ticker, quantity: shares, effectivePrice: fill_price, executionCost })),
+    cashEvents: cashEvents.map(({ notional, reason }) => reason === "tax_payment" && Number.isFinite(notional) ? -notional : notional) });
+  return audit && { positions: Object.entries(positions).map(([ticker, mark]) => ({ ticker, ...mark })),
+    trades: trades.slice().reverse(), cashEvents,
+    accounting: { ...audit, initialEquity, cash, equity, change: equity - initialEquity, asOf, source } };
+}
+
+function effectiveTrades(fills) {
+  return array(fills).map(({ side, ticker, date, shares, price, fee, reason }) => {
+    const quantity = side === "buy" ? shares : side === "sell" ? -shares : null;
+    return { ticker, fill_date: date, action: side, shares: quantity, venue_price: price, fee, reason,
+      fill_price: Number.isFinite(price) && Number.isFinite(fee) && quantity ? price + fee / quantity : null, executionCost: fee };
+  });
+}
+
+function scheduledLedgers(file, swing, day) {
+  if (!existsSync(file)) return {};
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    db.exec("PRAGMA busy_timeout = 1500");
+    const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(({ name }) => name));
+    let swingBook, dayBook, dayHistory;
+    if (swing?.lastProcessed && tables.has("fills") && tables.has("decision_log")) {
+      const trades = db.prepare(`SELECT ticker, shares, fill_date, effective_price AS fill_price, price AS venue_price,
+        CASE WHEN shares > 0 THEN 'buy' ELSE 'sell' END AS action, abs(notional) * cost_bps / 10000 AS executionCost
+        FROM fills WHERE account=? AND fill_date<=? ORDER BY fill_id`).all(swing.account, swing.lastProcessed);
+      const cashEvents = db.prepare(`SELECT ticker, fill_date AS date, reason, notional FROM decision_log
+        WHERE account=? AND fill_date<=? AND status='booked' ORDER BY rowid`).all(swing.account, swing.lastProcessed);
+      const positions = Object.fromEntries(array(swing.positions).map((row) => [row.ticker, {
+        ...row, last: row.last_price, marketValue: row.last_price * row.shares,
+      }]));
+      swingBook = renderRecordedBook({ positions, trades, cashEvents, source: "Scheduled stock paper SQLite ledger",
+        initialEquity: swing.initialEquity, cash: swing.cash, equity: swing.equityHistory?.at(-1)?.equity, asOf: swing.lastProcessed });
+    }
+    if (day?.lastSession && tables.has("dt_trades") && tables.has("dt_daily")) {
+      const roundTrips = db.prepare(`SELECT * FROM dt_trades WHERE account=? AND session_date<=? ORDER BY session_date,entry_minute`)
+        .all(day.account, day.lastSession);
+      const trades = roundTrips.flatMap((row) => {
+        const stamp = (minute) => `${row.session_date} ${String(Math.floor(minute / 60)).padStart(2, "0")}:${String(minute % 60).padStart(2, "0")} ET`;
+        const quantity = row.direction * row.shares;
+        return [
+          { ticker: row.symbol, action: quantity > 0 ? "buy" : "short", shares: quantity, fill_date: stamp(row.entry_minute),
+            fill_price: row.entry_price, reason: "Opening range", executionCost: 0 },
+          { ticker: row.symbol, action: quantity > 0 ? "sell" : "cover", shares: -quantity, fill_date: stamp(row.exit_minute),
+            fill_price: row.exit_price - row.fees / quantity, reason: row.reason, executionCost: row.cost },
+        ];
+      }).sort((a, b) => a.fill_date.localeCompare(b.fill_date));
+      dayBook = renderRecordedBook({ positions: {}, trades, cashEvents: [], source: "Stock day-trade SQLite round trips",
+        initialEquity: day.initialEquity, cash: day.equity, equity: day.equity, asOf: day.lastSession });
+      if (dayBook) {
+        dayBook.roundTrips = roundTrips.reverse();
+        dayHistory = db.prepare("SELECT session_date, equity FROM dt_daily WHERE account=? AND session_date<=? ORDER BY session_date")
+          .all(day.account, day.lastSession).map((row) => [row.session_date, row.equity]);
+      }
+    }
+    return { swingBook, dayBook, dayHistory };
+  } finally { db.close(); }
 }
 
 function intradayDays(path) {
@@ -212,16 +265,15 @@ function intradayBook(account, initial, fills) {
     return { ticker, fill_date: fill.at, action: fill.side, shares: quantity,
       fill_price: fill.price + fill.fee / quantity, venue_price: fill.price, fee: fill.fee, reason: fill.reason };
   });
-  const bookedCash = initial - financing - trades.reduce((sum, fill) => sum + fill.shares * fill.fill_price, 0);
-  const bookedShares = trades.reduce((sum, fill) => sum + fill.shares, 0);
-  const valid = Number.isFinite(bookedCash) && Number.isFinite(shares) &&
-    Math.abs(bookedCash - account.cash) < .005 && Math.abs(bookedShares - shares) <= 1e-8 &&
-    Math.abs(account.cash + marketValue - account.equity) < .005;
   const positions = shares ? [{ ticker, side: shares < 0 ? "Short" : "Long", shares, last: mark,
     basis: account.basis, marketValue }] : [];
   const asOf = account.markAt ?? account.decision?.at;
-  const accounting = valid ? { initialEquity: initial, cash: account.cash, markedValue: marketValue, equity: account.equity,
-    change: account.equity - initial, fillCount: trades.length, asOf, source: "Recorded crypto paper ledger" } : null;
+  const audit = Number.isFinite(shares) && reconcilePaperBook({ initialEquity: initial, cash: account.cash, equity: account.equity,
+    positions: shares ? { [ticker]: positions[0] } : {},
+    fills: trades.slice().reverse().map((fill) => ({ ticker, quantity: fill.shares, effectivePrice: fill.fill_price, executionCost: fill.fee })),
+    cashEvents: [-financing] });
+  const accounting = audit ? { ...audit, initialEquity: initial, cash: account.cash, equity: account.equity, financing,
+    change: account.equity - initial, asOf, source: "Recorded crypto paper ledger" } : null;
   return { trades, positions, accounting, cashEvents: financing > 0 ? [{ reason: "Estimated short financing to date", date: asOf, notional: -financing }] : [] };
 }
 
@@ -240,6 +292,7 @@ export function createPaperModels(dataDir) {
   const swarm = join(root, "swarm"), crypto = join(root, "crypto"), paper = join(crypto, "paper");
   const catalog = () => {
     const status = read(join(swarm, "swarm_status.json")) ?? {};
+    const holdoutEntries = read(join(swarm, "holdout_ledger.json"))?.entries;
     const design = read(join(swarm, "design.json"));
     const forward = read(join(swarm, "forward", "forward_status.json"));
     const fw = !forward?.designHash || forward.designHash === status.designHash ? forward : null;
@@ -274,7 +327,8 @@ export function createPaperModels(dataDir) {
         asOf: book?.asOf ?? a.holdout?.end ?? status.design?.dataEnd,
         cash: book?.cash, positions, trades, cashEvents: book?.cashEvents, forwardEquityHistory: history,
         accounting: book ? { initialEquity: book.initialEquity, cash: book.cash, markedValue: book.markedValue, equity: book.equity,
-          change: book.equity - book.initialEquity, fillCount: book.fills.length, asOf: book.asOf,
+          change: book.equity - book.initialEquity, fillCount: book.fillCount, asOf: book.asOf, realized: book.realized,
+          unrealized: book.unrealized, cashAdjustments: book.cashAdjustments, recordedExecutionCosts: book.recordedExecutionCosts, basisMethod: book.basisMethod,
           source: book.source ?? "Recorded forward simulation" } : null,
         accountingNotice: !book && forwardRow ? "Forward equity is unavailable until it can be tied to the positions and the fill record." : null,
         periods: [...period("Stock selection sample", a.pre), ...period("Stock walk-forward", a.wfOos), ...period("Stock holdout", a.holdout),
@@ -291,27 +345,56 @@ export function createPaperModels(dataDir) {
           ...(book ? [{ key: "stock-forward", label: "Reconciled forward equity history" }] : []),
         ],
         holdoutDates: { stock: status.design?.holdoutStart, orb: status.orbWindow?.orbHoldoutStart },
+        evidenceMetadata: {
+          output: status.designHash ?? design?.designHash,
+          provenance: status.provenance,
+          selection: { method: status.design?.method, cutoff: a.pre?.end },
+          trials: { count: status.accounts, holdoutLooks: Array.isArray(holdoutEntries) && status.design?.holdoutStart
+            ? holdoutEntries.filter((entry) => entry.holdoutStart === status.design.holdoutStart).length : null,
+          scope: "Stock swarm ledger entries sharing this holdout start" },
+          execution: { costs: status.realism?.costs, slippage: status.realism?.costs ? "Modeled spread and market impact" : null,
+            fillTiming: status.realism?.execution },
+          input: { source: "Local stock price panel", through: status.design?.dataEnd, warnings: status.dataWarnings },
+          capital: { initial: status.initialEquity }, metrics: { annualTurnover: a.turnoverAnnual, fillCount: a.trades },
+          benchmark: status.benchmarks,
+        },
+        forwardVersion: book && book === scheduledBook ? fw?.provenance ?? null : recovery?.provenance ?? null,
+        forwardConfiguration: { design: design?.designHash ?? status.designHash, swing: a.swing, execution: "next open with paper cash policy" },
       };
     });
     const daily = read(join(paper, "crypto_paper_status.json"));
     const coinDays = dailyChanges(join(paper, "forward_equity.csv"), daily?.initialEquity ?? 10000);
-    const coinModels = array(daily?.accounts).map((a) => ({
+    const coinModels = array(daily?.accounts).map((a) => {
+      const positions = Object.fromEntries(array(a.positions).map(({ ticker, quantity, last }) => [ticker,
+        { shares: quantity, last, marketValue: quantity * last }]));
+      const book = Array.isArray(a.fills) && renderRecordedBook({ initialEquity: daily.initialEquity, cash: a.cashBalance, equity: a.equity,
+        positions, cashEvents: [], asOf: daily.dataEnd, source: "Daily crypto paper ledger",
+        trades: effectiveTrades(a.fills.map((row) => ({ ...row, shares: row.quantity }))) });
+      return ({
       family: "crypto", id: a.id, name: a.label, rules: cryptoRules(a), asOf: daily.dataEnd,
       forwardReturn: a.totalReturn, equity: a.equity, maxDrawdown: a.maxDrawdown, status: daily.status,
       backtestReturn: a.preHoldoutBacktest?.totalReturn, walkForward: a.preHoldoutBacktest?.sharpe,
       backtestLabel: "Pre-holdout", ...coinDays.get(a.id),
-      settings: { strategy: a.detail ?? a.label, coins: a.coins, fees: daily.fees },
+      settings: { strategy: a.detail ?? a.label, coins: a.coins, fees: daily.fees, ...(a.parameters && { parameters: a.parameters }) },
       periods: [...period("Pre-holdout backtest", a.preHoldoutBacktest),
         ...period("Forward paper", { ...a, start: daily.forwardStart, end: daily.dataEnd, days: daily.days })],
       facts: Object.entries(a.targetWeights ?? {}).map(([ticker, weight]) => ({ ticker, targetWeight: weight })),
       cash: a.cashBalance, positions: a.positions, trades: a.recent,
+      ...book,
       evidence: [...value("Research variant", a.researchVariant), ...value("Research benchmark", "BTC buy and hold"), ...value("Forward BTC benchmark return", daily.btcBaselineReturn)],
       downloads: [
         ...(a.researchVariant == null ? [] : [{ key: "crypto-backtest", label: "Research variant daily returns" }]),
         ...(coinDays.has(a.id) ? [{ key: "crypto-forward", label: "Forward equity history" }] : []),
       ],
       variant: a.researchVariant,
-    }));
+      evidenceMetadata: { provenance: daily.provenance, forwardStart: daily.forwardStart,
+        execution: { costs: a.id >= 220 ? null : daily.fees?.perSide, slippage: a.id >= 220 ? null : daily.fees?.slippage,
+          fillTiming: a.id >= 220 ? null : "Coinbase UTC daily close" },
+        input: { source: a.id >= 220 ? "See linked research variant" : "Coinbase daily prices", through: daily.dataEnd },
+        capital: { initial: daily.initialEquity }, metrics: { annualTurnover: a.turnoverPerYear },
+        benchmark: { label: "BTC buy and hold", forwardReturn: daily.btcBaselineReturn } },
+      });
+    });
     const fast = read(join(paper, "crypto_intraday_status.json"));
     const fastReplay = fast ? read(join(paper, "crypto_intraday_replay.json")) : null;
     const fastDb = join(paper, "crypto_intraday.sqlite3");
@@ -340,7 +423,7 @@ export function createPaperModels(dataDir) {
         settings: { coin: a.symbol, strategy: a.strategy, barMinutes: a.intervalMinutes ?? fast.intervalMinutes, ...fast.fees, ...a.parameters },
         rules: [a.rule ?? intradayRules[a.strategy] ?? a.strategy, "Signals use completed Coinbase candles. Simulated fills use the following open and include fees and slippage.",
           ...(a.positionSide === "short" ? ["This synthetic short models financing costs. Short proceeds stay in the account as collateral."] : [])],
-        periods: study ? [...windows.flatMap(([key, label]) => period(label + " replay", study.windows[key])),
+        periods: study ? [...windows.flatMap(([key, label]) => period(label + " replay", study.windows[key], study.retrospective ? "retrospective" : "validation")),
           ...period("Earlier selection sample", study.discovery)]
           : ownReplay ? period("Recent account replay", ownReplay) : period("Recent BTC/ETH strategy replay", replay && { ...replay, totalReturn: replay.return,
           start: fast.replayLeaderboard.start, end: fast.replayLeaderboard.end, days: fast.replayLeaderboard.bars }),
@@ -356,6 +439,19 @@ export function createPaperModels(dataDir) {
         cash: visible ? a.cash : undefined, accounting: book.accounting, positions: book.positions, cashEvents: book.cashEvents,
         accountingNotice: visible ? null : "The account's forward balance is awaiting a matching fill ledger.",
         trades: hasLedger ? book.trades : array(fast.recentFills).filter((fill) => Number(fill.account) === Number(a.id)),
+        evidenceMetadata: { provenance: study ? candidateStudy.provenance : fast.provenance,
+          selection: study && { cutoff: study.retrospective ? candidateStudy.retrospectiveSelectionEnd : candidateStudy.trainingEnd,
+            method: study.retrospective ? "Retrospective candidate selection" : "Earlier sample selection" },
+          trials: { count: candidateStudy?.candidateCount }, metrics: { fillCount: study?.evaluation?.fills },
+          execution: { costs: fast.fees?.perSide, slippage: fast.fees?.slippage,
+            financing: a.parameters?.direction < 0 || a.positionSide === "short" ? a.parameters?.annualShortCarry ?? fast.fees?.annualShortCarry : null,
+            fillTiming: "Next completed candle's opening print after the signal" },
+          input: { source: "Coinbase candles, plus Schwab UUP where required", through: study ? candidateStudy.asOf : a.decision?.at,
+            availability: a.message ?? fast.status }, capital: { initial: fast.initialEquity },
+          benchmark: study ? { label: `${a.symbol} buy and hold`, trailingYearReturn: candidateStudy.baselines?.[a.symbol]?.["1y"] } : null },
+        forwardVersion: fast.provenance ?? null,
+        forwardConfiguration: { coin: a.symbol, strategy: a.strategy, barMinutes: a.intervalMinutes ?? fast.intervalMinutes,
+          costs: { fee: fast.fees?.perSide, slippage: fast.fees?.slippage }, parameters: a.parameters ?? {} },
         downloads: [{ key: "crypto-decisions", label: "Forward decisions, fills and equity" },
           ...(visible ? [{ key: "intraday-equity", label: "Forward equity history" }] : []),
           ...(study ? [{ key: "crypto-candidate-replay", label: "Hourly backtest prices, equity, and fills" }] : []),
@@ -363,6 +459,7 @@ export function createPaperModels(dataDir) {
       };
     });
     const swing = read(join(root, "paper_status.json")), day = read(join(root, "daytrade_status.json"));
+    const { swingBook, dayBook, dayHistory } = scheduledLedgers(join(dataDir, "paper_trading.sqlite3"), swing, day);
     const active = [];
     if (swing?.exists) {
       const history = array(swing.equityHistory);
@@ -373,6 +470,9 @@ export function createPaperModels(dataDir) {
         settings: { ...swing.config, execution: swing.settings?.execution, maxPositions: swing.settings?.max_positions },
         rules: stockRules(swing.config), facts: array(swing.targets), recent: array(swing.recentDecisions).slice(0, 20),
         cash: swing.cash, positions: array(swing.positions), trades: array(swing.recentDecisions).filter((row) => row.status === "filled"),
+        evidenceMetadata: { provenance: swing.provenance, capital: { initial: swing.initialEquity }, forwardStart: swing.startDate,
+          execution: { fillTiming: swing.settings?.execution }, input: { source: "Local stock price panel" } },
+        ...swingBook, riskHistory: swingBook ? history.map((r) => [r.date, r.equity]) : null,
         periods: [], evidence: value("Account start", swing.startDate), downloads: [{ key: "active-equity", label: "Equity history" }],
       });
     }
@@ -380,6 +480,9 @@ export function createPaperModels(dataDir) {
       status: "Scheduled paper", equity: day.equity, forwardReturn: day.initialEquity && day.equity / day.initialEquity - 1,
       ...dailyChange(array(day.daily).map((r) => [r.session_date, r.equity]).reverse(), day.initialEquity),
       settings: day.params, rules: orbRules(day.params), positions: [], trades: array(day.trades), periods: [], evidence: value("Account start", day.startSession),
+      evidenceMetadata: { provenance: day.provenance, capital: { initial: day.initialEquity }, forwardStart: day.startSession,
+        execution: { fillTiming: "Opening-range signal, next intraday bar" }, input: { source: "Stock intraday bars" } },
+      cash: dayBook?.accounting.cash, ...dayBook, riskHistory: dayHistory,
       downloads: [{ key: "day-trades", label: "Booked trades" }, { key: "active-equity", label: "Recent daily equity" }],
     });
     const optionsDir = join(dataDir, "PaperOptions");
@@ -389,6 +492,8 @@ export function createPaperModels(dataDir) {
       if (!o) return [];
       const name = id === 0 ? "Options volatility sleeve" : "Options overlay";
       const history = array(o.equityHistory).map((r) => [r.date, r.equity]);
+      const book = o.ledger && renderRecordedBook({ ...o.ledger, trades: effectiveTrades(o.ledger.fills), cash: o.cash, equity: o.equity,
+        asOf: o.asof, source: "Volatility sleeve fill simulation" });
       return [{ family: "options", id, name, asOf: o.asof, status: "Scheduled paper", equity: o.equity,
         ...dailyChange(history, id === 0 ? optionConfig.volSleeve?.equity : o.initialEquity),
         forwardReturn: id === 0 && optionConfig.volSleeve?.equity > 0 ? o.equity / optionConfig.volSleeve.equity - 1 : o.totalReturn,
@@ -396,21 +501,36 @@ export function createPaperModels(dataDir) {
           "Tests protective options around qualifying stock signals. Position details and modeled costs are reported in the recorded trades."],
         settings: o.params ?? {}, periods: [], cash: o.cash, positions: o.positions && Object.entries(o.positions).map(([ticker, value]) =>
           typeof value === "object" && value ? { ticker, ...value } : { ticker, quantity: value }), trades: array(o.trades).slice(-25),
-        evidence: value("Overlay P&L", o.overlayPnl), downloads: history.length ? [{ key: "options-equity", label: "Daily equity history" }] : [] }];
+        evidence: value("Overlay P&L", o.overlayPnl), downloads: history.length ? [{ key: "options-equity", label: "Daily equity history" }] : [],
+        ...book, riskHistory: book ? history : null,
+        evidenceMetadata: { provenance: o.provenance, capital: { initial: id === 0 ? optionConfig.volSleeve?.equity : o.initialEquity },
+          forwardStart: history[0]?.[0], input: { source: "Local options paper publication" } } }];
     });
     const experiments = array(read(join(root, "experiments", "accounts.json"))?.accounts).map((a) => {
       const positions = Object.entries(a.positions ?? {}).map(([ticker, p]) => ({ ticker, quantity: p.qty, last: p.last, average: p.avgPrice }));
       const equity = a.cash + positions.reduce((sum, p) => sum + p.quantity * (p.last ?? p.average), 0);
       const baseline = a.baseline?.ok ? { ...a.baseline, start: a.baseline.evaluationStart } : null;
-      return { family: "experiments", id: a.id, name: a.name, asOf: a.forward?.asOf || a.createdAt, status: a.status,
+      const book = verifiedBook(a.forward?.book);
+      const recorded = book && renderRecordedBook({ ...book, trades: book.fills.map((fill) => ({ ...fill,
+        executionCost: Math.abs(fill.notional) * fill.cost_bps / 10000 })), source: "Strategy lab forward fill simulation" });
+      return { family: "experiments", id: a.id, name: a.name, asOf: a.forward?.asOf || a.createdAt, status: a.status, archived: a.status === "retired",
         equity: a.forward?.equity ?? equity, forwardReturn: a.forward?.totalReturn ?? (a.equity0 > 0 ? equity / a.equity0 - 1 : null),
         backtestReturn: baseline?.totalReturn, walkForward: baseline?.sharpe,
         backtestLabel: a.publishedRun ? "Published · pre-holdout" : "Experiment baseline", rules: a.strategy === "manual" ? ["Positions are entered by the user in the paper account."] :
           stockRules({ strategy: a.strategy, params: a.params }), settings: { strategy: a.strategy, params: a.params, tickers: a.tickers, allocations: a.allocations },
-        periods: period("Experiment baseline", baseline), cash: a.forward?.cash ?? a.cash, positions: a.forward?.positions ?? positions,
+        periods: period("Experiment baseline", baseline, a.publishedRun ? "development" : "retrospective"), cash: a.forward?.cash ?? a.cash, positions: a.forward?.positions ?? positions,
         trades: a.forward?.recent ?? array(a.orders).slice(-20),
         evidence: value("Benchmark SPY total return", baseline?.benchmarkSPY?.totalReturn),
-        downloads: baseline?.monthlyEquity ? [{ key: "wizard-equity", label: "Backtest monthly equity" }] : [],
+        ...recorded, riskHistory: recorded ? book.history.map(({ date, equity }) => [date, equity]) : null,
+        evidenceMetadata: { output: typeof a.publishedRun === "string" ? a.publishedRun : null,
+          provenance: baseline?.provenance, capital: { initial: a.equity0 }, forwardStart: a.forward?.start, trials: a.trialCounts,
+          execution: { costs: baseline?.costModel, fillTiming: baseline?.execution },
+          metrics: { annualTurnover: baseline?.annualTurnover, fillCount: baseline?.trades },
+          input: { source: baseline ? "Local stock price panel" : null, through: baseline?.end },
+          benchmark: baseline?.benchmarkSPY && { label: "SPY", ...baseline.benchmarkSPY } },
+        forwardVersion: a.forward?.provenance,
+        downloads: [...(recorded ? [{ key: "wizard-forward", label: "Forward paper equity" }] : []),
+          ...(baseline?.monthlyEquity ? [{ key: "wizard-equity", label: "Backtest monthly equity" }] : [])],
       };
     });
     const dollars = read(join(root, "dollar_paper", "status.json"));
@@ -423,6 +543,12 @@ export function createPaperModels(dataDir) {
       const a = live ? { ...row, ...live } : row;
       const session = array(intradayDollars?.accounts).find((r) => r.id === a.id);
       const replay = session?.replay ?? dollarReplay?.[a.id];
+      const aAsOf = live ? observation.session : a.last;
+      const equityHistory = array(row.history).map(({ date, equity }) => [date, equity]);
+      const positions = a.ticker && a.shares > 0 ? { [a.ticker]: { shares: a.shares, basisPerShare: a.basis,
+        last: a.markPrice ?? (a.equity - a.cash) / a.shares, marketValue: a.equity - a.cash, weight: (a.equity - a.cash) / a.equity } } : {};
+      const book = (!a.ticker || Number.isFinite(a.markPrice)) && Array.isArray(a.fills) && renderRecordedBook({ initialEquity: 10000, cash: a.cash, equity: a.equity,
+        asOf: aAsOf, trades: effectiveTrades(a.fills), positions, cashEvents: a.cashEvents ?? [], source: "Dollar ETF paper ledger" });
       if (a.description) return {
         family: "dollar", id: a.id, name: a.label, asOf: live ? observation.session : a.last, equity: a.equity, forwardReturn: a.equity / 10000 - 1,
         status: a.active ? (a.ticker ? `Paper shadow · holds ${a.ticker}` : live ? "Paper shadow · cash" : a.pending ? `Paper shadow · ${a.pending} next open` : "Paper shadow · waiting") : "Research only",
@@ -434,10 +560,13 @@ export function createPaperModels(dataDir) {
         rules: [a.description, "Close-based signals execute at the next available open. Five-minute Schwab candles check the positions, stops and profit trims during the session. The paper account has a 25% cash reserve at entry and keeps half of realized trading gains in cash."],
         periods: [...period("Development · 2016–2022", a.earlier), ...period("Validation · 2023–2024", a.validation),
           ...period("Evaluation · 2025 onward", a.backtest), ...period("Evaluation · double transaction cost", a.stressed)],
-        cash: a.cash, positions: a.ticker && a.shares > 0 ? [{ ticker: a.ticker, shares: a.shares, basisPerShare: a.basis,
-          last: (a.equity - a.cash) / a.shares, marketValue: a.equity - a.cash, weight: (a.equity - a.cash) / a.equity }] : [],
+        cash: a.cash, positions: Object.entries(positions).map(([ticker, value]) => ({ ticker, ...value })),
         facts: [{ nextTarget: a.pending || "Cash" }], trades: array(a.fills).slice(-60).reverse(),
         evidence: [...value("Evaluation entries", a.backtest?.entries), ...value("Passed double-cost and trade-count screen", a.eligible ? "Yes" : "No")],
+        evidenceMetadata: { provenance: dollars.provenance, capital: { initial: 10000 }, forwardStart: a.history?.[0]?.date,
+          hasForward: Boolean(a.active), execution: { costs: { perSide: 0.0005 }, fillTiming: "Next open for daily signals, completed five-minute candles for intraday checks" },
+          input: { source: "Dollar ETF price panel and configured predictors", through: dollars.asOf } },
+        ...book, riskHistory: book && a.active ? equityHistory : null, riskMarkAt: live ? null : aAsOf,
         downloads: [{ key: "dollar-backtest", label: "Daily returns with sample labels" }, { key: "dollar-forward", label: "Forward equity" }],
       };
       return ({
@@ -454,6 +583,9 @@ export function createPaperModels(dataDir) {
         `The daily strategy can hold for 30 sessions. Its profit rule sells ${pct(a.profitFraction ?? 0)} of the position at a ${pct(a.profitTrigger ?? 0)} gain. The five-minute session model has a 30-minute holding cap and a lower gain trigger.`,
         "UUP provides bullish dollar exposure and UDN provides bearish dollar exposure through dollar-index futures."],
       periods: [...period("Earlier walk-forward", a.earlier), ...period("Later walk-forward", a.backtest)],
+      evidenceMetadata: { provenance: dollars.provenance, capital: { initial: 10000 }, forwardStart: a.history?.[0]?.date,
+        execution: { costs: { perSide: 0.0005 }, fillTiming: "Next open for daily signals" },
+        input: { source: "Dollar ETF price panel and configured predictors", through: dollars.asOf } },
       facts: [{ held: a.ticker || "Cash", shares: a.shares, nextTarget: a.pending || "Cash", forecast: a.forecast }],
       recent: [...array(a.fills), ...array(session?.fills)].slice(-20), evidence: [
         ...value("Forecast horizon in sessions", 5), ...value("Reserved realized gains", a.profitCash),
@@ -472,6 +604,7 @@ export function createPaperModels(dataDir) {
   };
 
   function series(model, key) {
+    const full = model.seriesInputs ?? model;
     const band = (d) => (day) => !d ? "" : day < d ? "selection" : "holdout";
     if (key === "stock-backtest") return { columns: ["date", "return", "evaluation"], rows: column(join(swarm, "returns_swing.csv"), model.id, band(model.holdoutDates.stock)) };
     if (key === "orb-backtest") return { columns: ["date", "return", "evaluation"], rows: column(join(swarm, "returns_daytrade.csv"), model.id, band(model.holdoutDates.orb)) };
@@ -506,7 +639,8 @@ export function createPaperModels(dataDir) {
     if (key === "crypto-decisions") return { columns: ["time", "signal", "reason", "spread", "dollar_return", "equity", "fill_side", "fill_price", "fill_quantity", "fill_fee", "short_carry"],
       rows: decisionRows(join(paper, "crypto_intraday.sqlite3"), model.id).reverse().map((d) => [d.at, d.signal, d.reason, d.spread,
         d.dollarReturn, d.equity, d.fill?.side, d.fill?.price, d.fill?.qty, d.fill?.fee, d.financing]) };
-    if (key === "day-trades") return records(model.recent);
+    if (key === "day-trades") return records(full.roundTrips ?? model.trades);
+    if (key === "wizard-forward") return { columns: ["date", "equity"], rows: full.riskHistory };
     if (key === "wizard-equity") {
       const a = array(read(join(root, "experiments", "accounts.json"))?.accounts).find((row) => row.id === model.id);
       return { columns: ["date", "equity"], rows: Object.entries(a?.baseline?.monthlyEquity ?? {}) };
@@ -515,9 +649,9 @@ export function createPaperModels(dataDir) {
       model.id === 0 ? "vol_sleeve_paper.json" : "overlay_paper.json"))?.equityHistory).map((r) => [r.date, r.equity]) };
     if (key === "active-equity") {
       const file = read(join(root, model.id === 0 ? "paper_status.json" : "daytrade_status.json"));
-      return { columns: ["date", "equity"], rows: model.id === 0
+      return { columns: ["date", "equity"], rows: full.riskHistory ?? (model.id === 0
         ? array(file?.equityHistory).map((r) => [r.date, r.equity])
-        : array(file?.daily).map((r) => [r.session_date, r.equity]).reverse() };
+        : array(file?.daily).map((r) => [r.session_date, r.equity]).reverse()) };
     }
     if (key === "backtest-metrics") return records(model.periods);
     if (key === "strategy-inputs") return { columns: ["parameter", "value"],
@@ -550,9 +684,45 @@ export function createPaperModels(dataDir) {
       ...array(row.cashEvents).length ? [{ key: "cash-events", label: "Cash adjustments CSV" }] : [],
       ...array(row.recent).length ? [{ key: "recent-decisions", label: "Recent recorded decisions" }] : [],
       ...array(row.evidence).length ? [{ key: "research-evidence", label: "Research evidence and diagnostics" }] : []];
-    return { ...row, downloads, ...(family === "stocks" ? { benchmarks: data.benchmarks } : {}) };
+    const { evidenceMetadata, forwardVersion, forwardConfiguration, riskHistory, riskMarkAt, roundTrips, ...details } = row;
+    const evidenceManifest = buildEvidenceManifest(row, evidenceMetadata);
+    if (forwardVersion) evidenceManifest.forwardReport = forwardVersion;
+    const result = { ...details, evidenceManifest, downloads, ...(family === "stocks" ? { benchmarks: data.benchmarks } : {}) };
+    Object.defineProperty(result, "seriesInputs", { value: { riskHistory, roundTrips } });
+    return result;
   }
-  return { catalog, model, series };
+
+  function forwardRisk() {
+    const { models } = catalog();
+    const since = new Date(Date.now() - 90 * 86400000).toISOString().slice(0, 10);
+    const histories = new Map(models.filter((model) => model.forwardEquityHistory || model.riskHistory)
+      .map((model) => [`${model.family}/${model.id}`, { clock: "US stock session close", rows: model.forwardEquityHistory ?? model.riskHistory }]));
+    for (const model of models.filter((model) => model.family === "crypto" && model.accounting)) {
+      const rows = series(model, "crypto-forward")?.rows;
+      if (rows?.length) histories.set(`crypto/${model.id}`, { clock: "Crypto UTC daily close", rows });
+    }
+    const cryptoCutoffs = new Map(models.filter((model) => model.family === "intraday" && model.accounting)
+      .map((model) => [model.id, Date.parse(model.asOf) / 1000]));
+    const file = join(paper, "crypto_intraday.sqlite3");
+    if (cryptoCutoffs.size && existsSync(file)) {
+      const db = new DatabaseSync(file, { readOnly: true });
+      try {
+        db.exec("PRAGMA busy_timeout = 1500");
+        const rows = db.prepare(`SELECT account, unixepoch(json_extract(payload, '$.at')) AS closeTime,
+          json_extract(payload, '$.equity') AS equity FROM decisions WHERE (candle % 86400) IN (85500, 82800)
+          AND unixepoch(json_extract(payload, '$.at')) % 86400 = 0 ORDER BY candle`).iterate();
+        for (const { account, closeTime, equity } of rows) {
+          if (!(closeTime <= cryptoCutoffs.get(account))) continue;
+          const key = `intraday/${account}`;
+          if (!histories.has(key)) histories.set(key, { clock: "Crypto UTC daily close", rows: [] });
+          histories.get(key).rows.push([new Date((closeTime - 1) * 1000).toISOString().slice(0, 10), equity]);
+        }
+      } finally { db.close(); }
+    }
+    const observation = observedStrategies(join(root, "forward-observation"), models);
+    return { ...buildForwardRisk(models, histories, since), observation };
+  }
+  return { catalog, model, series, forwardRisk };
 }
 
 export function encodeCsv({ columns, rows }) {

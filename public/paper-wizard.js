@@ -114,7 +114,8 @@ function redraw() {
   const metric = (title, value) => { const box = el("div"); box.className = "lab-metric"; box.append(el("small", title), el("b", value)); return box; };
   $("lab-metrics").replaceChildren(...(summary ? [metric("Net return", percent(summary.totalReturn)), metric("Sharpe", decimal(summary.sharpe)),
     metric("Max drawdown", percent(summary.maxDrawdown)), metric("SPY benchmark", percent(summary.benchmarkSPY?.totalReturn))] : [el("p", "Run a backtest to see how your design performed.")]));
-  $("lab-placement").textContent = summary ? `${summary.evaluationStart ?? ""} through ${summary.end} · Pre-holdout sample. ${selected.placement ? `Estimated Sharpe rank ${selected.placement.rank} of ${selected.placement.total}. The board includes different evaluation windows.` : ""}` : "";
+  $("lab-placement").textContent = summary ? `${summary.evaluationStart ?? ""} through ${summary.end} · Pre-holdout sample. ${selected.placement ? `Sharpe rank ${selected.placement.rank} of ${selected.placement.total} in the matched sample.` : "Ranking requires a published run with matching dates, capital, inputs and execution."}` : "";
+  $("lab-evidence").hidden = !selected?.evidenceManifest;
   const checked = runs.filter((run) => compared.has(run.id));
   const plots = (checked.length ? checked : selected ? [selected] : []).filter((run) => Object.keys(run.baseline.monthlyEquity ?? {}).length);
   const plotParent = $("lab-chart-wrap");
@@ -223,6 +224,15 @@ function attachAnalyst() {
 }
 $("lab-preset").onchange = () => { if (presets[$("lab-preset").value]) loadFields(presets[$("lab-preset").value]); };
 form.addEventListener("input", updateFields);
+$("lab-evidence").addEventListener("click", () => {
+  if (!selected?.evidenceManifest) return;
+  const href = URL.createObjectURL(new Blob([JSON.stringify(selected.evidenceManifest, null, 2)], { type: "application/json" }));
+  const link = el("a");
+  link.href = href;
+  link.download = `strategy-lab-${selected.id}-evidence.json`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(href), 1000);
+});
 form.addEventListener("submit", backtest);
 try { loadFields(JSON.parse(localStorage.getItem(storeKey) || "{}")); } catch { updateFields(); }
 if (window.TradingAnalystChat) attachAnalyst();

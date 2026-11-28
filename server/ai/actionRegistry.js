@@ -214,6 +214,18 @@ export const INTERNAL = Object.freeze({
   "GET /api/ai/tools/run": "", "POST /api/ai/tools/run": "direct tool runner (math actions use the same executor)",
   "GET /api/ai/actions": "this catalog", "POST /api/ai/actions/run": "action entry point", "POST /api/ai/actions/confirm": "confirm chip",
   "POST /api/ai/actions/cancel": "cancel chip", "GET /api/ai/actions/jobs": "analyst job list",
+  "POST /api/ai/brief": "selected ticker or strategy review",
+  "GET /api/ai/formulas": "formula library display", "GET /api/ai/tools/log/:id": "tool execution log display",
+  "GET /api/chart-references": "chart-link resolution", "GET /api/macro/series/:id": "macro chart data",
+  "GET /api/crypto/intraday": "published intraday paper status", "GET /api/crypto/quote/:coin": "crypto chart mark",
+  "GET /api/paper/models": "paper leaderboard", "GET /api/paper/models/:family/:id": "paper model page",
+  "GET /api/paper/models/:family/:id/csv/:dataset": "paper model data export",
+  "GET /api/paper/models/:family/:id/evidence.json": "strategy evidence export",
+  "GET /api/paper/forward-risk": "combined paper risk view", "GET /api/paper/forward-risk.csv": "combined paper risk export",
+  "GET /api/research/calculus.csv": "indicator data export", "GET /api/research/macro-calculus": "indicator analysis publication",
+  "GET /api/research/evidence/:study": "research evidence display and export",
+  "GET /api/research/dollar-lead-lag": "dollar research publication", "GET /api/research/volume-rotation": "volume research publication",
+  "GET /api/experiments/wizard/runs": "saved Strategy lab designs", "POST /api/experiments/wizard/analyst": "Strategy lab draft interpreter",
   "GET /api/alerts/stream": "SSE stream", "POST /api/alerts": "engine alert intake", "POST /api/alerts/emit": "engine alert intake",
   "POST /api/alerts/speak.wav": "voice audio", "POST /api/client-logs": "browser log intake", "POST /api/browser-logs": "browser log intake",
   "GET /api/lifecycle/presence": "tab presence", "POST /api/lifecycle/heartbeat": "tab heartbeat", "POST /api/lifecycle/leave": "tab closed",
@@ -224,6 +236,7 @@ export const INTERNAL = Object.freeze({
 
 // Belt and braces: even if someone adds one of these to ROUTE_ACTIONS, actions.js refuses to call it.
 export const FORBIDDEN = Object.freeze([
+  /^POST \/api\/experiments\/wizard\/(backtest|publish)$/,
   /\/live\//,                                                          // anything under the live API
   /^POST \/api\/keys\//, /provider-key/, /app-keys/, /^POST .*reauth/,   // secrets and Schwab sign-in
   /preview/i,                                                          // any order preview

@@ -143,6 +143,7 @@ def discover(frames):
 
 
 def study(frames, end):
+    from report_provenance import frame_version, provenance
     PAPER.mkdir(parents=True, exist_ok=True)
     shared_start = end - WINDOWS["1y"]
     results = []
@@ -181,6 +182,8 @@ def study(frames, end):
     ranks = {key: [r["id"] for r in sorted(results, key=lambda r: (r["windows"][key] or {}).get("totalReturn", -np.inf), reverse=True)]
              for key in WINDOWS}
     return {"asOf": end.isoformat(), "trainingEnd": TRAIN_END.isoformat(), "trainStart": TRAIN_START.isoformat(),
+            "provenance": provenance(("crypto_candidate_study.py", "crypto_signals.py", "crypto_intraday.py", "paper_cash.py"),
+                                     frame_version(frames), "Hash of indexed candidate research candles"),
             "retrospectiveSelectionEnd": RETROSPECTIVE_END.isoformat(),
             "candidateCount": len(list(signals.grid())) * len(frames), "initialEquity": INITIAL, "coverage": price_coverage,
             "fees": {"perSide": FEE, "slippage": SLIP, "annualShortCarry": signals.SHORT_CARRY}, "allocation": MAX_INVESTED,

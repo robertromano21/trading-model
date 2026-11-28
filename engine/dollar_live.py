@@ -8,7 +8,7 @@ from contextlib import closing
 import exchange_calendars
 import pandas as pd
 
-from dollar_paper import BOOK, COST, execute
+from dollar_paper import BOOK, COST, book_distribution, execute
 from dollar_rules import RULES, TRADED
 from fetch_and_model import DATABASE, write_atomically
 from intraday import load_bars
@@ -32,7 +32,7 @@ def book_bars(state, rule, bars, session, distributions):
         if opening and held:
             payment = distributions.get(held, 0)
             state.update(intradayDividendSymbol=held, intradayDividendShares=state["shares"], intradayDividendPaid=payment)
-            state["cash"] += payment * state["shares"]
+            book_distribution(state, held, stamp, payment * state["shares"])
             state["dividendsPerShare"] = state.get("dividendsPerShare", 0) + payment
         if not opening and held:
             lo, hi = prints.at[held, "low"], prints.at[held, "high"]
@@ -48,8 +48,9 @@ def book_bars(state, rule, bars, session, distributions):
             execute(state, desired, prices, stamp, (rule.target, rule.trim), rule.hold,
                     stop=rule.stop, tick=opening, entry_reason="Prior close currency signal")
         held = state["ticker"]
-        state["equity"] = state["cash"] + (state["shares"] * float(prints.at[held, "close"]) if held else 0)
-        state.update(intradaySession=session, intradayMinute=int(minute))
+        mark = float(prints.at[held, "close"]) if held else None
+        state["equity"] = state["cash"] + (state["shares"] * mark if mark is not None else 0)
+        state.update(intradaySession=session, intradayMinute=int(minute), markPrice=mark)
     return state
 
 
@@ -89,7 +90,8 @@ def watch(session, minute, book=BOOK):
             book_bars(state, rule, complete, session, distributions)
             db.execute("UPDATE account SET payload=? WHERE id=?", (json.dumps(state, allow_nan=False), rule.id))
             result["accounts"].append({"id": rule.id, "checkedMinute": state.get("intradayMinute"),
-                                       **{k: state[k] for k in ("pending", "ticker", "shares", "basis", "cash", "equity", "fills")}})
+                                       **{k: state[k] for k in ("pending", "ticker", "shares", "basis", "cash", "equity", "fills")},
+                                       "markPrice": state.get("markPrice"), "cashEvents": state.get("cashEvents", [])})
         if result["accounts"]:
             write_atomically(book / "currency_watch_status.json", json.dumps(result, allow_nan=False).encode())
     return result if result["accounts"] else None

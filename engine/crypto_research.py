@@ -275,7 +275,7 @@ def simulate(close, W, start, end=None, fee=FEE, slip=SLIP, band=0.05, rebalance
     stats = {"turnoverPerYear": traded / max(equity.mean(), 1e-9) / years,
              "costPerYear": fees / max(equity.mean(), 1e-9) / years}
     if paper_policy and len(equity):
-        stats.update(cashBalance=float(cash), recent=recent[-60:][::-1], positions=[
+        stats.update(cashBalance=float(cash), fills=recent, recent=recent[-60:][::-1], positions=[
             {"ticker": close.columns[col], "quantity": float(vals[col] / P[e-1, col]), "last": float(P[e-1, col])}
             for col in np.flatnonzero((vals > 0) & tradable[e - 1])])
     return equity, stats

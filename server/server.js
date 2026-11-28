@@ -19,6 +19,7 @@ import { mountAlerts } from "./alerts/index.js";
 import { createVoiceFeed } from "./alerts/voice-feed.js";
 import { createAnalystScoring } from "./analyst-scoring.js";
 import { createPaperModels, encodeCsv } from "./paper-models.js";
+import { researchEvidence } from "./research-evidence.js";
 import { attachMacroRoutes } from "./macro-routes.js";
 import { createMacroCalendar } from "./macro-calendar.js";
 import { attachBlackSwanRoutes } from "./black-swan-routes.js";
@@ -387,6 +388,20 @@ app.get("/api/crypto/status", (_request, response) => sendResearchFile(
 app.get("/api/crypto/intraday", (_request, response) => sendResearchFile(
   response, join("crypto", "paper", "crypto_intraday_status.json"), "The crypto intraday runner is waiting for its first check."));
 const paperModels = createPaperModels(dataDir);
+app.get("/api/research/evidence/:study", (request, response) => {
+  const manifest = researchEvidence(dataDir, request.params.study);
+  if (!manifest) return response.status(404).json({ error: "This research evidence is unavailable." });
+  if (request.query.download === "1") response.attachment(`${request.params.study}-evidence.json`);
+  response.json(manifest);
+});
+app.get("/api/paper/forward-risk", (_request, response) => response.json(paperModels.forwardRisk()));
+app.get("/api/paper/forward-risk.csv", (_request, response) => {
+  const groups = paperModels.forwardRisk().groups;
+  const rows = groups.flatMap(({ clock, accountCount, path }) => path.map(({ date, equity, drawdown }) => [clock, accountCount, date, equity, drawdown]));
+  response.attachment("paper-forward-drawdown.csv").type("text/csv").send(encodeCsv({
+    columns: ["close_clock", "accounts", "date", "equity_usd", "drawdown"], rows,
+  }));
+});
 app.get("/api/paper/models", (_request, response) => response.json(paperModels.catalog().models.map((model) => {
   const { family, id, name, label, status, rank, walkForward, holdout, backtestReturn, backtestLabel, dailyReturn, dailyDate, forwardReturn, maxDrawdown, equity, asOf, archived } = model;
   return { family, id, name, label, status, rank, walkForward, holdout, backtestReturn, backtestLabel, dailyReturn, dailyDate, forwardReturn, maxDrawdown, equity, asOf, archived };
@@ -395,6 +410,11 @@ app.get("/api/paper/models/:family/:id", (request, response) => {
   const model = paperModels.model(request.params.family, request.params.id);
   if (!model) return response.status(404).json({ error: "Paper model not found." });
   response.json(model);
+});
+app.get("/api/paper/models/:family/:id/evidence.json", (request, response) => {
+  const model = paperModels.model(request.params.family, request.params.id);
+  if (!model) return response.status(404).json({ error: "Paper model not found." });
+  response.attachment(`paper-${model.family}-${model.id}-evidence.json`).json(model.evidenceManifest);
 });
 app.get("/api/paper/models/:family/:id/csv/:dataset", (request, response) => {
   const model = paperModels.model(request.params.family, request.params.id);
@@ -763,7 +783,7 @@ createAnalystScoring({ root, dataDir, python, log: (level, message, meta) => ser
 // Experiment PAPER accounts (ids 1000-9999; never the live paper config) and the analyst's adjudicated actions,
 // which call these same routes over loopback after an explicit Allow in the command console. See server/experiments.js.
 const experiments = createExperiments({ dataDir, quant: aiKit.quant, memory: aiKit.memory,
-  ranked: () => paperModels.catalog().models, suggestWizard: aiKit.suggestWizard,
+  suggestWizard: aiKit.suggestWizard,
   priceOf: async (ticker) => {
     try { const q = (await workbench.quotes([ticker])).quotes?.[ticker]; if (q?.last > 0) return { price: q.last, source: "schwab" }; } catch { /* fall back to local history */ }
     const bar = aiKit.prices?.bars(ticker, 1)?.[0];

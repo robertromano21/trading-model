@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="/ops.css">
   <script src="/nav.js"></script>
   <script type="module" src="/ops.js"></script>
+  <script type="module" src="/research-evidence.js"></script>
   <script type="module" src="/fred-key.js"></script>
   <script type="module" src="/massive-key.js"></script>
 </head>
@@ -22,8 +23,10 @@
       <pre id="job-log" hidden></pre>
     </section>
     <section id="research" class="box"><h2>Research report (backtests, walk-forward OOS, multi-horizon, normality, attribution)</h2>
+      <details data-research-evidence="stocks"><summary>Evidence manifest</summary></details>
+      <details data-research-evidence="options"><summary>Protective options research evidence</summary></details>
       <div id="report" class="md muted">Loading…</div></section>
-    <section id="daytrade" class="box"><h2>Day-trading research (Schwab intraday)</h2><table id="dt-table"></table><ul id="dt-caveats" class="small muted"></ul></section>
+    <section id="daytrade" class="box"><h2>Day-trading research (Schwab intraday)</h2><details data-research-evidence="daytrade"><summary>Evidence manifest</summary></details><table id="dt-table"></table><ul id="dt-caveats" class="small muted"></ul></section>
     <section id="health" class="box"><h2>Data health <button type="button" id="health-refresh">Re-check</button></h2>
       <div id="health-body" class="muted">Loading (runs engine/data_health.py)…</div></section>
     <section id="schwab" class="box"><h2>Schwab</h2><div id="schwab-body" class="muted">…</div>

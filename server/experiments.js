@@ -11,6 +11,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
+import { buildEvidenceManifest } from "./paper-evidence.js";
 
 export const ID_MIN = 1000;
 export const ID_MAX = 9999;
@@ -34,7 +35,7 @@ export function dayBefore(date) {
 const etNow = (now) => new Date(now).toLocaleString("sv-SE", { timeZone: "America/New_York" });
 
 export function createExperiments({ dataDir, quant = null, priceOf = async () => null, memory = null, log = () => {},
-  ranked = () => [], suggestWizard = null,
+  suggestWizard = null,
   env = process.env, now = () => Date.now() } = {}) {
   const dir = join(dataDir, "Research", "experiments");
   const file = join(dir, "accounts.json");
@@ -131,16 +132,33 @@ export function createExperiments({ dataDir, quant = null, priceOf = async () =>
       return { ok: true, end: perf.end || end, evaluationStart: r.evaluationStart, sharpe: perf.sharpe ?? null, cagr: perf.cagr ?? null,
         totalReturn: perf.totalReturn ?? null, maxDrawdown: perf.maxDrawdown ?? null, vol: perf.volatility ?? perf.vol ?? null,
         trades: r.tradeStats?.trades ?? null, sessions: perf.sessions ?? null, monthlyEquity: r.monthlyEquity || {},
+        provenance: r.provenance, costModel: r.costModel, execution: r.execution, annualTurnover: r.annualTurnover,
         benchmarkSPY: r.benchmarkSPY ? { sharpe: r.benchmarkSPY.sharpe ?? null, totalReturn: r.benchmarkSPY.totalReturn ?? null } : null };
     } finally { release(); }
   }
 
   const readRuns = () => { try { return JSON.parse(readFileSync(wizardFile, "utf8")); } catch { return []; } };
   const writeRuns = (runs) => { mkdirSync(dir, { recursive: true }); writeFileSync(wizardFile + ".tmp", JSON.stringify(runs)); renameSync(wizardFile + ".tmp", wizardFile); };
-  const rank = (baseline, ignore) => {
-    const peers = ranked().filter((entry) => !entry.archived && !(entry.family === "experiments" && entry.id === ignore) && Number.isFinite(entry.walkForward));
-    return Number.isFinite(baseline.sharpe) ? { rank: 1 + peers.filter((entry) => entry.walkForward > baseline.sharpe).length, total: peers.length + 1 } : null;
+  const rank = (baseline, equity, ignore) => {
+    if (!Number.isFinite(baseline.sharpe) || !baseline.provenance?.dataVersion || !baseline.provenance.implementationSha256) return null;
+    const peers = load().accounts.filter((entry) => entry.status === "active" && entry.publishedRun && entry.id !== ignore &&
+      entry.equity0 === equity && Number.isFinite(entry.baseline?.sharpe) &&
+      ["evaluationStart", "end", "costModel", "execution"].every((key) => entry.baseline[key] === baseline[key]) &&
+      entry.baseline.provenance?.dataVersion === baseline.provenance.dataVersion &&
+      entry.baseline.provenance?.implementationSha256 === baseline.provenance.implementationSha256);
+    return peers.length ? { rank: 1 + peers.filter((entry) => entry.baseline.sharpe > baseline.sharpe).length, total: peers.length + 1 } : null;
   };
+
+  function wizardEvidence(run) {
+    const { design, baseline } = run;
+    return buildEvidenceManifest({ family: "experiments", id: run.id, settings: design,
+      periods: [{ ...baseline, phase: "development", label: "Strategy lab backtest", start: baseline.evaluationStart, return: baseline.totalReturn, fills: baseline.trades }] },
+    { output: run.id, provenance: baseline.provenance, selection: { method: "Interactive pre-holdout configuration" },
+      trials: run.trialCounts, capital: { initial: design.equity },
+      metrics: { annualTurnover: baseline.annualTurnover, fillCount: baseline.trades },
+      input: { source: "Local stock price panel", through: baseline.end },
+      execution: { costs: baseline.costModel, fillTiming: baseline.execution }, benchmark: baseline.benchmarkSPY });
+  }
   function wizardDesign(body) {
     const { name, strategy, equity, tickers, params } = cleanCreate({ ...body, count: 1, sweep: null });
     if (strategy === "manual") throw err(400, "Choose at least one strategy sleeve to backtest.");
@@ -174,25 +192,28 @@ export function createExperiments({ dataDir, quant = null, priceOf = async () =>
       configHash: configHashValue, holdoutLook: false, workflow: "wizard" });
     const baseline = await baselineFor(design);
     if (!baseline?.ok) throw err(422, baseline?.error || "Backtest unavailable.");
-    const run = { id: randomUUID(), design, baseline, createdAt: new Date(now()).toISOString() };
+    const run = { id: randomUUID(), design, baseline, createdAt: new Date(now()).toISOString(),
+      trialCounts: { count: trialCount(), holdoutLooks: trials({ preHoldoutOnly: false }).filter((entry) => entry.holdoutLook).length,
+        scope: "Experiment trial registry at report creation" } };
     writeRuns([run, ...readRuns()].slice(0, 100));
-    return { ...run, placement: rank(baseline) };
+    return { ...run, evidenceManifest: wizardEvidence(run), placement: rank(baseline, design.equity) };
   }
   function publishRun(id) {
     const run = readRuns().find((entry) => entry.id === id);
     if (!run) throw err(404, "Saved backtest not found.");
     const doc = load();
     const prior = doc.accounts.find((entry) => entry.publishedRun === run.id);
-    if (prior) return { account: view(prior), placement: rank(run.baseline, prior.id) };
+    if (prior) return { account: view(prior), placement: rank(run.baseline, run.design.equity, prior.id) };
     if (doc.accounts.filter((account) => account.status === "active").length >= cap) throw err(409, "The active paper account limit has been reached.");
     const [accountId] = nextIds(doc, 1);
     const { name, strategy, equity, tickers, params, allocations } = run.design;
     const entry = { id: accountId, name: name || `Strategy ${accountId}`, strategy, params, tickers, equity0: equity, cash: equity,
-      orders: [], positions: {}, status: "active", origin: "user_ui", createdAt: new Date(now()).toISOString(), baseline: run.baseline, publishedRun: id, allocations };
+      orders: [], positions: {}, status: "active", origin: "user_ui", createdAt: new Date(now()).toISOString(), baseline: run.baseline,
+      publishedRun: id, allocations, trialCounts: run.trialCounts };
     doc.accounts.push(entry);
     save(doc);
     trial({ kind: "published", account: accountId, origin: "user_ui", holdoutLook: false, configHash: configHash(strategy, tickers, params) });
-    return { account: view(entry), placement: rank(run.baseline, accountId) };
+    return { account: view(entry), placement: rank(run.baseline, equity, accountId) };
   }
 
   async function advancePublished(asOf) {
@@ -212,7 +233,9 @@ export function createExperiments({ dataDir, quant = null, priceOf = async () =>
         else {
           const r = out.result;
           current.forward = r.waiting ? { asOf: r.lastDate, waiting: true, start: r.evaluationStart }
-            : { asOf: r.lastDate, totalReturn: r.equity / a.equity0 - 1, equity: r.equity, cash: r.cash, positions: r.positions, recent: r.fills, start: r.evaluationStart };
+            : { asOf: r.lastDate, totalReturn: (r.book?.equity ?? r.equity) / a.equity0 - 1, equity: r.book?.equity ?? r.equity,
+              cash: r.book?.cash ?? r.cash, positions: r.positions, recent: r.fills,
+              start: r.evaluationStart, provenance: r.provenance, book: r.book };
         }
         save(doc);
       } finally { release(); }
@@ -366,7 +389,8 @@ export function createExperiments({ dataDir, quant = null, priceOf = async () =>
   const send = (response, fn) => Promise.resolve().then(fn).then((v) => response.json(v)).catch((e) => response.status(e.status || 500).json({ error: e.message }));
   function mount(app) {
     app.get("/api/experiments", (_q, r) => send(r, () => list()));
-    app.get("/api/experiments/wizard/runs", (_q, r) => send(r, () => ({ runs: readRuns().slice(0, 20) })));
+    app.get("/api/experiments/wizard/runs", (_q, r) => send(r, () => ({ runs: readRuns().slice(0, 20)
+      .map((run) => ({ ...run, evidenceManifest: wizardEvidence(run) })) })));
     app.post("/api/experiments/wizard/backtest", (q, r) => send(r, () => wizardBacktest(q.body)));
     app.post("/api/experiments/wizard/publish", (q, r) => send(r, () => publishRun(q.body?.runId)));
     app.post("/api/experiments/wizard/analyst", (q, r) => send(r, () => {

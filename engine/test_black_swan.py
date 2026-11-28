@@ -6,8 +6,10 @@ import os
 import sys
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -174,7 +176,9 @@ class ClassifyTests(unittest.TestCase):
         self.assertLess(hist["severity"], 4)
         fresh = {"title": "Russia invades Ukraine", "published": "2026-11-25T12:00:00+00:00", "feed": "bbc_world"}
         stale = {"title": "WHO reports COVID-19 hospital strain as Russia invades Ukraine", "published": "2020-03-16T12:00:00+00:00", "feed": "who_news"}
-        batch = bs.classify_headlines([fresh, stale])
+        clock = datetime(2026, 11, 25, 18, tzinfo=timezone.utc)
+        with patch.object(bs, "headline_is_recent", partial(bs.headline_is_recent, now=clock)):
+            batch = bs.classify_headlines([fresh, stale])
         titles = [h["title"] for h in batch["relevant"]]
         self.assertIn(fresh["title"], titles)
         self.assertNotIn(stale["title"], titles)

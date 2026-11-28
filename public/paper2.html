@@ -8,8 +8,11 @@
   <link rel="stylesheet" href="/paper-model.css">
   <link rel="stylesheet" href="/macro-calendar.css">
   <script src="/nav.js"></script>
+  <script src="/assets/chart.umd.js" defer></script>
   <script type="module" src="/paper2.js"></script>
   <script type="module" src="/paper-leaderboard.js"></script>
+  <script type="module" src="/paper-forward-risk.js"></script>
+  <script type="module" src="/research-evidence.js"></script>
   <script type="module" src="/live.js"></script>
   <script type="module" src="/paper2-extra.js"></script>
   <script type="module" src="/tax-panel.js"></script>
@@ -45,9 +48,15 @@
         <label>Find a strategy <input id="model-search" type="search" placeholder="Name or account number"></label>
         <label><input id="model-archive" type="checkbox"> Show archived strategies</label>
         <a href="/paper-wizard.html">Open Strategy lab</a>
+        <a href="#forward-risk">Combined forward risk</a>
       </div>
       <p id="model-result-count" class="muted" role="status">Loading paper models…</p>
       <div id="model-results" class="model-scroll"></div>
+    </section>
+    <section id="forward-risk" class="model-box">
+      <h2>Combined forward risk</h2>
+      <p class="muted">Reconciled paper accounts are grouped by closing clock. Drawdown uses dates with a recorded close for every account in its group.</p>
+      <div id="forward-risk-content" class="model-scroll" aria-live="polite">Loading forward risk…</div>
     </section>
     <section><h2>Risk &amp; regime</h2><div id="risk-state" class="muted">Loading…</div><div id="macro-state" class="muted"></div></section>
     <section id="nowcast">
@@ -57,6 +66,7 @@
     </section>
     <section id="regime-allocation">
       <h2>Regime allocation (vol and overextension)</h2>
+      <details data-research-evidence="regime"><summary>Evidence manifest</summary></details>
       <p class="muted">Backtested weights for the risk-on (plain TSMOM), defensive and hedge sleeves as volatility and overextension change. Recommendation only; the paper account is unchanged.</p>
       <div id="allocation-panel" class="muted">Loading…</div>
     </section>

@@ -93,12 +93,27 @@ function render(model, firstLoad) {
     return card;
   }));
   $("model-rules").replaceChildren(...model.rules.map((r) => el("li", r)));
-  const periods = model.periods.map((p) => [p.label, p.start, p.end, p.sessions, pct(p.return), num(p.sharpe), pct(p.maxDrawdown)]);
+  const evidence = model.evidenceManifest;
+  const phases = { development: "Development", validation: "Validation", holdout: "Holdout", retrospective: "Retrospective", "forward-paper": "Forward paper" };
+  const periods = evidence.samples.map((p) => [p.label, phases[p.phase], p.start, p.end, p.observations, pct(p.totalReturn), num(p.sharpe), pct(p.maxDrawdown)]);
   for (const [key, label] of [["tsmom_baseline", "Trend baseline holdout"], ["spy", "SPY holdout"]]) {
     const b = model.benchmarks?.[key]?.holdout;
-    if (b) periods.push([label, b.start, b.end, b.sessions, pct(b.totalReturn), num(b.sharpe), pct(b.maxDrawdown)]);
+    if (b) periods.push([label, "Holdout benchmark", b.start, b.end, b.sessions, pct(b.totalReturn), num(b.sharpe), pct(b.maxDrawdown)]);
   }
-  table($("model-periods"), ["Sample", "Start", "End", "Observations", "Return", "Sharpe", "Drawdown"], periods);
+  table($("model-periods"), ["Sample", "Phase", "Start", "End", "Observations", "Return", "Sharpe", "Drawdown"], periods);
+  $("model-manifest-download").href = `${api}/evidence.json`;
+  const assumption = (value) => typeof value === "number" ? pct(value) : value?.perSide != null ? `${pct(value.perSide)} per side` : value;
+  $("model-manifest").replaceChildren(...[
+    ["Evidence source", evidence.report.source], ["Source data", evidence.data.source], ["Source data through", evidence.data.through],
+    ["Data availability", evidence.data.availability], ["Selection cutoff", evidence.selection.cutoff],
+    ["Configurations tested", evidence.selection.configurationsTested], ["Recorded holdout looks", evidence.selection.recordedHoldoutLooks],
+    ["Costs", assumption(evidence.execution.costs)], ["Slippage", assumption(evidence.execution.slippage)],
+    ["Financing", assumption(evidence.execution.financing)], ["Fill timing", evidence.execution.fillTiming],
+    ["Starting capital", evidence.capital.startingEquity == null ? null : money(evidence.capital.startingEquity)],
+    ["Annual turnover", evidence.metrics.annualTurnover == null ? null : pct(evidence.metrics.annualTurnover)],
+    ["Ledger coverage", evidence.capital.accounting], ["Code revision", evidence.report.codeRevision],
+    ["Input version", evidence.report.dataVersion],
+  ].flatMap(([label, value]) => [el("dt", label), el("dd", value ?? "Unrecorded")]));
   $("model-downloads").replaceChildren(...model.downloads.map((d) => {
     const li = el("li"); const a = el("a", d.label); a.href = csv(d.key); a.download = ""; li.append(a); return li;
   }));
@@ -109,12 +124,17 @@ function render(model, firstLoad) {
     const a = model.accounting;
     $("model-cash").textContent = `${money(a.cash)} cash + ${money(a.markedValue)} marked positions = ${money(a.equity)} simulated equity. Started with ${money(a.initialEquity)}.`;
     $("model-trade-summary").textContent = `${a.fillCount} simulated ${a.fillCount === 1 ? "fill" : "fills"} through ${a.asOf}. Fill prices include modeled execution costs.`;
-  } else if (Number.isFinite(model.cash)) $("model-cash").textContent = `Cash ${money(model.cash)}`;
+    if (Number.isFinite(a.realized)) $("model-trade-summary").append(` Realized P&L ${money(a.realized)}. Unrealized P&L ${money(a.unrealized)}. Net cash adjustments ${money(a.cashAdjustments)}.`);
+  } else {
+    $("model-cash").textContent = Number.isFinite(model.cash) ? `Reported cash ${money(model.cash)}` : "";
+    $("model-trade-summary").textContent = model.accountingNotice || "";
+  }
   if (model.positions?.length) facts($("model-positions"), model.positions);
   else $("model-positions").textContent = Array.isArray(model.positions) ? "No open positions." : model.accountingNotice || "A position snapshot is unavailable.";
   if (model.accounting && model.trades?.length) {
     const crypto = model.family === "intraday";
-    const fills = model.trades.slice(0, 60).map((t) => [crypto ? new Date(t.fill_date).toLocaleString() : t.fill_date?.slice(0, 10),
+    const fills = model.trades.slice(0, 60).map((t) => [crypto ? new Date(t.fill_date).toLocaleString() :
+      t.fill_date?.includes(" ") ? t.fill_date : t.fill_date?.slice(0, 10),
       t.ticker, t.action, num(Math.abs(t.shares)), money(t.fill_price), t.reason?.replaceAll("_", " ")]);
     table($("model-trades"), [crypto ? "Fill time" : "Fill date", "Ticker", "Side", crypto ? "Quantity" : "Shares", "Effective price", "Reason"], fills);
     if (model.trades.length > fills.length) $("model-trade-summary").append(" Showing the latest 60. The trading history CSV includes all fills.");
@@ -127,7 +147,7 @@ function render(model, firstLoad) {
   document.querySelector(".model-grid").hidden = false;
   if (firstLoad) mountBrief($("model-brief"), { kind: "model", family, id: model.id }, model.name);
   const series = model.downloads.filter((s) => ["stock-forward", "active-equity", "options-equity", "crypto-forward", "intraday-equity", "intraday-replay", "crypto-candidate-replay",
-    "stock-backtest", "orb-backtest", "crypto-backtest", "dollar-forward", "dollar-backtest", "wizard-equity"].includes(s.key));
+    "stock-backtest", "orb-backtest", "crypto-backtest", "dollar-forward", "dollar-backtest", "wizard-equity", "wizard-forward"].includes(s.key));
   const selected = select.value;
   if (series.length !== select.options.length || series.some(({ key }, i) => select.options[i].value !== key)) {
     select.replaceChildren(...series.map(({ key, label }) => new Option(label, key)));

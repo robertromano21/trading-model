@@ -2,6 +2,8 @@
 // action parity test (server/ai/test/action-parity.test.js) and the TESTING-CHECKLIST generator. The analyst's
 // action enum (server/ai/actionRegistry.js) cannot name these, and actions.js refuses their patterns anyway.
 export const HUMAN_ONLY = Object.freeze({
+  "POST /api/experiments/wizard/backtest": "The Strategy lab button runs the current draft.",
+  "POST /api/experiments/wizard/publish": "Publishing a Strategy lab draft to forward paper is a user action.",
   "GET /api/live/status": "The live switch state is shown on Paper trading > Live trading.",
   "POST /api/live/toggle": "Live trading on/off is a manual switch on Paper trading > Live trading.",
   "POST /api/live/preview": "Live Schwab order preview is human-only (Paper trading > Live trading ticket).",

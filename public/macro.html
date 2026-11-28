@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="/macro-nowcast.css">
   <script src="/nav.js"></script>
   <script type="module" src="/macro-nowcast.js"></script>
+  <script type="module" src="/research-evidence.js"></script>
   <script type="module" src="/dollar-study.js"></script>
   <script type="module" src="/calculus-panel.js"></script>
   <script type="module" src="/rotation-panel.js"></script>
@@ -19,12 +20,16 @@
   <main class="ops">
     <section class="box"><h2>Macro nowcasts (ours, raw data only)</h2>
       <p class="muted">GDPNow-style estimates of the next CPI, core CPI, core PCE, unemployment, payrolls and GDP prints, rebuilt from point-in-time FRED/ALFRED data (claims, gasoline, oil, breakevens, the dollar, NFCI, WEI, the yield curve…). Outside forecasts (Cleveland Fed, GDPNow, SPF, a consensus slot) are shown beside ours for comparison only and are never model inputs. Research only; the paper accounts are unchanged.</p>
+      <details data-research-evidence="nowcast"><summary>Forecast evidence</summary></details>
       <div id="nowcast-panel"></div></section>
     <section id="dollar" class="box"><h2>Dollar growth, markets, and trade</h2>
+      <details data-research-evidence="dollar"><summary>Dollar forecast strategy evidence</summary></details>
       <div id="dollar-study">Loading…</div></section>
     <section id="calculus" class="box"><h2>Momentum, acceleration, and trend area</h2>
+      <details data-research-evidence="calculus"><summary>Feature comparison evidence</summary></details>
       <div id="calculus-panel" role="status">Loading the forecast comparison…</div></section>
     <section id="cross-market" class="box"><h2>Stocks, Treasuries, and the dollar</h2>
+      <details data-research-evidence="rotation"><summary>Volume event evidence</summary></details>
       <div id="rotation-study">Loading the volume study…</div>
       <div id="currency-study">Loading the dollar lead-lag study…</div></section>
     <section class="box"><h2>Data keys</h2><div data-massive-key></div><div data-fred-key></div></section>

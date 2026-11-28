@@ -171,10 +171,14 @@ def run(fetch=False):
             log(f"fetch failed: {type(error).__name__}: {error}")
     close = load_spot()
     drivers = load_drivers(close.index)
+    from report_provenance import frame_version, provenance
     PAPER_DIR.mkdir(parents=True, exist_ok=True)
     accts = accounts()
     status = {"updatedAt": datetime.now().strftime("%Y-%m-%d %H:%M"), "forwardStart": FORWARD_START,
               "dataEnd": str(close.index[-1].date()), "initialEquity": INITIAL,
+              "provenance": provenance(("crypto_paper.py", "crypto_research.py", "paper_cash.py"),
+                                       frame_version({"spot": close, "drivers": drivers}),
+                                       "Hash of indexed spot and driver inputs (daily paper)"),
               "fees": {"perSide": cr.FEE, "slippage": cr.SLIP},
               "note": ("PAPER shadow accounts only: simulated fills at the UTC daily close on Coinbase prices with "
                        "Schwab Crypto fees. No orders or previews are ever sent. Schwab trades BTC and ETH today; "
@@ -193,7 +197,8 @@ def run(fetch=False):
     design = {cr._key({k: v for k, v in s.items() if k not in ("id", "label", "pairBase")}): s["id"]
               for s in (saved or cr.make_design())} if research is not None else {}
     if close.index[-1] < pd.Timestamp(FORWARD_START):
-        status.update({"status": "awaiting", "accounts": [{k: a[k] for k in ("id", "label", "detail")} for a in accts]})
+        status.update({"status": "awaiting", "accounts": [
+            {**{k: a[k] for k in ("id", "label", "detail")}, "parameters": a["spec"]} for a in accts]})
         write_json(STATUS_PATH, _with_market(status))
         return status
     equities, table = {}, []
@@ -210,6 +215,7 @@ def run(fetch=False):
             pre = cr.perf(r)
         rets = cr.returns_from_equity(eq, INITIAL)
         table.append({"id": a["id"], "label": a["label"], "detail": a["detail"], "coins": a["coins"],
+                      "parameters": a["spec"],
                       "schwabTradableNow": a["schwabTradableNow"], "dollarAware": a["dollarAware"],
                       "researchVariant": rid, "equity": float(eq.iloc[-1]),
                       "totalReturn": float(eq.iloc[-1] / INITIAL - 1),
@@ -218,6 +224,7 @@ def run(fetch=False):
                       "targetWeights": {c: round(float(w), 4) for c, w in last_w.items() if w > 1e-4},
                       "cash": round(float(max(0.0, 1 - last_w.sum())), 4), "feesPaidPctPerYear": st["costPerYear"],
                       "cashBalance": st.get("cashBalance"), "positions": st.get("positions"), "recent": st.get("recent"),
+                      "fills": st.get("fills"), "turnoverPerYear": st.get("turnoverPerYear"),
                       "preHoldoutBacktest": pre})
     table.extend(_short_accounts())
     eq_frame = pd.DataFrame(equities)

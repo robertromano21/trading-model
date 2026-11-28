@@ -298,7 +298,11 @@ class PaperTrader:
         for ticker, p in self._positions().items():
             cash_div = self._price(self.panel.dividends, day, ticker) if ticker in self.panel.dividends.columns else 0.0
             if cash_div and math.isfinite(cash_div):
-                self._set_cash(self._cash() + p["shares"] * cash_div)
+                amount = p["shares"] * cash_div
+                self._set_cash(self._cash() + amount)
+                self._decision(run_id, decision_date=day, fill_date=day, ticker=ticker, action="adjust",
+                               reason="dividend", ref_price=cash_div, shares=p["shares"], notional=amount,
+                               cost_bps=0.0, status="booked")
                 if self.tax_ledger is not None:
                     self.tax_ledger.dividend(ticker, cash_div, day, p["shares"])
             if masks is not None and ticker in masks.columns and bool(masks.at[day, ticker]) and i > 0:
