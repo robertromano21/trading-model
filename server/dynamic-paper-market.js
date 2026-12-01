@@ -12,9 +12,28 @@ export const spotCoins = ["BTC", "ETH", "SOL", "AVAX", "LINK"];
 const assetNames = new Set([...exchangeSymbols, ...spotCoins]);
 const frames = [3, 5, 10, 20];
 export const signalMethods = ["Trend", "Breakout", "Pullback", "Acceleration"];
-export const sessionDate = (clock) => new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York", dateStyle: "short" }).format(clock);
+const calendar = new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York", dateStyle: "short" });
+export const sessionDate = (clock) => calendar.format(clock);
+const minute = 60_000;
 export const executionCost = (assetType) => assetType === "CRYPTO"
   ? { fee: .0075, slip: .0005 } : { fee: 0, slip: .0001 };
+
+export function easternDay(clock) {
+  const date = sessionDate(clock);
+  // Eastern midnight falls at 04:00 or 05:00 UTC. This also handles the dates on which the offset changes later in the day.
+  const guess = Date.parse(`${date}T04:00:00Z`);
+  return { date, start: sessionDate(guess) === date ? guess : guess + 60 * minute };
+}
+
+export function equityWindow(session, clock) {
+  if (!session) return null;
+  const { open, close } = session;
+  const end = close + 240 * minute;
+  if (clock >= open && clock < close) return { kind: "regular", start: open, end };
+  if (clock >= open - 150 * minute && clock < open - 5 * minute) return { kind: "pre-market", start: open - 150 * minute, end };
+  if (clock >= close + 5 * minute && clock < end) return { kind: "after-hours", start: close + 5 * minute, end };
+  return null;
+}
 
 const sessionCommand = `import json, sys, exchange_calendars as ec
 cal = ec.get_calendar("XNYS")
@@ -87,11 +106,14 @@ function fitHistory(prices) {
 }
 
 export function liveQuote(quote, assetType, clock, session) {
-  const { last, bid, ask, delayed } = quote ?? {};
-  const at = Math.max(quote?.quoteTime ?? 0, quote?.tradeTime ?? 0);
-  if (delayed || ![last, bid, ask, at].every(Number.isFinite) || !(last > 0 && bid > 0 && ask >= bid) ||
+  const { bid, ask, delayed } = quote ?? {};
+  const window = assetType === "CRYPTO" ? null : equityWindow(session, clock);
+  const sideTimes = [quote?.bidTime, quote?.askTime].filter(Number.isFinite);
+  const at = assetType === "CRYPTO" ? quote?.tradeTime : sideTimes.length === 2 ? Math.min(...sideTimes)
+    : quote?.quoteTime ?? (window?.kind === "regular" ? quote?.tradeTime : null);
+  if (delayed || ![bid, ask, at].every(Number.isFinite) || !(bid > 0 && ask >= bid) ||
       at < clock - 120_000 || at > clock + 5_000) return null;
-  if (assetType !== "CRYPTO" && (!session || at < session.open || at > session.close)) return null;
+  if (assetType !== "CRYPTO" && (!window || at < window.start || at >= window.end)) return null;
   const mid = (ask + bid) / 2;
   if ((ask - bid) / mid > .025) return null;
   return { at, mid, ask, bid, assetType };
@@ -151,7 +173,7 @@ export function createDynamicFeed({ dataDir, stockQuotes, cryptoQuote, published
       support = { ...publishedVotes(dataDir, training.latest, published), date: training.latest };
       supportAt = start;
     }
-    const symbols = session && start >= session.open && start <= session.close + 120_000 ? exchangeSymbols : [];
+    const symbols = equityWindow(session, start) ? exchangeSymbols : [];
     const [stocks, ...coins] = await Promise.allSettled([
       symbols.length ? stockQuotes(symbols) : { quotes: {} },
       ...spotCoins.map((coin) => cryptoQuote(coin)),

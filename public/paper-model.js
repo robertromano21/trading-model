@@ -130,7 +130,7 @@ function render(model, firstLoad) {
   if (Number.isFinite(model.backtestCagr) || model.backtestCagrNote) {
     metrics.push(["Backtest CAGR", pct(model.backtestCagr), model.backtestCagrNote ?? model.backtestLabel]);
   }
-  if (model.family === "dynamic") metrics.unshift(["Session return", pct(model.intradayReturn), asOf]);
+  if (model.family === "dynamic") metrics.unshift(["Today's return", pct(model.intradayReturn), asOf]);
   $("model-metrics").replaceChildren(...metrics.map(([label, text, date]) => {
     const card = el("div"); card.className = "card";
     const title = el("div", label); title.className = "label";

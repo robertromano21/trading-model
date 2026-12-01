@@ -114,7 +114,9 @@ Open **Paper trading → Dynamic day traders**. The program funds 100 simulated 
 
 Every account shares one market scan every 30 seconds. The scanner reads Schwab bid and ask quotes for its stock and ETF universe, Coinbase quotes for supported spot coins, completed local history for estimating net signal returns, and current published positions for confirmation. Bond, commodity, and currency exposure comes through ETFs. Schwab uses the dashboard’s shared market-data budget. A scan yields near the budget limit and stale or delayed prices cannot execute simulated fills.
 
-Each account has frozen sizing, holding, exit, and switching settings. It can rotate into stronger opportunities, close at a loss or profit threshold, or hold cash. The engine tries to flatten before the regular stock session ends and keeps any unfilled position until a fresh eligible quote is available. The strategy page records the simulated fills, costs, current holdings, and each session’s equity. Its closed session returns appear on the main leaderboard.
+Each account has frozen sizing, holding, exit, and switching settings. It can rotate into stronger opportunities, close at a loss or profit threshold, or hold cash. Stocks and ETFs use fresh eligible quotes in the regular, pre-market, and after-hours windows. The engine tries to flatten equities near the end of extended hours. Spot crypto can trade around the clock while the dashboard runs.
+
+Use the **Dynamic day traders** checkbox on the main leaderboard to rank these accounts by today's live return. The combined board ranks completed daily returns for the latest imported stock date. Dynamic accounts close their daily books at Eastern midnight using verified marks. The strategy page retains fills, costs, holdings, and daily equity.
 
 ### Managed paper promotion
 

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { createDynamicPaper } from "./dynamic-paper.js";
-import { exchangeSymbols, liveQuote } from "./dynamic-paper-market.js";
+import { equityWindow, exchangeSymbols, liveQuote } from "./dynamic-paper-market.js";
 
 const epoch = Date.parse("2026-11-30T14:30:00Z");
 const minute = 60_000;
@@ -83,11 +83,11 @@ test("fresh opportunities rotate after the hold threshold and fills reconcile eq
   assert.equal(paper.model(chosen).trades.length, 3);
 
   paper.configure(false);
-  clock = session().close - 4 * minute;
+  clock = session().close + 236 * minute;
   await paper.tick();
   assert.deepEqual(paper.model(chosen).positions, []);
-  assert.equal(paper.model(chosen).trades[0].reason, "Session close");
-  clock = session().close + 30_000;
+  assert.equal(paper.model(chosen).trades[0].reason, "Extended session close");
+  clock = Date.parse("2026-12-01T05:00:30Z");
   await paper.tick();
   assert.equal(paper.model(chosen).dailyDate, "2026-11-30");
 });
@@ -113,11 +113,62 @@ test("a session close cannot finalize an unpriced holding", async () => {
   await paper.tick();
   assert.equal(paper.model(1).positions.length, 1);
   quotes = false;
-  clock = today.close + minute;
+  clock = Date.parse("2026-12-01T05:00:30Z");
   await paper.tick();
   assert.equal(paper.model(1).dailyDate, undefined);
   assert.equal(paper.model(1).positions.length, 1);
   const db = new DatabaseSync(join(dataDir, "Research", "dynamic-paper.sqlite3"), { readOnly: true });
   try { assert.equal(db.prepare("SELECT final FROM daily WHERE account=1").get().final, 0); }
   finally { db.close(); }
+});
+
+test("premarket equities, after-hours equities, and overnight crypto share the same ledger", async () => {
+  const dataDir = fixture();
+  const today = session();
+  let clock = today.open - 140 * minute, candidates = [opportunity("SPY", .01)];
+  const paper = createDynamicPaper({ dataDir, loadSession: async () => today, now: () => clock,
+    loadMarket: async () => ({ at: clock, candidates, quotes: new Map([
+      ["SPY", price(clock)], ["GLD", price(clock, 180)], ["BTC", { ...price(clock, 70000), assetType: "CRYPTO" }],
+    ]) }) });
+  paper.configure(true);
+  await paper.tick();
+  assert.equal(paper.status().activeAccounts, 100);
+  assert.match(paper.status().market, /pre-market/);
+  assert.equal(paper.model(1).trades[0].ticker, "SPY");
+  clock = today.close + 10 * minute;
+  candidates = [opportunity("GLD", .015)];
+  await paper.tick();
+  assert.match(paper.status().market, /after-hours/);
+  assert.equal(paper.model(1).positions[0].ticker, "GLD");
+  clock = today.close + 237 * minute;
+  await paper.tick();
+  assert.deepEqual(paper.model(1).positions, []);
+  clock = Date.parse("2026-12-01T04:59:30Z");
+  candidates = [opportunity("BTC", .03), opportunity("SPY", .08)];
+  await paper.tick();
+  const beforeMidnight = paper.model(1);
+  assert.deepEqual(beforeMidnight.positions.map((p) => p.ticker), ["BTC"]);
+  assert.equal(paper.status().market, "Spot crypto only");
+  clock += minute;
+  await paper.tick();
+  const next = paper.model(1);
+  assert.equal(next.dailyDate, "2026-11-30");
+  assert.equal(next.intradayDate, "2026-12-01");
+  assert.equal(next.positions[0].ticker, "BTC");
+  assert.equal(next.trades.length, beforeMidnight.trades.length);
+  assert.equal(paper.status().activeAccounts, 100);
+});
+
+test("extended quote time, five-minute transitions, and early closes constrain equity eligibility", () => {
+  const early = { ...session(), close: epoch + 210 * minute };
+  const after = early.close + 10 * minute;
+  const q = { bid: 99.98, ask: 100.02, quoteTime: after, tradeTime: after };
+  assert.equal(equityWindow(early, early.close + minute), null);
+  assert.equal(equityWindow(early, early.open - minute), null);
+  assert.equal(equityWindow(early, early.close + 240 * minute), null);
+  assert.ok(liveQuote(q, "EQUITY", after, early));
+  assert.equal(liveQuote({ ...q, quoteTime: early.close }, "EQUITY", after, early), null);
+  assert.equal(liveQuote({ ...q, bidTime: early.close, askTime: after }, "EQUITY", after, early), null);
+  assert.equal(liveQuote({ ...q, quoteTime: null }, "EQUITY", after, early), null);
+  assert.ok(liveQuote(q, "CRYPTO", after, null));
 });

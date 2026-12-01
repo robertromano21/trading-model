@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { executionCost, sessionDate, signalMethods } from "./dynamic-paper-market.js";
+import { easternDay, equityWindow, executionCost, sessionDate, signalMethods } from "./dynamic-paper-market.js";
 
 const capital = 10_000;
 const minute = 60_000;
@@ -9,7 +9,8 @@ const cadence = 30_000;
 const rules = [
   "Ranks triggered trend, breakout, pullback and acceleration signals by estimated next-session return after estimated round-trip costs.",
   "Uses completed daily data for the historical estimate and fresh execution quotes for live decisions. Current positive-CAGR published positions provide a modest confirmation.",
-  "Books simulated fills at the bid or ask with slippage and fees. Holds cash when there is no qualifying entry and attempts to flatten near the U.S. stock close.",
+  "Books simulated fills at the bid or ask with slippage and fees. Equities can trade in the U.S. pre-market and after-hours windows. Spot crypto can trade around the clock.",
+  "Attempts to close equities near the end of the extended session. Spot crypto can stay open across midnight if its exit rules allow.",
 ];
 const schema = `
 CREATE TABLE IF NOT EXISTS program(id INTEGER PRIMARY KEY CHECK(id=1),enabled INTEGER NOT NULL);
@@ -62,21 +63,19 @@ function prepareCandidates(candidates, config) {
   return best;
 }
 
-function updateAccount(account, mark, snapshot, session, allowEntries, insertFill) {
+function updateAccount(account, mark, snapshot, day, equity, allowEntries, insertFill) {
   const config = JSON.parse(account.config), held = JSON.parse(account.positions);
   const best = prepareCandidates(snapshot.candidates, config);
-  let { cash, equity } = account;
+  let { cash } = account;
   let fills = mark?.fill_count ?? 0;
   const base = mark?.base ?? account.equity;
   const stamp = new Date(snapshot.at).toISOString();
   const current = Object.entries(held);
-  const open = snapshot.at >= session.open && snapshot.at < session.close;
-  const flatten = snapshot.at >= session.close - 5 * minute;
-  const afterClose = snapshot.at >= session.close;
+  const flatten = equity && snapshot.at >= equity.end - 5 * minute;
+  const tradeable = (assetType) => assetType === "CRYPTO" || Boolean(equity);
   const fresh = (ticker) => {
     const q = snapshot.quotes.get(ticker);
-    if (!q || q.at > session.close || (afterClose && q.at < session.close - 2 * minute)) return undefined;
-    return q;
+    return q && tradeable(q.assetType) ? q : undefined;
   };
   const heldValue = () => Object.values(held).reduce((sum, p) => sum + p.shares * p.last, 0);
   const entered = new Set();
@@ -87,16 +86,16 @@ function updateAccount(account, mark, snapshot, session, allowEntries, insertFil
     p.last = q.mid;
     p.markAt = q.at;
   }
-  equity = cash + heldValue();
-  const riskHalt = !!mark?.halted || equity <= base * (1 - config.lossLimit);
+  const markedEquity = cash + heldValue();
+  const riskHalt = !!mark?.halted || markedEquity <= base * (1 - config.lossLimit);
 
   function sell(ticker, reason) {
     const p = held[ticker], q = fresh(ticker);
-    if (!q || !open) return false;
+    if (!q) return false;
     const { price, fee } = modeledPrice(q, false);
     const cost = p.shares * price * fee;
     cash += p.shares * price - cost;
-    insertFill(account.id, session.date, stamp, ticker, p.assetType, -p.shares, price, cost, reason,
+    insertFill(account.id, day.date, stamp, ticker, p.assetType, -p.shares, price, cost, reason,
       p.method, p.edge, p.samples, p.sourceModel);
     delete held[ticker];
     exited.add(ticker);
@@ -109,25 +108,27 @@ function updateAccount(account, mark, snapshot, session, allowEntries, insertFil
     if (!q) continue;
     const { price, fee } = modeledPrice(q, false);
     const move = price * (1 - fee) / p.average - 1;
+    const priceMove = q.mid * (1 + fee) / p.average - 1;
     const age = (snapshot.at - p.enteredAt) / minute;
     if (best.has(ticker)) p.signalLostAt = null;
     else p.signalLostAt ??= snapshot.at;
     const signalExit = p.signalLostAt != null && snapshot.at - p.signalLostAt >= 2 * minute && age >= config.minHold;
-    const reason = flatten ? "Session close" : riskHalt ? "Daily loss limit" : p.session !== session.date ? "Prior-session exit"
-      : move <= -config.stop ? "Protective stop" : move >= config.target ? "Profit target"
-      : age >= config.maxHold ? "Time limit" : signalExit ? "Setup faded" : null;
+    const equityExit = p.assetType !== "CRYPTO" && (flatten ? "Extended session close" : p.session !== day.date ? "Prior-session exit" : null);
+    const reason = equityExit || (riskHalt ? "Daily loss limit"
+      : priceMove <= -config.stop ? "Protective stop" : move >= config.target ? "Profit target"
+      : age >= config.maxHold ? "Time limit" : signalExit ? "Setup faded" : null);
     if (reason) sell(ticker, reason);
   }
 
-  const marksFresh = () => Object.keys(held).every((ticker) => fresh(ticker));
-  if (allowEntries && open && !flatten && !riskHalt && marksFresh() && snapshot.at < session.close - 20 * minute) {
+  const marksFresh = () => Object.entries(held).every(([ticker, position]) => !tradeable(position.assetType) || fresh(ticker));
+  if (allowEntries && !riskHalt && marksFresh()) {
     const ranked = [...best.values()].sort((a, b) => b.priority - a.priority || a.ticker.localeCompare(b.ticker));
     for (const item of ranked) {
       if (fills >= config.maxFills) break;
       const { ticker, method, edge, samples, sourceModel } = item;
       if (held[ticker] || exited.has(ticker)) continue;
       const q = fresh(ticker);
-      if (!q) continue;
+      if (!q || (q.assetType !== "CRYPTO" && snapshot.at >= equity.end - 20 * minute)) continue;
       const { price, fee } = modeledPrice(q, true);
       const size = (free, nav) => {
         const budget = Math.min(free - nav * config.cashFloor, nav * config.positionCap);
@@ -137,7 +138,7 @@ function updateAccount(account, mark, snapshot, session, allowEntries, insertFil
       };
       let shares = size(cash, cash + heldValue());
       if (Object.keys(held).length >= config.positions) {
-        const weakest = Object.entries(held).filter(([symbol, p]) => !entered.has(symbol) &&
+        const weakest = Object.entries(held).filter(([symbol, p]) => !entered.has(symbol) && fresh(symbol) &&
           snapshot.at - p.enteredAt >= config.minHold * minute).sort(([a], [b]) =>
           (best.get(a)?.priority ?? 0) - (best.get(b)?.priority ?? 0))[0];
         if (!weakest || fills + 2 > config.maxFills ||
@@ -153,21 +154,20 @@ function updateAccount(account, mark, snapshot, session, allowEntries, insertFil
       const cost = shares * price * fee;
       cash -= shares * price + cost;
       held[ticker] = { shares, average: price * (1 + fee), last: q.mid, markAt: q.at, assetType: q.assetType,
-        enteredAt: snapshot.at, session: session.date, method, edge, samples, sourceModel };
-      insertFill(account.id, session.date, stamp, ticker, q.assetType, shares, price, cost, "Qualified entry",
+        enteredAt: snapshot.at, session: day.date, method, edge, samples, sourceModel };
+      insertFill(account.id, day.date, stamp, ticker, q.assetType, shares, price, cost, "Qualified entry",
         method, edge, samples, sourceModel);
       entered.add(ticker);
       fills++;
     }
   }
 
-  equity = cash + heldValue();
-  const peak = Math.max(account.peak, equity);
-  const status = riskHalt ? "Daily loss limit" : Object.keys(held).length ? marksFresh() ? "Managing positions" : "Waiting for fresh position marks"
-    : allowEntries ? flatten ? "Session closed in cash" : "Awaiting a qualifying entry" : "Entries paused";
-  const final = afterClose && Object.values(held).every((p) => p.markAt <= session.close && p.markAt >= session.close - 2 * minute);
-  return { cash, equity, peak, drawdown: Math.min(account.drawdown, equity / peak - 1), held, base, stamp, fills, final,
-    halted: riskHalt || equity <= base * (1 - config.lossLimit), status };
+  const value = cash + heldValue();
+  const peak = Math.max(account.peak, value);
+  const status = !marksFresh() ? "Waiting for fresh position marks" : riskHalt ? "Daily loss limit"
+    : Object.keys(held).length ? "Managing positions" : allowEntries ? "Awaiting a qualifying entry" : "Entries paused";
+  return { cash, equity: value, peak, drawdown: Math.min(account.drawdown, value / peak - 1), held, base, stamp, fills,
+    halted: riskHalt || value <= base * (1 - config.lossLimit), status };
 }
 
 export function createDynamicPaper({ dataDir, loadSession, loadMarket, now = Date.now, log = () => {},
@@ -223,41 +223,57 @@ export function createDynamicPaper({ dataDir, loadSession, loadMarket, now = Dat
 
   async function runTick() {
     const clock = now();
-    const date = sessionDate(clock);
+    const today = easternDay(clock);
+    const yesterday = sessionDate(today.start - 1);
     if (!enabled() && !read((db) => Boolean(db.prepare(`SELECT 1 FROM accounts WHERE retired_at IS NULL AND positions!='{}'
-      UNION ALL SELECT 1 FROM daily WHERE session=? AND final=0 LIMIT 1`).get(date)), false)) return;
-    const session = await loadSession(clock);
-    if (!session || clock < session.open || clock > session.close + 10 * minute) {
-      visible = { state: !session ? "No U.S. stock session" : "Waiting for the stock session" };
+      UNION ALL SELECT 1 FROM daily WHERE session>=? AND final=0 LIMIT 1`).get(yesterday)), false)) return;
+    let session, calendarIssue;
+    try { session = await loadSession(clock); }
+    catch { calendarIssue = "Equity calendar unavailable"; }
+    if (!equityWindow(session, clock) && !read((db) => Boolean(db.prepare("SELECT 1 FROM accounts WHERE retired_at IS NULL LIMIT 1").get()), false)) {
+      visible = { state: "Waiting for the first U.S. trading session", quoteStatus: calendarIssue };
       return;
     }
     const snapshot = await loadMarket(session);
-    if (snapshot.at > session.close + 10 * minute) return;
+    const day = easternDay(snapshot.at);
+    const equity = equityWindow(session, snapshot.at);
     const stamp = new Date(snapshot.at).toISOString();
     const result = write((db) => {
       const entries = !!db.prepare("SELECT enabled FROM program WHERE id=1").get().enabled;
-      if (!db.prepare("INSERT OR IGNORE INTO snapshots VALUES(?,?)").run(session.date, Math.floor(snapshot.at / cadence)).changes) return null;
-      const added = entries && snapshot.at < session.close ? startCohort(db, session, stamp) : 0;
+      if (!db.prepare("INSERT OR IGNORE INTO snapshots VALUES(?,?)").run(day.date, Math.floor(snapshot.at / cadence)).changes) return null;
+      const added = entries && equity && session.date === day.date ? startCohort(db, session, stamp) : 0;
       const fill = db.prepare(`INSERT INTO fills(account,session,at,ticker,asset_type,shares,fill_price,execution_cost,reason,
         method,estimated_edge,samples,source_model) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`);
       const mark = db.prepare("SELECT * FROM daily WHERE account=? AND session=?");
+      const priorDay = sessionDate(day.start - 1);
+      const finalize = db.prepare("UPDATE daily SET final=1 WHERE account=? AND session=? AND final=0");
       const update = db.prepare("UPDATE accounts SET cash=?,equity=?,peak=?,drawdown=?,positions=?,updated_at=?,status=? WHERE id=?");
       const close = db.prepare(`INSERT INTO daily VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(account,session)
-        DO UPDATE SET equity=excluded.equity,at=excluded.at,final=excluded.final,fill_count=excluded.fill_count,halted=excluded.halted`);
+        DO UPDATE SET equity=CASE WHEN daily.final=0 THEN excluded.equity ELSE daily.equity END,
+          at=CASE WHEN daily.final=0 THEN excluded.at ELSE daily.at END,fill_count=excluded.fill_count,halted=excluded.halted`);
       let trades = 0;
       for (const account of db.prepare("SELECT * FROM accounts WHERE retired_at IS NULL ORDER BY id").all()) {
-        const prior = mark.get(account.id, session.date);
-        if (prior?.final || (!entries && !prior && account.positions === "{}")) continue;
-        const row = updateAccount(account, prior, snapshot, session, entries, (...args) => { fill.run(...args); trades++; });
+        const prior = mark.get(account.id, day.date);
+        if (!prior) {
+          const previous = mark.get(account.id, priorDay);
+          if (previous && !previous.final) {
+            const positions = Object.values(JSON.parse(account.positions));
+            if (!positions.length || positions.every((p) => p.assetType === "CRYPTO" &&
+                p.markAt >= day.start - 2 * minute && p.markAt < day.start)) finalize.run(account.id, priorDay);
+          }
+        }
+        if (!entries && !prior && account.positions === "{}") continue;
+        const row = updateAccount(account, prior, snapshot, day, equity, entries, (...args) => { fill.run(...args); trades++; });
         update.run(row.cash, row.equity, row.peak, row.drawdown, JSON.stringify(row.held), row.stamp, row.status, account.id);
-        close.run(account.id, session.date, row.base, row.equity, row.stamp, Number(row.final), row.fills, Number(row.halted));
+        close.run(account.id, day.date, row.base, row.equity, row.stamp, 0, row.fills, Number(row.halted));
       }
       return { added, trades };
     });
     if (result?.added) log("info", "Dynamic paper cohort funded", { session: session.date, accounts: result.added });
-    visible = { state: snapshot.at >= session.close ? "Session ended" : snapshot.quotes.size ? "Scanning live opportunities" : "Waiting for fresh quotes",
-      at: stamp, session: session.date, quotes: snapshot.quotes.size, candidates: snapshot.candidates.length,
-      modelsScanned: snapshot.scanned, pricedUniverse: snapshot.inputs, quoteStatus: snapshot.quoteStatus, fills: result?.trades };
+    visible = { state: snapshot.quotes.size ? "Scanning live opportunities" : "Waiting for fresh quotes",
+      market: equity ? `Equities ${equity.kind} and spot crypto` : "Spot crypto only",
+      at: stamp, session: day.date, quotes: snapshot.quotes.size, candidates: snapshot.candidates.length,
+      modelsScanned: snapshot.scanned, pricedUniverse: snapshot.inputs, quoteStatus: calendarIssue ?? snapshot.quoteStatus, fills: result?.trades };
   }
 
   function tick() {
@@ -281,19 +297,24 @@ export function createDynamicPaper({ dataDir, loadSession, loadMarket, now = Dat
     return status();
   }
 
-  function summary(row, closed) {
+  function summary(row, closed, live) {
     const positions = Object.entries(JSON.parse(row.positions)).map(([ticker, p]) => ({ ticker, shares: p.shares,
       last: p.last, marketValue: p.last * p.shares, average: p.average, assetType: p.assetType, method: p.method }));
     return { family: "dynamic", id: row.id, name: `Dynamic day trader #${row.id}`, label: `Dynamic paper · ${row.session}`,
       status: row.status, archived: !!row.retired_at, equity: row.equity, asOf: row.updated_at ?? row.session, cash: row.cash, positions,
       dailyReturn: closed?.base > 0 ? closed.equity / closed.base - 1 : null, dailyDate: closed?.session,
+      intradayReturn: live?.base > 0 && row.status !== "Waiting for fresh position marks" ? row.equity / live.base - 1 : null,
+      intradayDate: live?.session,
       forwardReturn: row.equity / capital - 1, maxDrawdown: row.drawdown };
   }
 
   function summaries() {
-    return read((db) => db.prepare(`SELECT a.*,d.session AS closed_date,d.equity AS close_equity,d.base AS close_base FROM accounts a
+    return read((db) => db.prepare(`SELECT a.*,d.session AS closed_date,d.equity AS close_equity,d.base AS close_base,
+      l.session AS live_date,l.base AS live_base FROM accounts a
+      LEFT JOIN daily l ON l.account=a.id AND l.session=?
       LEFT JOIN daily d ON d.account=a.id AND d.session=(SELECT session FROM daily WHERE account=a.id AND final=1 ORDER BY session DESC LIMIT 1)`)
-      .all().map((row) => summary(row, { session: row.closed_date, base: row.close_base, equity: row.close_equity })), []);
+      .all(sessionDate(now())).map((row) => summary(row, { session: row.closed_date, base: row.close_base, equity: row.close_equity },
+        { session: row.live_date, base: row.live_base })), []);
   }
 
   function model(id) {
@@ -305,13 +326,12 @@ export function createDynamicPaper({ dataDir, loadSession, loadMarket, now = Dat
       const trades = db.prepare(`SELECT ticker,shares,fill_price,execution_cost,at AS fill_date,reason,method,estimated_edge,samples,
         source_model,asset_type FROM fills WHERE account=? ORDER BY id DESC`).all(row.id);
       for (const fill of trades) fill.action = fill.shares > 0 ? "Buy" : "Sell";
-      const view = summary(row, history.findLast((m) => m.final));
+      const view = summary(row, history.findLast((m) => m.final), history.findLast((m) => m.session === sessionDate(now())));
       const settings = JSON.parse(row.config);
-      const latest = history.at(-1);
       return { ...view, trades, cashEvents: [], settings, rules, downloads: [{ key: "dynamic-equity", label: "Paper session equity" }],
         periods: [], facts: view.positions.map(({ ticker, method }) => ({ ticker, signal: method })),
         evidence: [{ label: "Funding session", value: row.session }, { label: "Historical estimate", value: "Same signal, next completed close; shrunk toward zero" }],
-        dynamicHistory: history, intradayReturn: latest?.base > 0 ? latest.equity / latest.base - 1 : null,
+        dynamicHistory: history,
         accounting: { initialEquity: capital, cash: row.cash, markedValue: row.equity - row.cash,
           equity: row.equity, change: row.equity - capital, fillCount: trades.length, asOf: view.asOf, source: "Dynamic paper fill ledger" },
         evidenceMetadata: { capital: { initial: capital }, forwardStart: row.session, hasForward: history.length > 0,

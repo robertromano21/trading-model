@@ -354,20 +354,26 @@ export function createStrategySearch({ dataDir, stateDir = dataDir, quant, env =
     return list();
   }
 
-  function list({ sort, direction = "desc", query = "", minCagr = "", offset = 0, limit = 30, archived, holdings } = {},
+  function list({ sort, direction = "desc", query = "", minCagr = "", offset = 0, limit = 30, archived, holdings, family } = {},
     otherModels = null) {
     const workload = availability();
     availableClose ??= availablePaperClose(dataDir, now());
-    const returnSession = availableClose;
-    const forSession = (model) => model.dailyDate === returnSession && returnSession ? model
-      : { ...model, lastDailyReturn: model.dailyReturn, dailyReturn: null };
+    const dynamicOnly = Boolean(otherModels && family === "dynamic");
+    const returnSession = dynamicOnly ? dateFormat.format(now()) : availableClose;
+    const forSession = (model) => {
+      if (dynamicOnly && model.intradayDate === returnSession) {
+        return { ...model, dailyReturn: model.intradayReturn, dailyDate: returnSession };
+      }
+      return model.dailyDate === returnSession && returnSession ? model
+        : { ...model, lastDailyReturn: model.dailyReturn, dailyReturn: null };
+    };
     if (!Object.hasOwn(order, sort) && !(otherModels && sort === "holdout")) sort = otherModels ? "dailyReturn" : "backtestCagr";
     const column = order[sort] ?? "NULL";
     const text = String(query).trim().slice(0, 80).toLowerCase();
     const holdingsMask = holdingsFilter(holdings);
     const floor = Number(minCagr);
     const growthFilter = minCagr !== "" && Number.isFinite(floor);
-    const other = otherModels?.filter((model) => (!model.archived || archived === "1") &&
+    const other = otherModels?.filter((model) => (!dynamicOnly || model.family === "dynamic") && (!model.archived || archived === "1") &&
       (holdingsMask == null || model.holdingsMask === holdingsMask) &&
       (!growthFilter || Number.isFinite(model.backtestCagr) && model.backtestCagr >= floor) &&
       `${model.id} ${model.name} ${model.label ?? ""} ${model.family}`.toLowerCase().includes(text)).map(forSession) ?? [];
@@ -380,7 +386,7 @@ export function createStrategySearch({ dataDir, stateDir = dataDir, quant, env =
       const nameFilter = pattern !== "%%";
       const args = [...(nameFilter ? [pattern, pattern] : []), ...(growthFilter ? [floor] : []),
         ...(holdingsMask == null ? [] : [holdingsMask])];
-      const where = "t.status='complete'" + (nameFilter ? " AND (t.name LIKE ? OR CAST(t.id AS TEXT) LIKE ?)" : "") +
+      const where = (dynamicOnly ? "0" : "t.status='complete'") + (nameFilter ? " AND (t.name LIKE ? OR CAST(t.id AS TEXT) LIKE ?)" : "") +
         (growthFilter ? " AND t.cagr>=?" : "") + (holdingsMask == null ? "" : " AND a.holdings_mask=?");
       const countFrom = holdingsMask == null ? "trials t" : "generated_accounts a JOIN trials t ON t.id=a.trial";
       const found = db.prepare(`SELECT count(*) AS n FROM ${countFrom} WHERE ${where}`).get(...args).n;
@@ -418,7 +424,7 @@ export function createStrategySearch({ dataDir, stateDir = dataDir, quant, env =
     });
     return { enabled: true, found: other.length, models: page ? [] : mergePage([]), counts: {},
       pool: { workers: workersLimit, active: tasks.size, limit: workload.limit, reason: workload.reason, runtimeIssue, requeuedRuntime, contention }, ...page,
-      forcedOff, waiting, returnSession, gridVersion, total: searchSize, offset, limit };
+      forcedOff, waiting, returnSession, dynamicOnly, gridVersion, total: searchSize, offset, limit };
   }
 
   function result(id) {

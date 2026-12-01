@@ -13,6 +13,7 @@ const previous = document.getElementById("generated-previous");
 const next = document.getElementById("generated-next");
 const page = document.getElementById("generated-page");
 const growth = document.getElementById("generated-cagr");
+const dynamicFilter = document.getElementById("model-dynamic");
 const dynamicToggle = document.getElementById("dynamic-toggle");
 const dynamicStatus = document.getElementById("dynamic-status");
 const groups = { stocks: "Stock shadow", active: "Stock paper", crypto: "Crypto daily", intraday: "Crypto intraday",
@@ -69,7 +70,9 @@ function show() {
       const n = m[key];
       const val = !Number.isFinite(n) ? "—" : key === "equity" ? money.format(n)
         : /sharpe|walkForward|holdout/.test(key) ? n.toFixed(2) : percent.format(n);
-      const date = Number.isFinite(m.lastDailyReturn) ? `${percent.format(m.lastDailyReturn)} on ${m.dailyDate}` : m.dailyDate;
+      const date = Number.isFinite(m.intradayReturn) && !generated.dynamicOnly && m.intradayDate !== generated.returnSession
+        ? `Live ${percent.format(m.intradayReturn)} · ${m.intradayDate}`
+        : Number.isFinite(m.lastDailyReturn) ? `${percent.format(m.lastDailyReturn)} on ${m.dailyDate}` : m.dailyDate;
       const sub = key === "dailyReturn" ? date : key === "backtestCagr" ? m.backtestCagrNote
         : key === "backtestReturn" && Number.isFinite(n) ? m.backtestLabel : "";
       cell(row, val, sub);
@@ -84,7 +87,7 @@ function show() {
   next.disabled = first + shown.length >= count;
   page.textContent = `${first + 1}–${first + shown.length} of ${count.toLocaleString()}`;
   note.textContent = generated?.returnSession
-    ? `${count.toLocaleString()} matching strategies · Daily return ranks for ${generated.returnSession}`
+    ? `${count.toLocaleString()} matching strategies · ${generated.dynamicOnly ? "Live daily returns" : "Daily return ranks"} for ${generated.returnSession}`
     : `${count.toLocaleString()} matching strategies · Waiting for a completed market session`;
   if (!shown.length) list.append(el("p", "No paper models match this view."));
 }
@@ -135,7 +138,8 @@ async function loadGenerated(force = false) {
   loading?.abort();
   const ctrl = loading = new AbortController();
   const params = new URLSearchParams({
-    scope: "all", sort, direction: descending ? "desc" : "asc", offset, query: search.value, minCagr: growth.value,
+    scope: "all", sort, direction: descending ? "desc" : "asc", offset, query: search.value,
+    family: dynamicFilter?.checked ? "dynamic" : "", minCagr: dynamicFilter?.checked ? "" : growth.value,
     holdings: holdings.filter((box) => box.checked).map((box) => box.value).join(","), archived: archive?.checked ? "1" : "0", limit: 30,
   });
   try {
@@ -144,7 +148,8 @@ async function loadGenerated(force = false) {
     const data = await response.json();
     if (ctrl.signal.aborted) return;
     const tableChanged = JSON.stringify(generated?.models) !== JSON.stringify(data.models) ||
-      generated?.offset !== data.offset || generated?.found !== data.found || generated?.returnSession !== data.returnSession;
+      generated?.offset !== data.offset || generated?.found !== data.found || generated?.returnSession !== data.returnSession ||
+      generated?.dynamicOnly !== data.dynamicOnly;
     generated = data;
     showSearchStatus();
     if (force || tableChanged) show();
@@ -164,6 +169,7 @@ if (dynamicToggle && dynamicStatus) {
         `${dynamic.activeAccounts.toLocaleString()} / ${dynamic.activeLimit.toLocaleString()} active accounts`,
         dynamic.accounts > dynamic.activeAccounts ? `${(dynamic.accounts - dynamic.activeAccounts).toLocaleString()} retired` : "",
         dynamic.enabled ? dynamic.state || "Starting" : "Entries paused",
+        dynamic.enabled && dynamic.market,
         dynamic.enabled && dynamic.quotes != null ? `${dynamic.quotes} live quotes · ${dynamic.candidates} qualifying signals` : "",
         dynamic.enabled && dynamic.modelsScanned != null ? `${dynamic.modelsScanned.toLocaleString()} published models checked` : "",
         dynamic.quoteStatus || dynamic.error,
@@ -184,12 +190,6 @@ if (dynamicToggle && dynamicStatus) {
       dynamicToggle.disabled = false;
     }
   });
-  document.getElementById("dynamic-leaderboard").addEventListener("click", () => {
-    search.value = "Dynamic day trader";
-    offset = 0;
-    void loadGenerated(true);
-    board.scrollIntoView();
-  });
   void refresh();
   setInterval(() => { if (!document.hidden) void refresh(); }, 5000);
 }
@@ -201,6 +201,10 @@ if (board) {
   };
   search.addEventListener("input", applyFilters);
   archive?.addEventListener("change", applyFilters);
+  dynamicFilter?.addEventListener("change", () => {
+    growth.disabled = dynamicFilter.checked;
+    applyFilters();
+  });
   growth.addEventListener("change", applyFilters);
   for (const box of holdings) box.addEventListener("change", () => {
     if (box.checked) for (const other of holdings) {

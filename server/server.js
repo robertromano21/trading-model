@@ -417,10 +417,10 @@ app.get("/api/paper/forward-risk.csv", (_request, response) => {
 });
 const paperModelSummaries = () => paperModels.catalog().models.map(paperModels.displayModel).map((model) => {
   const { family, id, name, label, status, rank, walkForward, holdout, backtestReturn, backtestCagr, backtestCagrNote, backtestLabel,
-    dailyReturn, dailyDate, forwardReturn, maxDrawdown, equity, asOf, archived } = model;
+    dailyReturn, dailyDate, intradayReturn, intradayDate, forwardReturn, maxDrawdown, equity, asOf, archived } = model;
   const holdingsMask = paperHoldingsMask(model.positions, family);
   return { family, id, name, label, status, rank, walkForward, holdout, backtestReturn, backtestCagr, backtestCagrNote, backtestLabel,
-    dailyReturn, dailyDate, forwardReturn, maxDrawdown, equity, asOf, archived,
+    dailyReturn, dailyDate, intradayReturn, intradayDate, forwardReturn, maxDrawdown, equity, asOf, archived,
     holdingsMask, holdingTypes: paperHoldingTypes(holdingsMask) };
 });
 app.get("/api/paper/models", (_request, response) => response.json(paperModelSummaries()));

@@ -357,6 +357,26 @@ test("a new imported close wakes paper catch-up and updates marked ledgers befor
   }
 });
 
+test("the dynamic-only filter ranks today's live marks while the combined board uses completed dates", async () => {
+  const dataDir = fixture();
+  addClose(dataDir, "2026-11-27");
+  const worker = createStrategySearch({ dataDir, now, env: {}, quant: { run: async (_op, args) => replay(args, .15) } });
+  await worker.step();
+  const models = [
+    { family: "dynamic", id: 1, name: "Dynamic #1", dailyDate: "2026-11-27", dailyReturn: .05, intradayDate: "2026-11-28", intradayReturn: -.01 },
+    { family: "dynamic", id: 2, name: "Dynamic #2", dailyDate: "2026-11-27", dailyReturn: .02, intradayDate: "2026-11-28", intradayReturn: .04 },
+    { family: "crypto", id: 3, name: "Crypto #3", dailyDate: "2026-11-27", dailyReturn: .06 },
+  ];
+  const all = worker.list({}, models);
+  assert.equal(all.returnSession, "2026-11-27");
+  assert.deepEqual(all.models.slice(0, 3).map((row) => row.id), [3, 1, 2]);
+  const live = worker.list({ family: "dynamic" }, models);
+  assert.equal(live.returnSession, "2026-11-28");
+  assert.deepEqual(live.models.map((row) => row.id), [2, 1]);
+  assert.equal(live.models[0].dailyReturn, .04);
+  assert.equal(live.found, 2);
+});
+
 test("holding classes use exposure, include shorts, and distinguish missing snapshots from flat accounts", () => {
   assert.deepEqual(paperHoldingTypes(paperHoldingsMask([
     { ticker: "TLT", shares: 8 }, { ticker: "SBIT", shares: -1 }, { ticker: "GLD", shares: 1 },

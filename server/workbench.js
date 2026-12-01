@@ -199,7 +199,8 @@ export function createWorkbench({ root, dataDir, python = "python", log = () => 
       open: q.openPrice ?? null, high: q.highPrice ?? null, low: q.lowPrice ?? null, prevClose: prev, volume: q.totalVolume ?? null,
       change: q.netChange ?? (last != null && prev ? last - prev : null),
       changePct: q.netPercentChange ?? (last != null && prev ? (last / prev - 1) * 100 : null),
-      quoteTime: q.quoteTime ?? null, tradeTime: q.tradeTime ?? null, delayed: raw.realtime === false, description: ref.description ?? null,
+      quoteTime: q.quoteTime ?? null, tradeTime: q.tradeTime ?? null, bidTime: q.bidTime ?? null, askTime: q.askTime ?? null,
+      delayed: raw.realtime === false, description: ref.description ?? null,
       week52High: q["52WeekHigh"] ?? null, week52Low: q["52WeekLow"] ?? null };
   }
 
