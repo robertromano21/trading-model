@@ -37,8 +37,15 @@ export const TASKS = {
     steps: [["schwab_daily.py", ["backfill", "--budget-minutes", "20", "--ok-if-auth-missing"]]] },
 };
 
+export function needsLaunchCatchup(last, close) {
+  const through = last?.swingAsOf ?? last?.swarm?.end;
+  return !(last?.ok === true && /^\d{4}-\d{2}-\d{2}$/.test(through ?? "") &&
+    /^\d{4}-\d{2}-\d{2}$/.test(close ?? "") && through >= close);
+}
+
 export function createAutopilot({ root, dataDir, python = "python", port = 3003, log = () => {}, env = process.env, advanceExperiments = null, advanceResearch = null, reviewPromotion = null,
-  spawnImpl = spawn, now = () => Date.now(), syncPrices = null, fetchImpl = globalThis.fetch, sqlite = null, memoryIngest = null } = {}) {
+  spawnImpl = spawn, now = () => Date.now(), syncPrices = null, fetchImpl = globalThis.fetch, sqlite = null, memoryIngest = null,
+  latestPaperClose = () => null } = {}) {
   const engineDir = join(root, "engine");
   const settingsPath = join(dataDir, "Research", "autopilot.json");
   const chatPath = join(dataDir, "chat_log.sqlite3");
@@ -145,6 +152,7 @@ export function createAutopilot({ root, dataDir, python = "python", port = 3003,
         try {
           const parsed = JSON.parse(r.out.slice(r.out.indexOf("{")));
           record.summary = parsed.lastRun?.message ?? parsed.message ?? record.summary;
+          if (script === "paper_trader.py" && parsed.result?.asof) record.swingAsOf = parsed.result.asof;
           if (scheduledClose && parsed.status === "closed") {
             record.ok = true;
             return record;
@@ -262,7 +270,7 @@ export function createAutopilot({ root, dataDir, python = "python", port = 3003,
     return null;
   }
   function nextTimes(clock) {
-    return { swingCatchUpOnLaunch: "3 minutes after launch", priceSync: "21:05 ET weekdays", swing: "21:30 ET weekdays",
+    return { swingCatchUpOnLaunch: "3 minutes after launch if a completed close needs processing", priceSync: "21:05 ET weekdays", swing: "21:30 ET weekdays",
       schwabDaily: "22:15 ET weekdays (incremental, 20-minute budget)", daytradeWatch: "every 5 min during NYSE sessions",
       cryptoIntraday: cryptoEnabled() ? "every 5 min, 24/7" : "disabled", daytradeClose: "10 min after NYSE close", now: `${clock.date} ${String(Math.floor(clock.minute / 60)).padStart(2, "0")}:${String(clock.minute % 60).padStart(2, "0")} ET` };
   }
@@ -288,7 +296,12 @@ export function createAutopilot({ root, dataDir, python = "python", port = 3003,
     if (state.timer) return;
     log("info", "Autopilot ready", { enabled: enabled(), forcedOff });
     state.launchTimer = setTimeout(() => {
-      if (enabled()) runTask("swing", "launch catch-up").catch(() => {});
+      if (!enabled()) return;
+      let close;
+      try { close = latestPaperClose(); }
+      catch (error) { log("warn", "Could not check whether launch swing is current", { error: error.message }); }
+      if (needsLaunchCatchup(state.last.swing, close)) runTask("swing", "launch catch-up").catch(() => {});
+      else log("info", "Launch swing skipped because the close is already booked", { close });
     }, Number(env.TRADING_AUTOPILOT_LAUNCH_DELAY_MS ?? 180_000));
     state.timer = setInterval(() => { tick(); }, 60_000);
     state.timer.unref?.();
@@ -481,5 +494,6 @@ export function createAutopilot({ root, dataDir, python = "python", port = 3003,
     });
   }
 
-  return { mount, start, stop, status, runTask, tick, due, listChat, ask, addMessage, ingestMemory, _state: state };
+  return { mount, start, stop, status, runTask, tick, due, listChat, ask, addMessage, ingestMemory, _state: state,
+    activeTask: () => (state.running ?? state.stockWatch ?? state.cryptoIntraday)?.name ?? null };
 }

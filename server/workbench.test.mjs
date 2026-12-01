@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { createAutopilot, TASKS } from "./autopilot.js";
+import { createAutopilot, needsLaunchCatchup, TASKS } from "./autopilot.js";
 import { createLogKit } from "./logging.js";
 import { checkSchwabUrl, createWorkbench, easternClock, JOBS, pidIsAlive } from "./workbench.js";
 
@@ -128,6 +128,15 @@ test("log kit redacts secrets, compacts and filters streams", async () => {
   assert.equal((await kit.view({ date: day, level: "warn" })).entries.length, 2);
   assert.equal((await kit.view({ date: day, source: "engine:paper" })).entries.length, 1);
   assert.equal((await kit.view({ date: day, requestId: "req-12345678" })).entries[0].message, "hello");
+});
+
+test("a completed swing skips launch catch-up only when it covers the latest close", () => {
+  const previous = { ok: true, swingAsOf: "2026-11-30" };
+  assert.equal(needsLaunchCatchup(previous, "2026-11-30"), false);
+  assert.equal(needsLaunchCatchup(previous, "2026-12-01"), true);
+  assert.equal(needsLaunchCatchup(previous, null), true);
+  assert.equal(needsLaunchCatchup({ ...previous, ok: false }, "2026-11-30"), true);
+  assert.equal(needsLaunchCatchup({ ok: true, swarm: { end: "2026-11-30" } }, "2026-11-30"), false);
 });
 
 test("autopilot schedule: watch in market hours, close run after 16:10, swing after 21:30, nothing on weekends", () => {

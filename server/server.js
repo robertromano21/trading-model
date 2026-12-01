@@ -31,6 +31,7 @@ import { createMassiveKeyRoutes } from "./massive-key-routes.js";
 import { installDashboardLifecycle, CRITICAL_JOB_NAMES } from "./dashboard-lifecycle.js";
 import { createExperiments } from "./experiments.js";
 import { createStrategySearch } from "./strategy-search.js";
+import { availablePaperClose } from "./generated-paper.js";
 import { paperHoldingTypes, paperHoldingsMask } from "./paper-holdings.js";
 import { createLegacyPaperReplay } from "./legacy-paper-replay.js";
 import { createQuantRunner } from "./ai/quant.js";
@@ -637,6 +638,7 @@ createMassiveKeyRoutes({ root, log: (level, message, meta) => serverLog.log(leve
 createOptions({ root, dataDir, python, log: (level, message, meta) => serverLog.log(level, message, { source: "options", ...meta }) }).mount(app);
 // Autonomous PAPER trading (never real orders): scheduled swing + day-trader runs and the decision chat log.
 const autopilot = createAutopilot({ root, dataDir, python, port, syncPrices: () => syncPricesOnLaunch(), advanceExperiments: () => experiments.advancePublished(),
+  latestPaperClose: () => job?.status === "running" ? null : availablePaperClose(dataDir, Date.now()),
   reviewPromotion: () => paperPromotion.review({ background: true }),
   advanceResearch: () => autonomousResearch.advanceForward(),
   log: (level, message, meta) => serverLog.log(level, message, { source: "autopilot", ...meta }) });
@@ -810,7 +812,15 @@ app.post("/api/browser-logs", (request, response) => {
 // AI analyst (server/ai): Q&A, command prompt, red/green flags and the paper-trader advisory file. Advisory only.
 const aiKit = mountAi(app, { root, dataDir, python, paperModels, log: (level, message, meta) => serverLog.log(level, message, meta) });
 const strategySearch = createStrategySearch({ dataDir, quant: aiKit.quant, lastEntryReplay: true, workers: 12,
-  canRun: () => (job?.status !== "running" || job.startup) && !activeBacktest && !autopilot.status()?.running,
+  workload: () => {
+    if (activeBacktest) return { limit: 0, reason: "Waiting for the manual backtest" };
+    if (job?.status === "running" && !job.startup) return { limit: 0, reason: `Waiting for ${jobLabels[job.kind] || "the data job"}` };
+    const task = autopilot.activeTask();
+    if (task === "swing") return { limit: 2, paper: false, reason: "Swing paper is running" };
+    const reasons = { daytrade_watch: "stock intraday watch", crypto_intraday: "crypto intraday update",
+      daytrade_close: "day-trader close", schwab_daily: "Schwab daily backfill", feed: "decision feed" };
+    return task ? { limit: 0, reason: `Waiting for ${reasons[task] ?? "Autopilot"}` } : {};
+  },
   log: (level, message, meta) => serverLog.log(level, message, { source: "strategy-search", ...meta }) });
 const legacyPaper = createLegacyPaperReplay({ dataDir, catalog: paperModels.catalog,
   quant: createQuantRunner({ root, python, dataDir, script: join(root, "engine", "legacy_last_entry.py") }),

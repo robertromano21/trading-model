@@ -146,7 +146,7 @@ function checkCoverage(dataDir, design, campaign) {
 }
 
 export function createStrategySearch({ dataDir, stateDir = dataDir, quant, env = process.env, now = Date.now, canRun = () => true,
-  lastEntryReplay = false, workers = 1, paperUpdates = true, intervalMs = 400, log = () => {} }) {
+  lastEntryReplay = false, workers = 1, paperUpdates = true, intervalMs = 400, workload = () => ({}), log = () => {} }) {
   const requested = Number(env.TRADING_STRATEGY_WORKERS ?? workers);
   const workersLimit = Number.isInteger(requested) && requested >= 1 && requested <= 24 ? requested : workers;
   const file = join(stateDir, "Research", "experiments", `strategy-search-v${gridVersion}.sqlite3`);
@@ -165,6 +165,10 @@ export function createStrategySearch({ dataDir, stateDir = dataDir, quant, env =
   let timer, pending, controller, started = false, waiting = null, availableClose = null, paperStreak = 0;
   let runtimeIssue = null, repaired = false, requeuedRuntime = 0, nextPaper = 0, serviceStart = null;
   const tasks = new Map();
+  const availability = () => {
+    const { limit = workersLimit, paper = true, reason = null } = workload();
+    return { limit: canRun() ? Math.min(workersLimit, limit) : 0, paper, reason };
+  };
 
   function runtimeReady() {
     runtimeIssue = quant.checkRuntime?.() ?? null;
@@ -185,10 +189,10 @@ export function createStrategySearch({ dataDir, stateDir = dataDir, quant, env =
     return true;
   }
 
-  function claim() {
+  function claim(limit = availability().limit) {
     const cap = cutoff();
     const saved = read((db) => ({ enabled: enabledIn(db), campaign: campaignIn(db) }));
-    if (forcedOff || saved?.enabled === false || !canRun() || !runtimeReady()) return null;
+    if (forcedOff || saved?.enabled === false || limit < 1 || !runtimeReady()) return null;
     const window = saved?.campaign ?? developmentWindow(dataDir, cap);
     if (!existsSync(join(dataDir, "prices.sqlite3")) || !window || window.end > cap) {
       waiting = window?.end > cap ? "The sealed holdout now begins inside the saved development window."
@@ -197,7 +201,7 @@ export function createStrategySearch({ dataDir, stateDir = dataDir, quant, env =
     }
     return write((db) => {
       const clock = now();
-      if (!enabledIn(db) || paperLocked(db, clock) || runningIn(db, clock) >= workersLimit) return null;
+      if (!enabledIn(db) || paperLocked(db, clock) || runningIn(db, clock) >= limit) return null;
       db.prepare("INSERT OR IGNORE INTO campaign(id,warmup,start,end) VALUES(1,?,?,?)").run(window.warmup, window.start, window.end);
       const campaign = campaignIn(db);
       if (campaign.end > cap) return null;
@@ -277,9 +281,10 @@ export function createStrategySearch({ dataDir, stateDir = dataDir, quant, env =
   }
 
   async function runCycle(signal) {
-    if (signal.aborted || !canRun() || !runtimeReady()) return false;
+    const room = availability();
+    if (signal.aborted || !room.limit || !runtimeReady()) return false;
     if (existsSync(file)) availableClose = availablePaperClose(dataDir, now());
-    const advancePaper = () => paperUpdates && advanceGeneratedPaper({ write, quant, end: availableClose, now, signal, dataDir, lastEntryReplay });
+    const advancePaper = () => paperUpdates && room.paper && advanceGeneratedPaper({ write, quant, end: availableClose, now, signal, dataDir, lastEntryReplay });
     if (paperStreak < 4 && await advancePaper()) { paperStreak++; return true; }
     const paperAlreadyChecked = paperStreak < 4;
     paperStreak = 0;
@@ -302,8 +307,10 @@ export function createStrategySearch({ dataDir, stateDir = dataDir, quant, env =
   }
 
   function pump() {
-    if (pending || !runtimeReady() || !canRun()) return;
-    if (paperUpdates && now() >= nextPaper) {
+    if (pending || !runtimeReady()) return;
+    const room = availability();
+    if (!room.limit) return;
+    if (paperUpdates && room.paper && now() >= nextPaper) {
       if (tasks.size) return;
       nextPaper = now() + paperIntervalMs;
       if (existsSync(file)) {
@@ -319,8 +326,8 @@ export function createStrategySearch({ dataDir, stateDir = dataDir, quant, env =
         }
       }
     }
-    while (tasks.size < workersLimit) {
-      const trial = claim();
+    while (tasks.size < room.limit) {
+      const trial = claim(room.limit);
       if (!trial) break;
       const worker = new AbortController();
       tasks.set(worker, execute(worker.signal, trial).then((success) => {
@@ -349,6 +356,7 @@ export function createStrategySearch({ dataDir, stateDir = dataDir, quant, env =
 
   function list({ sort, direction = "desc", query = "", minCagr = "", offset = 0, limit = 30, archived, holdings } = {},
     otherModels = null) {
+    const workload = availability();
     availableClose ??= availablePaperClose(dataDir, now());
     const returnSession = availableClose;
     const forSession = (model) => model.dailyDate === returnSession && returnSession ? model
@@ -400,7 +408,7 @@ export function createStrategySearch({ dataDir, stateDir = dataDir, quant, env =
       const perMinute = elapsed >= 60_000 ? recent / (elapsed / 60_000) : null;
       const remaining = Math.max(0, searchSize - (counts.complete ?? 0) - (counts.failed ?? 0));
       return { enabled: enabledIn(db), active: workingIn(db), campaign: campaignIn(db), counts, found: found + other.length,
-        pool: { workers: workersLimit, active: runningIn(db, clock), perMinute,
+        pool: { workers: workersLimit, active: runningIn(db, clock), limit: workload.limit, reason: workload.reason, perMinute,
           etaMinutes: perMinute ? remaining / perMinute : null, requeuedRuntime, contention, runtimeIssue },
         lastFailure: db.prepare("SELECT id, name, error FROM trials WHERE status='failed' ORDER BY completed_at DESC, id DESC LIMIT 1").get(),
         lastComplete: db.prepare("SELECT id, name, cagr FROM trials WHERE status='complete' ORDER BY completed_at DESC, id DESC LIMIT 1").get(),
@@ -409,7 +417,7 @@ export function createStrategySearch({ dataDir, stateDir = dataDir, quant, env =
         models: otherModels ? mergePage(models, omitted) : models };
     });
     return { enabled: true, found: other.length, models: page ? [] : mergePage([]), counts: {},
-      pool: { workers: workersLimit, active: tasks.size, runtimeIssue, requeuedRuntime, contention }, ...page,
+      pool: { workers: workersLimit, active: tasks.size, limit: workload.limit, reason: workload.reason, runtimeIssue, requeuedRuntime, contention }, ...page,
       forcedOff, waiting, returnSession, gridVersion, total: searchSize, offset, limit };
   }
 

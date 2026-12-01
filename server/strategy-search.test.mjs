@@ -170,6 +170,35 @@ test("missing Python blocks claims, repairs only matching failures, and returns 
   assert.equal(service.list().lastFailure.error, "unrelated ENOENT");
 });
 
+test("the pool reports blocking work and honors the temporary swing limit before returning to full capacity", async () => {
+  const dataDir = fixture();
+  const runs = [];
+  const quant = { run: (_op, args, { signal }) => new Promise((resolve) => {
+    assert.equal(args.research_stage, "development");
+    runs.push(() => resolve(replay(args, .1)));
+    signal.addEventListener("abort", () => resolve({ ok: false, error: { code: "CANCELLED" } }), { once: true });
+  }) };
+  let room = { limit: 0, reason: "Waiting for the manual backtest" };
+  const worker = createStrategySearch({ dataDir, quant, env: {}, now, workers: 4, intervalMs: 5, workload: () => room });
+  worker.start();
+  try {
+    await delay(40);
+    assert.equal(runs.length, 0);
+    assert.equal(worker.list().pool.reason, room.reason);
+    room = { limit: 2, paper: false, reason: "Swing paper is running" };
+    await until(() => runs.length === 2);
+    await delay(40);
+    assert.equal(runs.length, 2);
+    assert.equal(worker.list().pool.limit, 2);
+    room = {};
+    for (const complete of runs.slice()) complete();
+    await until(() => runs.length === 6);
+    assert.equal(worker.list().pool.active, 4);
+  } finally {
+    await worker.stop();
+  }
+});
+
 test("the Python runner distinguishes a missing executable from another spawn failure", async () => {
   const root = mkdtempSync(join(tmpdir(), "strategy-runtime-"));
   const python = join(root, "missing-python.exe");

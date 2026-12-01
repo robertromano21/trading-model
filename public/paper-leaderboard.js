@@ -98,11 +98,14 @@ function showSearchStatus() {
   const phase = pool?.runtimeIssue?.message ?? (forcedOff ? "Disabled by server setting" : pool?.active
     ? enabled ? "Backtesting" : "Pausing after current trials"
     : !enabled ? "Paused" : done >= total ? "Grid complete" : paper?.activeCount ? "Updating paper ledgers"
-    : waiting || "Ready for the next backtest");
+    : pool?.reason || waiting || "Ready for the next backtest");
   const eta = pool?.etaMinutes >= 1440 ? `${(pool.etaMinutes / 1440).toFixed(1)} days` :
     pool?.etaMinutes >= 60 ? `${(pool.etaMinutes / 60).toFixed(1)} hours` : `${Math.ceil(pool?.etaMinutes)} min`;
   generatedStatus.textContent = [
     phase, pool && `${pool.active}/${pool.workers} workers active`,
+    enabled && !forcedOff && pool?.limit > 0 && pool.limit < pool.workers && pool.reason &&
+      `${pool.reason} · up to ${pool.limit} backtest workers`,
+    enabled && pool?.active > 0 && pool.limit === 0 && pool.reason,
     `${(counts.complete ?? 0).toLocaleString()} / ${total.toLocaleString()} successful`,
     `${(counts.failed ?? 0).toLocaleString()} errors`,
     pool?.perMinute != null && `${pool.perMinute.toFixed(1)} successes/min`,
