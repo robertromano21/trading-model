@@ -84,14 +84,23 @@ function show() {
 
 function showSearchStatus() {
   if (!generated) return;
-  const { enabled, forcedOff, active, campaign, counts, total, waiting, lastComplete, lastFailure, paper } = generated;
+  const { enabled, forcedOff, pool, campaign, counts, total, waiting, lastComplete, lastFailure, paper } = generated;
   toggle.disabled = !!forcedOff || changing;
   toggle.textContent = enabled ? "Pause search" : "Resume search";
   const done = (counts.complete ?? 0) + (counts.failed ?? 0);
-  const phase = forcedOff ? "Disabled by server setting" : active?.status === "running"
-    ? enabled ? `Testing #${active.id} ${active.name}` : `Pausing after #${active.id}`
-    : !enabled ? "Paused" : done >= total ? "Grid complete" : waiting || "Ready for the next backtest";
-  generatedStatus.textContent = `${phase} · ${done.toLocaleString()} / ${total.toLocaleString()} evaluated · ${(counts.failed ?? 0).toLocaleString()} errors`;
+  const phase = pool?.runtimeIssue?.message ?? (forcedOff ? "Disabled by server setting" : pool?.active
+    ? enabled ? "Backtesting" : "Pausing after current trials"
+    : !enabled ? "Paused" : done >= total ? "Grid complete" : waiting || "Ready for the next backtest");
+  const eta = pool?.etaMinutes >= 1440 ? `${(pool.etaMinutes / 1440).toFixed(1)} days` :
+    pool?.etaMinutes >= 60 ? `${(pool.etaMinutes / 60).toFixed(1)} hours` : `${Math.ceil(pool?.etaMinutes)} min`;
+  generatedStatus.textContent = [
+    phase, pool && `${pool.active}/${pool.workers} workers active`,
+    `${(counts.complete ?? 0).toLocaleString()} / ${total.toLocaleString()} successful`,
+    `${(counts.failed ?? 0).toLocaleString()} errors`,
+    pool?.perMinute != null && `${pool.perMinute.toFixed(1)} successes/min`,
+    pool?.etaMinutes != null && `ETA ${eta} at current pace`,
+    pool?.requeuedRuntime > 0 && `${pool.requeuedRuntime.toLocaleString()} runtime failures requeued`,
+  ].filter(Boolean).join(" · ");
   paperStatus.textContent = paper ? [
     `${paper.accounts.toLocaleString()} paper accounts started at $10,000`,
     `${(paper.counts["awaiting-close"] ?? 0).toLocaleString()} awaiting first close`,

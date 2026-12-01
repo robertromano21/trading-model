@@ -15,6 +15,8 @@ const testSessions = 252;
 const warmupSessions = 150;
 const timeoutMs = 120_000;
 const leaseMs = timeoutMs + 30_000;
+const paperIntervalMs = 15_000;
+const throughputWindow = 5 * 60_000;
 const dateFormat = new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York", dateStyle: "short" });
 const busy = (error) => /database is (?:locked|busy)/i.test(error.message);
 const transient = new Set(["TIMEOUT", "BAD_OUTPUT", "SPAWN_FAILED"]);
@@ -82,7 +84,9 @@ function searchStore(file, mode, perform, now, dataDir) {
 
 const enabledIn = (db) => !!db.prepare("SELECT enabled FROM settings WHERE id=1").get().enabled;
 const campaignIn = (db) => db.prepare("SELECT warmup, start, end, cursor, issued FROM campaign WHERE id=1").get();
-const workingIn = (db) => db.prepare("SELECT id, name, status, deadline FROM trials WHERE status IN ('queued','running') LIMIT 1").get();
+const workingIn = (db) => db.prepare(`SELECT id,name,status,deadline FROM trials WHERE status IN ('queued','running')
+  ORDER BY status DESC,id LIMIT 1`).get();
+const runningIn = (db, clock) => db.prepare("SELECT count(*) AS n FROM trials WHERE status='running' AND deadline>?").get(clock).n;
 
 function developmentWindow(dataDir, cutoff) {
   const path = join(dataDir, "prices.sqlite3");
@@ -141,10 +145,17 @@ function checkCoverage(dataDir, design, campaign) {
   } finally { db.close(); }
 }
 
-export function createStrategySearch({ dataDir, quant, env = process.env, now = Date.now, canRun = () => true, lastEntryReplay = false,
-  intervalMs = 1500, log = () => {} }) {
-  const file = join(dataDir, "Research", "experiments", `strategy-search-v${gridVersion}.sqlite3`);
-  const read = (fn) => searchStore(file, "read", fn), write = (fn) => searchStore(file, "write", fn, now, dataDir);
+export function createStrategySearch({ dataDir, stateDir = dataDir, quant, env = process.env, now = Date.now, canRun = () => true,
+  lastEntryReplay = false, workers = 1, paperUpdates = true, intervalMs = 400, log = () => {} }) {
+  const requested = Number(env.TRADING_STRATEGY_WORKERS ?? workers);
+  const workersLimit = Number.isInteger(requested) && requested >= 1 && requested <= 24 ? requested : workers;
+  const file = join(stateDir, "Research", "experiments", `strategy-search-v${gridVersion}.sqlite3`);
+  let contention = 0;
+  const read = (fn) => searchStore(file, "read", fn);
+  const write = (fn) => {
+    try { return searchStore(file, "write", fn, now, dataDir); }
+    catch (error) { if (busy(error)) contention++; throw error; }
+  };
   if (existsSync(file)) write((db) => { if (lastEntryReplay) queueEntryReplays(db); });
   const forcedOff = String(env.TRADING_STRATEGY_SEARCH ?? "").toLowerCase() === "off";
   const cutoff = () => {
@@ -152,11 +163,32 @@ export function createStrategySearch({ dataDir, quant, env = process.env, now = 
     return dayBefore(today < seal ? today : seal);
   };
   let timer, pending, controller, started = false, waiting = null, availableClose = null, paperStreak = 0;
+  let runtimeIssue = null, repaired = false, requeuedRuntime = 0, nextPaper = 0, serviceStart = null;
+  const tasks = new Map();
+
+  function runtimeReady() {
+    runtimeIssue = quant.checkRuntime?.() ?? null;
+    if (runtimeIssue) { repaired = false; return false; }
+    if (!repaired && existsSync(file)) {
+      const paths = [...new Set([quant.projectPython, quant.python].filter(Boolean))];
+      const recovered = paths.length ? write((db) => {
+        const repair = db.prepare(`UPDATE trials SET status='queued',token=NULL,deadline=NULL,tries=0,error=NULL,completed_at=NULL
+          WHERE status='failed' AND error=?`);
+        return paths.reduce((n, path) => n + repair.run(`spawn ${path} ENOENT`).changes, 0);
+      }) : 0;
+      if (recovered) {
+        requeuedRuntime += recovered;
+        log("info", "Requeued generated backtests after Python recovery", { recovered });
+      }
+    }
+    repaired = true;
+    return true;
+  }
 
   function claim() {
     const cap = cutoff();
     const saved = read((db) => ({ enabled: enabledIn(db), campaign: campaignIn(db) }));
-    if (forcedOff || saved?.enabled === false || !canRun()) return null;
+    if (forcedOff || saved?.enabled === false || !canRun() || !runtimeReady()) return null;
     const window = saved?.campaign ?? developmentWindow(dataDir, cap);
     if (!existsSync(join(dataDir, "prices.sqlite3")) || !window || window.end > cap) {
       waiting = window?.end > cap ? "The sealed holdout now begins inside the saved development window."
@@ -164,13 +196,14 @@ export function createStrategySearch({ dataDir, quant, env = process.env, now = 
       return null;
     }
     return write((db) => {
-      if (!enabledIn(db) || paperLocked(db, now())) return null;
+      const clock = now();
+      if (!enabledIn(db) || paperLocked(db, clock) || runningIn(db, clock) >= workersLimit) return null;
       db.prepare("INSERT OR IGNORE INTO campaign(id,warmup,start,end) VALUES(1,?,?,?)").run(window.warmup, window.start, window.end);
       const campaign = campaignIn(db);
       if (campaign.end > cap) return null;
-      const inFlight = workingIn(db);
-      if (inFlight?.deadline > now()) return null;
-      let id = inFlight?.id;
+      const queued = db.prepare("SELECT id FROM trials WHERE status='queued' ORDER BY id LIMIT 1").get();
+      const expired = db.prepare("SELECT id FROM trials WHERE status='running' AND deadline<=? ORDER BY id LIMIT 1").get(clock);
+      let id = expired?.id ?? queued?.id;
       if (!id) {
         const next = pickTrial(db, campaign);
         if (!next) return null;
@@ -182,15 +215,15 @@ export function createStrategySearch({ dataDir, quant, env = process.env, now = 
       }
       const token = randomUUID();
       const trial = db.prepare(`UPDATE trials SET status='running', token=?, deadline=?, tries=tries+1 WHERE id=?
-        RETURNING design, tries`).get(token, now() + leaseMs, id);
+        RETURNING design, tries`).get(token, clock + leaseMs, id);
       waiting = null;
       return { id, token, campaign, design: JSON.parse(trial.design), tries: trial.tries };
     });
   }
 
-  async function execute(signal) {
+  async function execute(signal, trial = null) {
     if (signal.aborted) return false;
-    const trial = claim();
+    trial ??= claim();
     if (!trial) return false;
     const { id, token, campaign, design } = trial;
     let out, report, error, retryable;
@@ -198,7 +231,7 @@ export function createStrategySearch({ dataDir, quant, env = process.env, now = 
       checkCoverage(dataDir, design, campaign);
       out = await quant.run("backtest", { wizard: true, research_stage: stage, family: design.family, params: design.params,
         tickers: design.tickers, initial_equity: design.initialEquity, allocations: design.allocations, start: campaign.warmup,
-        evaluation_start: campaign.start, end: campaign.end, development_cutoff: campaign.end }, { timeoutMs, signal });
+        evaluation_start: campaign.start, end: campaign.end, development_cutoff: campaign.end }, { timeoutMs, signal, threads: 1 });
       if (!out?.ok) throw new Error(out?.error?.message || "The backtest failed.");
       if (campaign.end > cutoff()) throw new Error("The sealed holdout changed while the backtest was running.");
       report = reportFor(out.result, campaign);
@@ -206,10 +239,15 @@ export function createStrategySearch({ dataDir, quant, env = process.env, now = 
       error = String(failure.message || failure).slice(0, 500);
       retryable = transient.has(out?.error?.code) || busy(failure);
     }
-    write((db) => {
-      if (signal.aborted || (error && retryable && trial.tries < 3)) {
+    const missingPython = out?.error?.code === "PYTHON_MISSING";
+    if (missingPython) {
+      runtimeIssue = out.error;
+      repaired = false;
+    }
+    return write((db) => {
+      if (signal.aborted || missingPython || (error && retryable && trial.tries < 3)) {
         db.prepare(`UPDATE trials SET status='queued', token=NULL, deadline=NULL, error=?, tries=tries-? WHERE id=? AND token=?`)
-          .run(signal.aborted ? null : error, Number(signal.aborted), id, token);
+          .run(signal.aborted || missingPython ? null : error, Number(signal.aborted || missingPython), id, token);
       } else if (error) {
         db.prepare(`UPDATE trials SET status='failed', token=NULL, deadline=NULL, error=?, completed_at=? WHERE id=? AND token=?`)
           .run(error, new Date(now()).toISOString(), id, token);
@@ -224,9 +262,10 @@ export function createStrategySearch({ dataDir, quant, env = process.env, now = 
           openGeneratedPaper(db, id, report.provenance.implementationSha256, clock, dataDir, p.cagr);
           if (lastEntryReplay) queueEntryReplays(db, id);
         }
+        return Boolean(saved.changes);
       }
+      return false;
     });
-    return !error;
   }
 
   function runOne(work) {
@@ -238,9 +277,9 @@ export function createStrategySearch({ dataDir, quant, env = process.env, now = 
   }
 
   async function runCycle(signal) {
-    if (signal.aborted || !canRun()) return false;
+    if (signal.aborted || !canRun() || !runtimeReady()) return false;
     if (existsSync(file)) availableClose = availablePaperClose(dataDir, now());
-    const advancePaper = () => advanceGeneratedPaper({ write, quant, end: availableClose, now, signal, dataDir, lastEntryReplay });
+    const advancePaper = () => paperUpdates && advanceGeneratedPaper({ write, quant, end: availableClose, now, signal, dataDir, lastEntryReplay });
     if (paperStreak < 4 && await advancePaper()) { paperStreak++; return true; }
     const paperAlreadyChecked = paperStreak < 4;
     paperStreak = 0;
@@ -248,14 +287,44 @@ export function createStrategySearch({ dataDir, quant, env = process.env, now = 
     return !paperAlreadyChecked && advancePaper();
   }
 
+  function reportWorkerError(error) {
+    if (!busy(error)) log("warn", "Generated strategy worker could not advance", { error: error.message });
+  }
+
+  function pump() {
+    if (pending || !runtimeReady() || !canRun()) return;
+    if (paperUpdates && now() >= nextPaper) {
+      if (tasks.size) return;
+      nextPaper = now() + paperIntervalMs;
+      if (existsSync(file)) {
+        availableClose = availablePaperClose(dataDir, now());
+        if (availableClose) {
+          runOne((signal) => advanceGeneratedPaper({ write, quant, end: availableClose, now, signal, dataDir, lastEntryReplay }))
+            .then((advanced) => {
+              if (advanced && (forcedOff || read((db) => enabledIn(db)) === false)) nextPaper = now();
+              schedule(0);
+            }).catch(reportWorkerError);
+          return;
+        }
+      }
+    }
+    while (tasks.size < workersLimit) {
+      const trial = claim();
+      if (!trial) break;
+      const worker = new AbortController();
+      tasks.set(worker, execute(worker.signal, trial).then((success) => {
+        if (success) schedule(0);
+      }).catch(reportWorkerError).finally(() => tasks.delete(worker)));
+    }
+  }
+
   function schedule(delay = intervalMs) {
     if (!started) return;
     clearTimeout(timer);
-    timer = setTimeout(async () => {
-      let advanced = false;
-      try { advanced = await runOne(runCycle); }
-      catch (error) { if (!busy(error)) log("warn", "Generated strategy worker could not advance", { error: error.message }); }
-      schedule(advanced ? intervalMs : 10_000);
+    timer = setTimeout(() => {
+      try { pump(); }
+      catch (error) { reportWorkerError(error); }
+      schedule(runtimeIssue ? 3000 : intervalMs);
     }, delay);
     timer.unref?.();
   }
@@ -307,14 +376,23 @@ export function createStrategySearch({ dataDir, quant, env = process.env, now = 
         asOf: row.as_of ?? row.completed_at, dailyDate: row.as_of, equity: row.equity, dailyReturn: row.daily_return, forwardReturn: row.forward_return,
         backtestLabel: "Generated development backtest", backtestCagr: row.cagr, backtestReturn: row.total_return,
         walkForward: row.sharpe, maxDrawdown: row.drawdown, holdingTypes: paperHoldingTypes(row.holdings_mask) }));
+      const clock = now();
+      const elapsed = serviceStart == null ? 0 : Math.min(throughputWindow, clock - serviceStart);
+      const recent = elapsed >= 60_000 ? db.prepare(`SELECT count(*) AS n FROM trials
+        WHERE status='complete' AND completed_at>? AND completed_at<=?`).get(new Date(clock - elapsed).toISOString(), new Date(clock).toISOString()).n : 0;
+      const perMinute = elapsed >= 60_000 ? recent / (elapsed / 60_000) : null;
+      const remaining = Math.max(0, searchSize - (counts.complete ?? 0) - (counts.failed ?? 0));
       return { enabled: enabledIn(db), active: workingIn(db), campaign: campaignIn(db), counts, found: found + other.length,
+        pool: { workers: workersLimit, active: runningIn(db, clock), perMinute,
+          etaMinutes: perMinute ? remaining / perMinute : null, requeuedRuntime, contention, runtimeIssue },
         lastFailure: db.prepare("SELECT id, name, error FROM trials WHERE status='failed' ORDER BY completed_at DESC, id DESC LIMIT 1").get(),
         lastComplete: db.prepare("SELECT id, name, cagr FROM trials WHERE status='complete' ORDER BY completed_at DESC, id DESC LIMIT 1").get(),
         paper: { ...generatedPaperStatus(db, availableClose, now()), pendingEntries: lastEntryReplay
           ? db.prepare("SELECT count(*) AS n FROM generated_entry_replays WHERE state='pending'").get().n : 0 },
         models: otherModels ? mergePage(models, omitted) : models };
     });
-    return { enabled: true, found: other.length, models: page ? [] : mergePage([]), counts: {}, ...page,
+    return { enabled: true, found: other.length, models: page ? [] : mergePage([]), counts: {},
+      pool: { workers: workersLimit, active: tasks.size, runtimeIssue, requeuedRuntime, contention }, ...page,
       forcedOff, waiting, gridVersion, total: searchSize, offset, limit };
   }
 
@@ -338,7 +416,13 @@ export function createStrategySearch({ dataDir, quant, env = process.env, now = 
 
   return {
     list, result, priorLedgers, configure, step: () => runOne(execute), cycle: () => runOne(runCycle),
-    start() { if (!started) { started = true; schedule(0); } },
-    async stop() { started = false; clearTimeout(timer); controller?.abort(); await pending; },
+    start() { if (!started) { started = true; serviceStart = now(); schedule(0); } },
+    async stop() {
+      started = false;
+      clearTimeout(timer);
+      controller?.abort();
+      for (const worker of tasks.keys()) worker.abort();
+      await Promise.allSettled([pending, ...tasks.values()]);
+    },
   };
 }

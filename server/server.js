@@ -788,7 +788,7 @@ app.post("/api/browser-logs", (request, response) => {
 
 // AI analyst (server/ai): Q&A, command prompt, red/green flags and the paper-trader advisory file. Advisory only.
 const aiKit = mountAi(app, { root, dataDir, python, paperModels, log: (level, message, meta) => serverLog.log(level, message, meta) });
-const strategySearch = createStrategySearch({ dataDir, quant: aiKit.quant, lastEntryReplay: true,
+const strategySearch = createStrategySearch({ dataDir, quant: aiKit.quant, lastEntryReplay: true, workers: 12,
   canRun: () => (job?.status !== "running" || job.startup) && !activeBacktest && !autopilot.status()?.running,
   log: (level, message, meta) => serverLog.log(level, message, { source: "strategy-search", ...meta }) });
 const legacyPaper = createLegacyPaperReplay({ dataDir, catalog: paperModels.catalog,

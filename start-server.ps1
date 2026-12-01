@@ -14,6 +14,8 @@ Select Update Excel with latest session to refresh the workbook.
 Stop the server with Ctrl+C, or close the last dashboard browser tab
 (it exits after a short grace period so reloads and other tabs stay up).
 Set DASHBOARD_AUTO_SHUTDOWN=off to keep it running with no tab open.
+-Overnight keeps the dashboard running with no browser tabs until you stop it.
+-StrategyWorkers overrides the number of concurrent generated backtests for this launch.
 A long Schwab daily backfill keeps running after the dashboard exits.
 Use -NoBrowser to skip opening localhost.
 The default launch reuses a running dashboard or picks a free port when
@@ -24,7 +26,10 @@ Run this script as .\start-server.ps1 (note the backslash).
 param(
     [ValidateRange(1, 65535)]
     [int]$Port = 3003,
-    [switch]$NoBrowser
+    [switch]$NoBrowser,
+    [switch]$Overnight,
+    [ValidateRange(1, 24)]
+    [int]$StrategyWorkers
 )
 
 $ErrorActionPreference = 'Stop'
@@ -58,6 +63,9 @@ while (Test-LocalPortInUse $Port) {
             # A different service may own this port.
         }
         if ($health.service -eq 'prices-dashboard') {
+            if ($Overnight -or $StrategyWorkers) {
+                throw "Prices Dashboard is already running on port $Port. Stop it with Ctrl+C before applying different launch settings."
+            }
             $localVersion = (Get-FileHash -LiteralPath (Join-Path $serverDirectory 'server.js') -Algorithm SHA256).Hash
             if ($health.serverVersion -ne $localVersion) {
                 throw "An older Prices Dashboard is running on port $Port. Stop it with Ctrl+C in its PowerShell window and run start-server.ps1 again."
@@ -88,11 +96,15 @@ $python = $runtime.Python
 $previousPython = $env:PRICES_PYTHON
 $previousPort = $env:PRICES_PORT
 $previousBrowser = $env:PRICES_OPEN_BROWSER
+$previousStrategyWorkers = $env:TRADING_STRATEGY_WORKERS
+$previousAutoShutdown = $env:DASHBOARD_AUTO_SHUTDOWN
 Push-Location -LiteralPath $serverDirectory
 try {
     $env:PRICES_PYTHON = $python
     $env:PRICES_PORT = "$Port"
     $env:PRICES_OPEN_BROWSER = if ($NoBrowser) { '0' } else { '1' }
+    if ($StrategyWorkers) { $env:TRADING_STRATEGY_WORKERS = "$StrategyWorkers" }
+    if ($Overnight) { $env:DASHBOARD_AUTO_SHUTDOWN = 'off' }
     & $node (Join-Path $serverDirectory 'server.js')
     if ($LASTEXITCODE -ne 0) { throw "The Node.js server stopped with exit code $LASTEXITCODE." }
 }
@@ -101,4 +113,6 @@ finally {
     $env:PRICES_PYTHON = $previousPython
     $env:PRICES_PORT = $previousPort
     $env:PRICES_OPEN_BROWSER = $previousBrowser
+    $env:TRADING_STRATEGY_WORKERS = $previousStrategyWorkers
+    $env:DASHBOARD_AUTO_SHUTDOWN = $previousAutoShutdown
 }

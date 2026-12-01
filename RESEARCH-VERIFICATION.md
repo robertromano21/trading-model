@@ -51,6 +51,27 @@ An isolated dashboard replay used local prices and two $10,000 accounts opened a
 
 ### Continuous generated paper accounts
 
+#### Generated backtest worker benchmark
+
+The November 30, 2026 benchmark ran on a Windows PC with an Intel Core Ultra 9 275HX, 24 logical processors, and 31.4 GiB usable RAM. Each worker count tested the same 36 saved configurations against local prices using separate trial databases. The recorded campaign used November 26, 2024 for warmup and July 8, 2025 through July 8, 2026 for evaluation. Saved metrics and data fingerprints matched serial results for all 36 configurations at every worker count.
+
+| Workers | Successes/min | Trial median / p95 | System CPU median / p95 | Minimum available RAM | Status HTTP p95 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 21.3 | 2.58 / 3.83 s | 24% / 35% | 14.5 GiB | 4.5 ms |
+| 4 | 63.6 | 3.46 / 4.88 s | 39% / 46% | 14.1 GiB | 5.4 ms |
+| 8 | 93.4 | 4.53 / 6.23 s | 51% / 59% | 14.5 GiB | 5.6 ms |
+| 12 | 110.7 | 6.00 / 7.65 s | 61% / 74% | 16.2 GiB | 5.7 ms |
+
+The three-minute run with 12 workers and serialized paper updates completed 255 backtests and nine paper ledgers using 18 forward Python calls. It averaged 84.9 successes per minute, with a 5.28-second median and 7.23-second p95 trial. System CPU was 55% median and 73% p95, with at least 15.1 GiB of RAM available. The isolated generated-status request took 7.5 ms at p95. All runs recorded zero failed trials, retries, and unsuccessful SQLite operations due to lock contention.
+
+Twelve workers became the launch default. The sustained throughput projects about 40,800 successes in eight hours and roughly 5.4 days of continuous operation to attempt the remainder of the 658,125-point grid at launch. Other dashboard jobs, paper replay demand, and input changes can affect these estimates.
+
+Profiling six fresh Python backtests gave a 2.38-second median wall time. Process overhead including imports accounted for 0.63 seconds and loading the local price panel accounted for 1.24 seconds. Five evaluations in one process still loaded the same panel for about 1.17 seconds each. A representative process used four native threads with numerical library limits applied and 27 with the limits unset.
+
+Use `node server/bench-strategy-workers.mjs .` to repeat the isolated matrix. Use `node server/bench-strategy-workers.mjs . Massive 12 180` to repeat the three-minute trial with paper updates. Each invocation reports the selected candidate IDs and the path to its isolated trial databases.
+
+The OneDrive dashboard was restarted in overnight mode. Its first runtime check requeued 284 exact missing-executable failures. The original 16 errors with other messages remained in the database. The real campaign advanced from 793 to 868 completed results during verification. A database snapshot showed 856 completed trials with 856 paper accounts. Twenty HTTP requests to the running unified leaderboard measured 84.7 ms at p95. All 208 server tests passed.
+
 The November 28, 2026 server suite passed 200 tests. A migration fixture funded a waiting account after the sealed holdout, replayed its first qualifying trade, and carried the same position, cash, and configuration into the first prospective close. The fixture checked equity against the historical CAGR over the same number of sessions and verified that extending the sealed holdout preserved the last recorded ledger.
 
 An isolated dashboard replay used local prices to verify both phases, dated fills, reconciled cash and equity, the chart marker, and the phase column in the continuous equity CSV. The main database check found 94 completed generated strategies with 94 paper accounts and zero recorded closes before the upgrade.

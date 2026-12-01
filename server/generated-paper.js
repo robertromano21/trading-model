@@ -190,7 +190,7 @@ export async function advanceGeneratedPaper({ write, quant, end, now, signal, da
         out = discovery.out;
       }
       if (!out && funding <= end && !signal.aborted) out = await quant.run("backtest",
-        { ...runArgs, start: shift(funding, -850), forward_start: funding, end }, { timeoutMs, signal });
+        { ...runArgs, start: shift(funding, -850), forward_start: funding, end }, { timeoutMs, signal, threads: 1 });
     } catch (error) { out = { ok: false, error: { message: error.message } }; }
   }
   write((db) => {

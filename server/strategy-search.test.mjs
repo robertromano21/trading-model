@@ -9,6 +9,8 @@ import { searchAssets, searchDesign, searchNeighbors, searchSize } from "./strat
 import { createStrategySearch } from "./strategy-search.js";
 import { paperHoldingsMask, paperHoldingTypes } from "./paper-holdings.js";
 import { createLegacyPaperReplay } from "./legacy-paper-replay.js";
+import { createQuantRunner } from "./ai/quant.js";
+import { setTimeout as delay } from "node:timers/promises";
 
 function fixture() {
   const dataDir = mkdtempSync(join(tmpdir(), "strategy-search-"));
@@ -29,6 +31,13 @@ function fixture() {
 }
 
 const now = () => Date.parse("2026-11-28T16:00:00Z");
+async function until(predicate) {
+  for (let i = 0; i < 200; i++) {
+    if (predicate()) return;
+    await delay(10);
+  }
+  assert.fail("Timed out waiting for worker state");
+}
 function replay(args, cagr) {
   assert.equal(args.research_stage, "development");
   assert.equal(args.development_cutoff, args.end);
@@ -80,6 +89,100 @@ test("startup claims one trial across workers, and stopping leaves the same desi
   assert.equal(await second.step(), true);
   assert.equal(second.list().models[0].id, 1);
   assert.deepEqual(second.list().counts, { complete: 1 });
+});
+
+test("a parallel pool claims unique trials, drains on pause, and returns interrupted work on shutdown", async () => {
+  const dataDir = fixture();
+  const jobs = [];
+  const quant = { run: (_op, args, { signal }) => new Promise((done) => {
+    signal.addEventListener("abort", () => done({ ok: false, error: { code: "CANCELLED" } }), { once: true });
+    jobs.push({ args, done });
+  }) };
+  const options = { dataDir, quant, workers: 3, paperUpdates: false, env: {}, intervalMs: 5 };
+  const pool = createStrategySearch(options);
+  const other = createStrategySearch(options);
+  pool.start();
+  try {
+    await until(() => jobs.length === 3);
+    assert.equal(pool.list().pool.active, 3);
+    assert.equal(new Set(jobs.map(({ args }) => JSON.stringify(args.tickers))).size, 3);
+    assert.equal(await other.step(), false);
+    pool.configure(false);
+    for (const job of jobs) job.done(replay(job.args, .1));
+    await until(() => pool.list().counts.complete === 3);
+    await delay(30);
+    assert.equal(jobs.length, 3);
+    pool.configure(true);
+    await until(() => jobs.length === 6);
+  } finally { await pool.stop(); }
+  assert.equal(pool.list().counts.queued, 3);
+  assert.equal(pool.list().pool.active, 0);
+  assert.equal(pool.list().counts.failed, undefined);
+});
+
+test("an expired lease can be reclaimed and the stale owner cannot overwrite the result", async () => {
+  const dataDir = fixture();
+  let clock = now(), old;
+  const first = createStrategySearch({ dataDir, now: () => clock, env: {}, quant: { run: (_op, args) =>
+    new Promise((done) => { old = () => done(replay(args, .01)); }) } });
+  const pending = first.step();
+  await until(() => !!old);
+  clock += 151_000;
+  const second = createStrategySearch({ dataDir, now: () => clock, env: {}, quant: { run: async (_op, args) => replay(args, .22) } });
+  assert.equal(await second.step(), true);
+  old();
+  assert.equal(await pending, false);
+  assert.equal(second.result(1).report.performance.cagr, .22);
+  assert.equal(second.list().paper.accounts, 1);
+});
+
+test("missing Python blocks claims, repairs only matching failures, and returns a mid-run failure to the queue", async () => {
+  const dataDir = fixture();
+  const python = join(dataDir, ".venv", "Scripts", "python.exe");
+  const missing = { code: "PYTHON_MISSING", message: "Python executable is missing" };
+  let unavailable = false, exitDuringRun = false, calls = 0;
+  const quant = { python, checkRuntime: () => unavailable ? missing : null, run: async (_op, args) => {
+    calls++;
+    if (calls < 3) return { ok: false, error: { message: calls === 1 ? `spawn ${python} ENOENT` : "unrelated ENOENT" } };
+    if (exitDuringRun) { unavailable = true; return { ok: false, error: missing }; }
+    return replay(args, .15);
+  } };
+  const service = createStrategySearch({ dataDir, quant, env: {} });
+  assert.equal(await service.step(), false);
+  assert.equal(await service.step(), false);
+  unavailable = true;
+  assert.equal(await service.step(), false);
+  assert.equal(service.list().pool.runtimeIssue.code, "PYTHON_MISSING");
+  assert.equal(calls, 2);
+  unavailable = false;
+  assert.equal(await service.step(), true);
+  assert.equal(service.list().pool.requeuedRuntime, 1);
+  assert.equal(service.list().counts.failed, 1);
+  assert.equal(service.result(1).report.performance.cagr, .15);
+  exitDuringRun = true;
+  assert.equal(await service.step(), false);
+  assert.equal(service.list().counts.queued, 1);
+  assert.equal(await service.step(), false);
+  unavailable = false;
+  exitDuringRun = false;
+  assert.equal(await service.step(), true);
+  assert.equal(service.list().pool.requeuedRuntime, 1);
+  assert.equal(service.list().lastFailure.error, "unrelated ENOENT");
+});
+
+test("the Python runner distinguishes a missing executable from another spawn failure", async () => {
+  const root = mkdtempSync(join(tmpdir(), "strategy-runtime-"));
+  const python = join(root, "missing-python.exe");
+  mkdirSync(join(root, "engine"));
+  const runner = createQuantRunner({ root, python });
+  assert.equal(runner.checkRuntime().code, "PYTHON_MISSING");
+  assert.equal((await runner.run("backtest")).error.code, "PYTHON_MISSING");
+  writeFileSync(python, "");
+  const failedSpawn = createQuantRunner({ root, python, spawnImpl: () => {
+    throw Object.assign(new Error("The working directory was deleted"), { code: "ENOENT" });
+  } });
+  assert.equal(failedSpawn.checkRuntime(), null);
+  assert.equal((await failedSpawn.run("backtest")).error.code, "SPAWN_FAILED");
 });
 
 test("growth leaders branch into neighbors while sequential coverage continues, and every result has evidence", async () => {

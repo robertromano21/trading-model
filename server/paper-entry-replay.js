@@ -41,7 +41,7 @@ export async function findGeneratedEntry({ claim, quant, end, signal, runArgs, i
   const through = end < priorDay ? end : priorDay;
   if (through < claim.search_start) return { through, entry: null };
   const out = await quant.run("backtest", { ...runArgs, start: claim.search_warmup, forward_start: claim.search_start, end: through },
-    { timeoutMs, signal });
+    { timeoutMs, signal, threads: 1 });
   if (!out?.ok || out.result?.waiting) {
     return { out: out?.ok === false ? out : { ok: false, error: { message: "Waiting for prices before paper tracking began." } } };
   }
