@@ -18,8 +18,8 @@ Set DASHBOARD_AUTO_SHUTDOWN=off to keep it running with no tab open.
 -StrategyWorkers overrides the number of concurrent generated backtests for this launch.
 A long Schwab daily backfill keeps running after the dashboard exits.
 Use -NoBrowser to skip opening localhost.
-The default launch reuses a running dashboard or picks a free port when
-starting with a different configuration.
+Startup replaces prior dashboard sessions launched from this checkout.
+If another application uses the default port, startup picks a free port.
 Run this script as .\start-server.ps1 (note the backslash).
 #>
 [CmdletBinding()]
@@ -35,6 +35,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $projectRoot = $PSScriptRoot
 $serverDirectory = Join-Path $projectRoot 'server'
+$serverEntry = Join-Path $serverDirectory 'server.js'
 
 function Test-LocalPortInUse([int]$LocalPort) {
     $client = [System.Net.Sockets.TcpClient]::new()
@@ -50,35 +51,61 @@ function Test-LocalPortInUse([int]$LocalPort) {
     }
 }
 
-$requestedPort = $Port
-$usesOverrides = $env:MASSIVE_API_KEY -or $env:PRICES_DATA_DIR -or $env:ADX_WORKBOOK_PATH -or $env:PRICES_PYTHON
-while (Test-LocalPortInUse $Port) {
-    $url = "http://localhost:$Port"
-    if (-not $usesOverrides) {
-        $health = $null
-        try {
-            $health = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/health" -UseBasicParsing -TimeoutSec 2
-        }
-        catch {
-            # A different service may own this port.
-        }
-        if ($health.service -eq 'prices-dashboard') {
-            if ($Overnight -or $StrategyWorkers) {
-                throw "Prices Dashboard is already running on port $Port. Stop it with Ctrl+C before applying different launch settings."
-            }
-            $localVersion = (Get-FileHash -LiteralPath (Join-Path $serverDirectory 'server.js') -Algorithm SHA256).Hash
-            if ($health.serverVersion -ne $localVersion) {
-                throw "An older Prices Dashboard is running on port $Port. Stop it with Ctrl+C in its PowerShell window and run start-server.ps1 again."
-            }
-            $sync = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/sync-prices" -Method Post `
-                -ContentType 'application/json' -Body '{}' -UseBasicParsing -TimeoutSec 5
-            Write-Host "Prices dashboard is already running at $url"
-            if ($sync.queued) { Write-Host 'Price update queued after the current job.' }
-            else { Write-Host 'Checking for the latest market prices.' }
-            if (-not $NoBrowser) { Start-Process $url }
-            return
-        }
+function Stop-IdentifiedProcess($Record) {
+    $process = Get-Process -Id $Record.ProcessId -ErrorAction SilentlyContinue
+    if (!$process) { return }
+    try {
+        # Use the creation time as well as the PID so a recycled PID cannot identify a different process.
+        $started = $process.StartTime.ToUniversalTime()
+        if ([math]::Abs(($started - $Record.CreationDate.ToUniversalTime()).TotalMilliseconds) -gt 1) { return }
+        $process.Kill()
+        if (!$process.WaitForExit(5000)) { throw "Process $($Record.ProcessId) did not stop." }
     }
+    catch {
+        if (!$process.HasExited) { throw }
+    }
+    finally { $process.Dispose() }
+}
+
+function Stop-AttachedPythonWorkers($Parent, $Children) {
+    foreach ($worker in $Children[[string]$Parent.ProcessId]) {
+        if (!$worker -or $worker.CreationDate -lt $Parent.CreationDate) { continue }
+        # These workbench processes are independently managed and adoptable across dashboard restarts.
+        if ($worker.CommandLine -match '(?:^|[\s\\/"])(?:schwab_daily\.py"?\s+backfill|macro_nowcast\.py"?\s+(?:refresh|research)|macro_backtest\.py"?\s+run)(?:\s|$)') {
+            continue
+        }
+        Stop-IdentifiedProcess $worker
+        Stop-AttachedPythonWorkers $worker $Children
+    }
+}
+
+function Stop-PriorDashboards {
+    # Match the absolute entrypoint as Node's script argument, including a path with spaces.
+    $entry = [regex]::Escape($serverEntry)
+    $entryPattern = '^\s*(?:"[^"]+"|\S+)\s+(?:"{0}"|{0})(?:\s|$)' -f $entry
+    $previous = @(Get-CimInstance -ClassName Win32_Process -Filter "Name = 'node.exe'" |
+        Where-Object { $_.CommandLine -match $entryPattern })
+    if (!$previous.Count) { return }
+    foreach ($old in $previous) {
+        Write-Host "Stopping previous Prices Dashboard (PID $($old.ProcessId))."
+        Stop-IdentifiedProcess $old
+    }
+    # Windows retains the creator PID after the dashboard exits. Its children can no longer be replenished by Node.
+    $children = @{}
+    Get-CimInstance -ClassName Win32_Process -Filter "Name = 'python.exe' OR Name = 'pythonw.exe'" | ForEach-Object {
+        $key = [string]$_.ParentProcessId
+        $children[$key] += @($_)
+    }
+    foreach ($old in $previous) { Stop-AttachedPythonWorkers $old $children }
+}
+
+$runtime = & (Join-Path $projectRoot 'setup.ps1') -PassThru -SkipKeyCheck
+$node = $runtime.Node
+$python = $runtime.Python
+
+Stop-PriorDashboards
+$requestedPort = $Port
+while (Test-LocalPortInUse $Port) {
     if ($PSBoundParameters.ContainsKey('Port')) {
         throw "Port $Port is already in use. Choose a free port with -Port, or omit -Port to select one automatically."
     }
@@ -88,10 +115,6 @@ while (Test-LocalPortInUse $Port) {
 if ($Port -ne $requestedPort) {
     Write-Host "Port $requestedPort is in use. Starting Prices Dashboard at http://localhost:$Port"
 }
-
-$runtime = & (Join-Path $projectRoot 'setup.ps1') -PassThru -SkipKeyCheck
-$node = $runtime.Node
-$python = $runtime.Python
 
 $previousPython = $env:PRICES_PYTHON
 $previousPort = $env:PRICES_PORT
@@ -105,7 +128,7 @@ try {
     $env:PRICES_OPEN_BROWSER = if ($NoBrowser) { '0' } else { '1' }
     if ($StrategyWorkers) { $env:TRADING_STRATEGY_WORKERS = "$StrategyWorkers" }
     if ($Overnight) { $env:DASHBOARD_AUTO_SHUTDOWN = 'off' }
-    & $node (Join-Path $serverDirectory 'server.js')
+    & $node $serverEntry
     if ($LASTEXITCODE -ne 0) { throw "The Node.js server stopped with exit code $LASTEXITCODE." }
 }
 finally {

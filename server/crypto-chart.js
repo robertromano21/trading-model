@@ -207,9 +207,7 @@ export function mountCryptoChart(app, { root, dataDir, python, log = () => {}, f
     } catch (error) { response.status(error.status || 500).json({ error: error.message }); }
   });
   app.get("/api/crypto/universe", (_request, response) => response.json({ coins: CRYPTO_UNIVERSE }));
-  app.get("/api/crypto/quote/:coin", async (request, response) => {
-    const coin = cleanQuery(request.params.coin);
-    if (!CRYPTO_UNIVERSE.some((c) => c.symbol === coin)) return response.status(400).json({ error: "Unknown coin." });
+  function marketQuote(coin) {
     const cached = quotes.get(coin);
     let job = cached?.job;
     if (!job) {
@@ -225,7 +223,12 @@ export function mountCryptoChart(app, { root, dataDir, python, log = () => {}, f
       quotes.set(coin, { job });
       setTimeout(() => { if (quotes.get(coin)?.job === job) quotes.delete(coin); }, 4000).unref?.();
     }
-    try { response.json(await job); }
+    return job;
+  }
+  app.get("/api/crypto/quote/:coin", async (request, response) => {
+    const coin = cleanQuery(request.params.coin);
+    if (!CRYPTO_UNIVERSE.some((c) => c.symbol === coin)) return response.status(400).json({ error: "Unknown coin." });
+    try { response.json(await marketQuote(coin)); }
     catch (error) { response.status(502).json({ error: error.message }); }
   });
   app.get("/api/crypto/chart/:coin", async (request, response) => {
@@ -249,5 +252,5 @@ export function mountCryptoChart(app, { root, dataDir, python, log = () => {}, f
       response.status(502).json({ error: error.message });
     }
   });
-  return { stocks, lookup: (q) => lookupSymbols(q, stocks) };
+  return { stocks, lookup: (q) => lookupSymbols(q, stocks), marketQuote };
 }

@@ -215,8 +215,8 @@ export function createBriefHandler(advisor, paperModels, { now = Date.now } = {}
       target = { kind: "ticker", symbol };
       prompt = `What is your current take on ${symbol}?`;
     } else if (body.kind === "model") {
-      const validId = body.family === "generated" ? /^\d{1,6}$/ : /^\d{1,4}$/;
-      if (!/^(stocks|active|crypto|intraday|options|experiments|dollar|autonomous|generated)$/.test(body.family) || !validId.test(String(body.id))) throw invalid("Choose a valid paper model.");
+      const validId = ["generated", "dynamic"].includes(body.family) ? /^\d{1,6}$/ : /^\d{1,4}$/;
+      if (!/^(stocks|active|crypto|intraday|options|experiments|dollar|autonomous|generated|dynamic)$/.test(body.family) || !validId.test(String(body.id))) throw invalid("Choose a valid paper model.");
       model = paperModels?.model(body.family, body.id);
       if (!model) throw invalid("Paper model not found.", 404);
       label = model.name;

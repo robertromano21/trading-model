@@ -108,6 +108,14 @@ As soon as a price import finishes, the worker pool checks for a new completed s
 
 The legacy reconstruction worker uses the native simulator for stock swarm, daily spot crypto, and published Strategy Lab and autonomous accounts. It keeps each original ledger available. Legacy accounts that require different historical inputs or have manually chosen entry dates continue to use their recorded ledgers.
 
+### Dynamic day traders
+
+Open **Paper trading → Dynamic day traders**. The program funds 100 simulated $10,000 accounts on its first U.S. trading session and up to 50 more per later session while enabled. At the 1,000-account active limit, the oldest cash-only accounts retire first. Their ledgers stay available with **Show archived strategies**.
+
+Every account shares one market scan every 30 seconds. The scanner reads Schwab bid and ask quotes for its stock and ETF universe, Coinbase quotes for supported spot coins, completed local history for estimating net signal returns, and current published positions for confirmation. Bond, commodity, and currency exposure comes through ETFs. Schwab uses the dashboard’s shared market-data budget. A scan yields near the budget limit and stale or delayed prices cannot execute simulated fills.
+
+Each account has frozen sizing, holding, exit, and switching settings. It can rotate into stronger opportunities, close at a loss or profit threshold, or hold cash. The engine tries to flatten before the regular stock session ends and keeps any unfilled position until a fresh eligible quote is available. The strategy page records the simulated fills, costs, current holdings, and each session’s equity. Its closed session returns appear on the main leaderboard.
+
 ### Managed paper promotion
 
 Open **Paper trading → Managed paper promotion** to compare the saved stock swing holdout with newly observed paper returns, inspect each gate, and download the decision journal. The program starts off. Once enabled, the dashboard scheduler and `run-paper-daily.ps1` review the program after a successful swing run and swarm publication. Use **Review now** to check already published data. The analyst can explain the saved evidence from the command prompt.

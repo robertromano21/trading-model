@@ -221,6 +221,7 @@ export const INTERNAL = Object.freeze({
   "GET /api/crypto/intraday": "published intraday paper status", "GET /api/crypto/quote/:coin": "crypto chart mark",
   "GET /api/paper/models": "paper leaderboard", "GET /api/paper/models/:family/:id": "paper model page",
   "GET /api/paper/generated": "paginated generated-backtest leaderboard",
+  "GET /api/paper/dynamic": "dynamic paper trading status",
   "GET /api/paper/generated/:id/prior-ledgers.json": "generated paper account prior ledger export",
   "GET /api/paper/models/:family/:id/prior-ledger.json": "prior legacy paper ledger export",
   "GET /api/paper/research": "autonomous research status", "GET /api/paper/research/log": "autonomous research journal export",
@@ -244,7 +245,7 @@ export const INTERNAL = Object.freeze({
 export const FORBIDDEN = Object.freeze([
   /^POST \/api\/paper\/promotion\/(settings|review)$/,
   /^POST \/api\/paper\/research\/(settings|run)$/,
-  /^POST \/api\/paper\/generated\/settings$/,
+  /^POST \/api\/paper\/(generated|dynamic)\/settings$/,
   /^POST \/api\/experiments\/wizard\/(backtest|publish)$/,
   /\/live\//,                                                          // anything under the live API
   /^POST \/api\/keys\//, /provider-key/, /app-keys/, /^POST .*reauth/,   // secrets and Schwab sign-in

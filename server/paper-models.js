@@ -292,7 +292,8 @@ function intradayMarks(path, id, asOf) {
   } finally { db.close(); }
 }
 
-export function createPaperModels(dataDir, { generated = () => null, legacy = () => null } = {}) {
+export function createPaperModels(dataDir, { generated = () => null, legacy = () => null,
+  dynamic = () => null, dynamicSummaries = () => [] } = {}) {
   const root = join(dataDir, "Research");
   const swarm = join(root, "swarm"), crypto = join(root, "crypto"), paper = join(crypto, "paper");
   const catalog = () => {
@@ -652,10 +653,13 @@ export function createPaperModels(dataDir, { generated = () => null, legacy = ()
         { key: "dollar-forward", label: "Forward equity and daily account record" }],
     });
     });
-    return { models: [...research, ...coinModels, ...fastModels, ...active, ...optionModels, ...experiments, ...autonomous, ...dollarModels].map(withTradingEvidence), benchmarks: status.benchmarks ?? {} };
+    const recorded = [...research, ...coinModels, ...fastModels, ...active, ...optionModels, ...experiments, ...autonomous, ...dollarModels];
+    return { models: [...recorded.map(withTradingEvidence), ...dynamicSummaries()], benchmarks: status.benchmarks ?? {} };
   };
 
   function series(model, key) {
+    if (key === "dynamic-equity") return { columns: ["date", "equity", "phase"],
+      rows: array(model.dynamicHistory).map(({ session, equity, final }) => [session, equity, final ? "closed" : "intraday"]) };
     const full = model.seriesInputs ?? model;
     const band = (d) => (day) => !d ? "" : day < d ? "selection" : "holdout";
     if (key === "stock-backtest") return { columns: ["date", "return", "evaluation"], rows: column(join(swarm, "returns_swing.csv"), model.id, band(model.holdoutDates.stock)) };
@@ -729,9 +733,9 @@ export function createPaperModels(dataDir, { generated = () => null, legacy = ()
     return { columns, rows: data.map((r) => columns.map((c) => typeof r[c] === "object" && r[c] != null ? JSON.stringify(r[c]) : r[c])) };
   };
   function model(family, id) {
-    const data = family === "generated" ? null : catalog();
+    const data = ["generated", "dynamic"].includes(family) ? null : catalog();
     const original = data?.models.find((a) => a.family === family && String(a.id) === String(id));
-    const row = data ? original && displayModel(original) : generatedModel(generated(id));
+    const row = family === "dynamic" ? dynamic(id) : data ? original && displayModel(original) : generatedModel(generated(id));
     if (!row) return null;
     const downloads = [...row.downloads.filter(({ key }) => key === "crypto-decisions" ? existsSync(join(paper, "crypto_intraday.sqlite3"))
       : key === "crypto-candidate-replay" ? existsSync(join(paper, `crypto_candidate_${row.id}.csv`)) : series(row, key)?.rows?.length),

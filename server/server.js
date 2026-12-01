@@ -19,6 +19,8 @@ import { mountAlerts } from "./alerts/index.js";
 import { createVoiceFeed } from "./alerts/voice-feed.js";
 import { createAnalystScoring } from "./analyst-scoring.js";
 import { createPaperModels, encodeCsv } from "./paper-models.js";
+import { createDynamicPaper } from "./dynamic-paper.js";
+import { createDynamicFeed, createSessionClock } from "./dynamic-paper-market.js";
 import { createPaperPromotion } from "./paper-promotion.js";
 import { researchEvidence } from "./research-evidence.js";
 import { attachMacroRoutes } from "./macro-routes.js";
@@ -395,7 +397,8 @@ app.get("/api/crypto/status", (_request, response) => sendResearchFile(
 app.get("/api/crypto/intraday", (_request, response) => sendResearchFile(
   response, join("crypto", "paper", "crypto_intraday_status.json"), "The crypto intraday runner is waiting for its first check."));
 const paperModels = createPaperModels(dataDir, { generated: (id) => strategySearch.result(id),
-  legacy: (family, id) => legacyPaper.read(family, id) });
+  legacy: (family, id) => legacyPaper.read(family, id),
+  dynamic: (id) => dynamicPaper.model(id), dynamicSummaries: () => dynamicPaper.summaries() });
 const paperPromotion = createPaperPromotion({ dataDir, paperModels });
 app.get("/api/research/evidence/:study", (request, response) => {
   const manifest = researchEvidence(dataDir, request.params.study);
@@ -610,6 +613,21 @@ createLiveTrading({ root, dataDir, log: serverLog }).mount(app);
 const workbench = createWorkbench({ root, dataDir, python, requestId: logKit.currentRequestId,
   log: (level, message, meta) => serverLog.log(level, message, { source: "workbench", ...meta }) });
 workbench.mount(app);
+const dynamicPaper = createDynamicPaper({ dataDir, loadSession: createSessionClock(python),
+  loadMarket: createDynamicFeed({ dataDir, stockQuotes: (tickers) => {
+    const status = workbench.schwabStatus();
+    if (status.requestsLastMinute >= status.limitPerMinute - 10) {
+      return { quotes: {}, schwab: { reason: "Schwab budget reserved for other jobs" } };
+    }
+    return workbench.quotes(tickers);
+  }, cryptoQuote: (coin) => aiKit.cryptoChart.marketQuote(coin),
+    published: () => paperModels.catalog().models.filter((model) => model.family !== "dynamic") }),
+  log: (level, message, meta) => serverLog.log(level, message, { source: "dynamic-paper", ...meta }) });
+app.get("/api/paper/dynamic", (_request, response) => response.json(dynamicPaper.status()));
+app.post("/api/paper/dynamic/settings", (request, response) => {
+  if (typeof request.body?.enabled !== "boolean") return response.status(400).json({ error: "Choose whether to enable dynamic paper entries." });
+  response.json(dynamicPaper.configure(request.body.enabled));
+});
 // Our macro nowcasts (raw data only) + FRED key status/save/test. Refresh is spawned detached.
 createNowcastRoutes({ root, dataDir, python, log: (level, message, meta) => serverLog.log(level, message, { source: "nowcast", ...meta }) }).mount(app);
 // Massive API key status/save/test (Data keys card). Saved to .env.local; never sent back to the browser.
@@ -886,6 +904,7 @@ installDashboardLifecycle(app, {
   beforeClose: async () => {
     try { autopilot.stop(); } catch (error) { serverLog.warn("Autopilot did not stop cleanly", { error: error.message }); }
     try { await strategySearch.stop(); } catch (error) { serverLog.warn("Generated strategy search did not stop cleanly", { error: error.message }); }
+    try { await dynamicPaper.stop(); } catch (error) { serverLog.warn("Dynamic paper trader did not stop cleanly", { error: error.message }); }
     try { await legacyPaper.stop(); } catch (error) { serverLog.warn("Legacy paper replay did not stop cleanly", { error: error.message }); }
     try { macroCalendar.stopWatcher(); } catch (error) { serverLog.warn("Macro watcher did not stop cleanly", { error: error.message }); }
     try { voiceFeed.stop(); } catch { /* already stopped */ }
@@ -937,6 +956,7 @@ server.listen(port, host, () => {
   if (process.env.PRICES_SKIP_LAUNCH_SYNC !== "1") syncPricesOnLaunch();
   autopilot.start();
   strategySearch.start();
+  dynamicPaper.start();
   legacyPaper.start();
   try { macroCalendar.startWatcher(); } catch (error) {
     serverLog.warn("Macro release watcher did not start", { error: error.message });

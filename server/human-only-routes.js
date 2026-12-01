@@ -7,6 +7,7 @@ export const HUMAN_ONLY = Object.freeze({
   "POST /api/paper/research/settings": "Legacy autonomous research settings route.",
   "POST /api/paper/research/run": "Legacy autonomous research launch route.",
   "POST /api/paper/generated/settings": "The generated-backtest search is controlled on the paper leaderboard.",
+  "POST /api/paper/dynamic/settings": "Dynamic paper trading is controlled on the paper leaderboard.",
   "POST /api/paper/promotion/settings": "The managed paper program is controlled in Paper trading.",
   "POST /api/paper/promotion/review": "An interactive managed paper review is run from Paper trading.",
   "GET /api/live/status": "The live switch state is shown on Paper trading > Live trading.",

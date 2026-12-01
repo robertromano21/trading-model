@@ -13,9 +13,11 @@ const previous = document.getElementById("generated-previous");
 const next = document.getElementById("generated-next");
 const page = document.getElementById("generated-page");
 const growth = document.getElementById("generated-cagr");
+const dynamicToggle = document.getElementById("dynamic-toggle");
+const dynamicStatus = document.getElementById("dynamic-status");
 const groups = { stocks: "Stock shadow", active: "Stock paper", crypto: "Crypto daily", intraday: "Crypto intraday",
   dollar: "Dollar ETF paper", options: "Options paper", experiments: "Experiment", autonomous: "Legacy forward paper",
-  generated: "Generated strategies" };
+  generated: "Generated strategies", dynamic: "Dynamic paper" };
 const metrics = [
   ["dailyReturn", "Daily return"], ["backtestCagr", "Backtest CAGR"], ["backtestReturn", "Backtest return"], ["forwardReturn", "Forward return"],
   ["walkForward", "Backtest Sharpe"], ["holdout", "Holdout Sharpe"], ["maxDrawdown", "Drawdown"], ["equity", "Equity"],
@@ -146,6 +148,47 @@ async function loadGenerated(force = false) {
   } catch (error) {
     if (!ctrl.signal.aborted) generatedStatus.textContent = `Strategy search status unavailable. ${error.message}`;
   } finally { if (loading === ctrl) loading = null; }
+}
+
+if (dynamicToggle && dynamicStatus) {
+  let dynamic;
+  const refresh = async () => {
+    try {
+      const response = await fetch("/api/paper/dynamic", { cache: "no-store" });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      dynamic = await response.json();
+      dynamicStatus.textContent = [
+        `${dynamic.activeAccounts.toLocaleString()} / ${dynamic.activeLimit.toLocaleString()} active accounts`,
+        dynamic.accounts > dynamic.activeAccounts ? `${(dynamic.accounts - dynamic.activeAccounts).toLocaleString()} retired` : "",
+        dynamic.enabled ? dynamic.state || "Starting" : "Entries paused",
+        dynamic.enabled && dynamic.quotes != null ? `${dynamic.quotes} live quotes · ${dynamic.candidates} qualifying signals` : "",
+        dynamic.enabled && dynamic.modelsScanned != null ? `${dynamic.modelsScanned.toLocaleString()} published models checked` : "",
+        dynamic.quoteStatus || dynamic.error,
+      ].filter(Boolean).join(" · ");
+      dynamicToggle.textContent = dynamic.enabled ? "Pause new entries" : dynamic.accounts ? "Resume dynamic paper trading" : "Start dynamic paper trading";
+      dynamicToggle.disabled = false;
+    } catch (error) { dynamicStatus.textContent = `Dynamic paper status unavailable. ${error.message}`; }
+  };
+  dynamicToggle.addEventListener("click", async () => {
+    dynamicToggle.disabled = true;
+    try {
+      const response = await fetch("/api/paper/dynamic/settings", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: !dynamic.enabled }) });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      await refresh();
+    } catch (error) {
+      dynamicStatus.textContent = `Could not change dynamic paper trading. ${error.message}`;
+      dynamicToggle.disabled = false;
+    }
+  });
+  document.getElementById("dynamic-leaderboard").addEventListener("click", () => {
+    search.value = "Dynamic day trader";
+    offset = 0;
+    void loadGenerated(true);
+    board.scrollIntoView();
+  });
+  void refresh();
+  setInterval(() => { if (!document.hidden) void refresh(); }, 5000);
 }
 
 if (board) {

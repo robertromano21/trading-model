@@ -130,6 +130,7 @@ function render(model, firstLoad) {
   if (Number.isFinite(model.backtestCagr) || model.backtestCagrNote) {
     metrics.push(["Backtest CAGR", pct(model.backtestCagr), model.backtestCagrNote ?? model.backtestLabel]);
   }
+  if (model.family === "dynamic") metrics.unshift(["Session return", pct(model.intradayReturn), asOf]);
   $("model-metrics").replaceChildren(...metrics.map(([label, text, date]) => {
     const card = el("div"); card.className = "card";
     const title = el("div", label); title.className = "label";
@@ -212,7 +213,7 @@ function render(model, firstLoad) {
   if (firstLoad) mountBrief($("model-brief"), { kind: "model", family, id: model.id }, model.name);
   const series = model.downloads.filter((s) => ["stock-forward", "active-equity", "options-equity", "crypto-forward", "intraday-equity", "intraday-replay", "crypto-candidate-replay",
     "stock-backtest", "orb-backtest", "crypto-backtest", "dollar-forward", "dollar-backtest", "wizard-equity", "wizard-forward",
-    "generated-equity", "generated-forward", "legacy-entry-equity"].includes(s.key));
+    "generated-equity", "generated-forward", "legacy-entry-equity", "dynamic-equity"].includes(s.key));
   const selected = select.value;
   if (series.length !== select.options.length || series.some(({ key }, i) => select.options[i].value !== key)) {
     select.replaceChildren(...series.map(({ key, label }) => new Option(label, key)));
@@ -221,7 +222,7 @@ function render(model, firstLoad) {
   const primary = generated ? "generated-forward" : "legacy-entry-equity";
   if (continuousPaper && !pickedSeries && series.some(({ key }) => key === primary)) select.value = primary;
   $("model-chart-controls").hidden = !series.length;
-  if (series.length && (select.value !== chartKey || /forward|legacy-entry-equity|intraday-equity|active-equity|options-equity/.test(select.value))) void renderChart();
+  if (series.length && (select.value !== chartKey || /forward|legacy-entry-equity|intraday-equity|active-equity|options-equity|dynamic-equity/.test(select.value))) void renderChart();
 }
 
 select.addEventListener("change", () => { pickedSeries = true; void renderChart(); });
