@@ -237,30 +237,95 @@ test("a failed backtest stays in the attempt counts, and an earlier seal blocks 
 
 test("All models ranks by daily return across families and pages through every completed generated strategy", async () => {
   const dataDir = fixture();
+  addClose(dataDir, "2026-11-27");
   const worker = createStrategySearch({ dataDir, now, env: {}, quant: { run: async (_op, args) => replay(args, -.15) } });
   const others = [
-    { family: "stocks", id: 1, name: "Stock trend", dailyReturn: .02, holdingsMask: paperHoldingsMask([{ ticker: "TLT", shares: 5 }]) },
-    { family: "crypto", id: 2, name: "Mixed book", dailyReturn: -.01,
+    { family: "stocks", id: 1, name: "Stock trend", dailyReturn: .02, dailyDate: "2026-11-27",
+      holdingsMask: paperHoldingsMask([{ ticker: "TLT", shares: 5 }]) },
+    { family: "crypto", id: 2, name: "Mixed book", dailyReturn: -.01, dailyDate: "2026-11-27",
       holdingsMask: paperHoldingsMask([{ ticker: "BTC", shares: .1 }, { ticker: "SPY", shares: 2 }], "crypto") },
-    { family: "active", id: 3, name: "Archived", dailyReturn: .08, archived: true },
+    { family: "active", id: 3, name: "Archived", dailyReturn: .08, dailyDate: "2026-11-27", archived: true },
   ];
   assert.deepEqual(worker.list({}, others).models.map((m) => m.family), ["stocks", "crypto"]);
   for (let i = 0; i < 26; i++) assert.equal(await worker.step(), true);
   const db = new DatabaseSync(join(dataDir, "Research", "experiments", "strategy-search-v1.sqlite3"));
-  db.exec("UPDATE generated_accounts SET daily_return=.03 WHERE trial=26");
+  db.exec(`UPDATE generated_accounts SET daily_return=.03, as_of='2026-11-27' WHERE trial=26;
+    UPDATE generated_accounts SET daily_return=.99, as_of='2026-11-25' WHERE trial=25`);
   db.close();
   const page = (offset, extra = {}) => worker.list({ offset, limit: 10, ...extra }, others);
   assert.equal(page(0).found, 28);
+  assert.equal(page(0).returnSession, "2026-11-27");
   assert.deepEqual(page(0).models.slice(0, 3).map((m) => [m.family, m.id]), [["generated", 26], ["stocks", 1], ["crypto", 2]]);
   assert.equal(page(0, { archived: "1" }).models[0].id, 3);
   const all = [0, 10, 20].flatMap((offset) => page(offset).models);
   assert.equal(new Set(all.map((m) => `${m.family}/${m.id}`)).size, 28);
   assert.equal(all.filter((m) => m.family === "generated").length, 26);
+  const stale = all.find((m) => m.id === 25);
+  assert.equal(stale.dailyReturn, null);
+  assert.equal(stale.lastDailyReturn, .99);
+  assert.equal(stale.dailyDate, "2026-11-25");
   assert.deepEqual(page(0, { direction: "asc" }).models.slice(0, 3).map((m) => m.dailyReturn), [-.01, .02, .03]);
   assert.deepEqual(page(0, { holdings: "bonds" }).models.map((m) => m.family), ["stocks"]);
   assert.deepEqual(page(0, { holdings: "stocks,crypto" }).models.map((m) => m.family), ["crypto"]);
   assert.equal(page(0, { holdings: "stocks" }).found, 0);
   assert.equal(page(0, { holdings: "cash" }).found, 26);
+});
+
+test("a new imported close wakes paper catch-up and updates marked ledgers before generating more trials", async () => {
+  const dataDir = fixture();
+  const designDir = join(dataDir, "Research", "swarm");
+  mkdirSync(designDir, { recursive: true });
+  writeFileSync(join(designDir, "design.json"), JSON.stringify({ holdoutStart: "2026-07-09", dataEnd: "2026-11-24" }));
+  addClose(dataDir, "2026-11-27");
+  let clock = now(), development = 0, live = false, permitted = true;
+  const finishes = [];
+  const quant = { run: async (_op, args) => {
+    if (args.research_stage === "development") {
+      if (live) development++;
+      return replay(args, -.01);
+    }
+    const history = ["2026-11-24", "2026-11-25", "2026-11-27", "2026-11-30"]
+      .filter((date) => date <= args.end).map((date) => ({ date, equity: 10000 }));
+    const result = { ok: true, result: { provenance: { implementationSha256: "i" }, book: {
+      asOf: args.end, initialEquity: 10000, cash: 10000, equity: 10000, positions: {}, fills: [], cashEvents: [], history,
+    } } };
+    if (live && finishes.length < 2) await new Promise((done) => finishes.push(done));
+    return result;
+  } };
+  const worker = createStrategySearch({ dataDir, quant, now: () => clock, canRun: () => permitted, env: {}, workers: 2, intervalMs: 5 });
+  await worker.step();
+  await worker.step();
+  await worker.cycle();
+  await worker.cycle();
+  assert.equal(worker.list().paper.current, 2);
+  await worker.step();
+  addClose(dataDir, "2026-11-30");
+  clock = Date.parse("2026-12-01T02:30:00Z");
+  live = true;
+  permitted = false;
+  worker.start();
+  worker.wakePaper();
+  try {
+    assert.equal(worker.list().returnSession, "2026-11-30");
+    assert.equal(worker.list().paper.activeCount, 0);
+    permitted = true;
+    await until(() => finishes.length === 2);
+    assert.equal(worker.list().paper.activeCount, 2);
+    assert.equal(worker.list().paper.establishedDue, 2);
+    assert.equal(worker.list().returnSession, "2026-11-30");
+    assert.equal(development, 0);
+    finishes[0]();
+    await until(() => worker.list().paper.current === 1);
+    assert.equal(development, 0);
+    finishes[1]();
+    await until(() => development > 0);
+    assert.equal(worker.list().paper.establishedDue, 0);
+    assert.equal(worker.result(1).paper.asOf, "2026-11-30");
+    assert.equal(worker.result(2).paper.asOf, "2026-11-30");
+  } finally {
+    for (const finish of finishes) finish();
+    await worker.stop();
+  }
 });
 
 test("holding classes use exposure, include shorts, and distinguish missing snapshots from flat accounts", () => {

@@ -22,8 +22,14 @@ const familyNames = {
   prob_sized: "Probability-weighted sizing",
 };
 
-function read(path) {
-  try { return JSON.parse(readFileSync(path, "utf8")); }
+function read(path, pythonNumbers = false) {
+  try {
+    const source = readFileSync(path, "utf8");
+    // The legacy SBIT report was written with Python's non-finite number literals.
+    return JSON.parse(pythonNumbers
+      ? source.replace(/"(?:[^"\\]|\\.)*"|\bNaN\b|-?\bInfinity\b/g, (token) => token.startsWith('"') ? token : "null")
+      : source);
+  }
   catch (error) { if (error.code === "ENOENT") return null; throw error; }
 }
 
@@ -87,6 +93,18 @@ function cryptoRules(a) {
 
 const period = (label, row, phase) => row ? [{ label, phase, start: row.start, end: row.end, sessions: row.sessions ?? row.days ?? row.hours,
   sharpe: row.sharpe, return: row.totalReturn, maxDrawdown: row.maxDrawdown, afterTaxSharpe: row.afterTaxSharpe, fills: row.fills }] : [];
+
+function backtestGrowth(stats) {
+  if (Number.isFinite(stats?.cagr)) return stats.cagr;
+  const days = (Date.parse(stats?.end) - Date.parse(stats?.start)) / 86400000;
+  const net = stats?.totalReturn;
+  if (!Number.isFinite(days) || days < 365 || !Number.isFinite(net) || net < -1) return undefined;
+  const cagr = Math.expm1(Math.log1p(net) * 365 / days);
+  return Number.isFinite(cagr) ? cagr : undefined;
+}
+
+// Stable signal matches between shadow account IDs and the pre-holdout crypto-short-1 study.
+const shortStudyVariants = new Map([[220, 5], [221, 61], [222, 92], [223, 99]]);
 
 function replayStats(rows, initial) {
   if (!rows.length || !initial) return null;
@@ -308,7 +326,7 @@ export function createPaperModels(dataDir, { generated = () => null, legacy = ()
       return {
         family: "stocks", id: a.id, name: familyNames[a.swing?.family] ?? variantTitle,
         label: a.label, settings, rules, rank: a.selectionRank, walkForward: a.wfOos?.sharpe,
-        holdout: a.holdout?.sharpe, backtestReturn: a.wfOos?.totalReturn, backtestLabel: "Stock walk-forward",
+        holdout: a.holdout?.sharpe, backtestReturn: a.wfOos?.totalReturn, backtestCagr: backtestGrowth(a.wfOos), backtestLabel: "Stock walk-forward",
         maxDrawdown: a.holdout?.maxDrawdown, forwardReturn, equity: book?.equity, ...(history ? dailyChange(history, book.initialEquity) : {}),
         status: book ? "Forward paper simulation" : a.ok === false ? "Backtest failed" : a.holdout ? "Backtested" : "Forward variant",
         asOf: book?.asOf ?? a.holdout?.end ?? status.design?.dataEnd,
@@ -351,7 +369,19 @@ export function createPaperModels(dataDir, { generated = () => null, legacy = ()
     });
     const daily = read(join(paper, "crypto_paper_status.json"));
     const coinDays = dailyChanges(join(paper, "forward_equity.csv"), daily?.initialEquity ?? 10000);
+    const shortReport = array(daily?.accounts).some((account) => account.shadow && !account.preHoldoutBacktest)
+      ? read(join(crypto, "short", "crypto_short_report.json"), true) : null;
+    const shortVariants = new Map(array(shortReport?.codeVersion === "crypto-short-1" ? shortReport.all : null)
+      .map((variant) => [variant.id, variant]));
     const coinModels = array(daily?.accounts).map((a) => {
+      const shortResult = !a.preHoldoutBacktest && a.shadow && shortVariants.get(shortStudyVariants.get(a.id));
+      const shortSample = shortResult && { ...shortReport.window, ...shortResult };
+      if (shortSample && Number.isFinite(shortSample.cagr) && shortSample.days > 0) {
+        // Reverse the published 365-day compounding formula for the same sample.
+        shortSample.totalReturn = Math.expm1(Math.log1p(shortSample.cagr) * shortSample.days / 365);
+      }
+      const preHoldout = a.preHoldoutBacktest ?? shortSample;
+      const backtestLabel = shortSample ? "SBIT signal study · pre-holdout" : "Pre-holdout";
       const positions = Object.fromEntries(array(a.positions).map(({ ticker, quantity, last }) => [ticker,
         { shares: quantity, last, marketValue: quantity * last }]));
       const book = Array.isArray(a.fills) && renderRecordedBook({ initialEquity: daily.initialEquity, cash: a.cashBalance, equity: a.equity,
@@ -360,24 +390,29 @@ export function createPaperModels(dataDir, { generated = () => null, legacy = ()
       return ({
       family: "crypto", id: a.id, name: a.label, rules: cryptoRules(a), asOf: daily.dataEnd,
       forwardReturn: a.totalReturn, equity: a.equity, maxDrawdown: a.maxDrawdown, status: daily.status,
-      backtestReturn: a.preHoldoutBacktest?.totalReturn, walkForward: a.preHoldoutBacktest?.sharpe,
-      backtestLabel: "Pre-holdout", ...coinDays.get(a.id),
+      backtestReturn: preHoldout?.totalReturn, backtestCagr: backtestGrowth(preHoldout),
+      backtestCagrNote: shortSample ? "Research execution" : !preHoldout ? "No saved backtest" : undefined,
+      walkForward: preHoldout?.sharpe, backtestLabel, ...coinDays.get(a.id),
       settings: { strategy: a.detail ?? a.label, coins: a.coins, fees: daily.fees, ...(a.parameters && { parameters: a.parameters }) },
-      periods: [...period("Pre-holdout backtest", a.preHoldoutBacktest),
+      periods: [...period(shortSample ? backtestLabel : "Pre-holdout backtest", preHoldout),
         ...period("Forward paper", { ...a, start: daily.forwardStart, end: daily.dataEnd, days: daily.days })],
       facts: Object.entries(a.targetWeights ?? {}).map(([ticker, weight]) => ({ ticker, targetWeight: weight })),
       cash: a.cashBalance, positions: a.positions, trades: a.recent,
       ...book,
-      evidence: [...value("Research variant", a.researchVariant), ...value("Research benchmark", "BTC buy and hold"), ...value("Forward BTC benchmark return", daily.btcBaselineReturn)],
+      evidence: [...value("Research variant", shortResult?.id ?? a.researchVariant),
+        ...value("Execution comparison", shortSample ? "The SBIT study used the same signals with the study's execution rules. Paper uses its own cash and exit policy." : null),
+        ...value("Research benchmark", "BTC buy and hold"), ...value("Forward BTC benchmark return", daily.btcBaselineReturn)],
       downloads: [
         ...(a.researchVariant == null ? [] : [{ key: "crypto-backtest", label: "Research variant daily returns" }]),
+        ...(shortSample ? [{ key: "crypto-short-backtest", label: "SBIT study daily returns" }] : []),
         ...(coinDays.has(a.id) ? [{ key: "crypto-forward", label: "Forward equity history" }] : []),
       ],
-      variant: a.researchVariant,
+      variant: shortResult?.id ?? a.researchVariant,
       evidenceMetadata: { provenance: daily.provenance, forwardStart: daily.forwardStart,
         execution: { costs: a.id >= 220 ? null : daily.fees?.perSide, slippage: a.id >= 220 ? null : daily.fees?.slippage,
           fillTiming: a.id >= 220 ? null : "Coinbase UTC daily close" },
-        input: { source: a.id >= 220 ? "See linked research variant" : "Coinbase daily prices", through: daily.dataEnd },
+        input: { source: shortSample ? "SBIT market-hours signal study and forward paper publication"
+          : a.id >= 220 ? "See linked research variant" : "Coinbase daily prices", through: daily.dataEnd },
         capital: { initial: daily.initialEquity }, metrics: { annualTurnover: a.turnoverPerYear },
         benchmark: { label: "BTC buy and hold", forwardReturn: daily.btcBaselineReturn } },
       });
@@ -397,12 +432,14 @@ export function createPaperModels(dataDir, { generated = () => null, legacy = ()
       const book = intradayBook(a, fast.initialEquity, forwardFills);
       const hasLedger = existsSync(fastDb);
       const visible = !hasLedger || book.accounting;
+      const cagr = backtestGrowth(study?.evaluation ?? ownReplay);
       const windows = [["24h", "Trailing 24 hours"], ["7d", "Trailing 7 days"], ["1m", "Trailing month"], ["1y", "Trailing year"]];
       return {
         family: "intraday", id: a.id, name: `${a.symbol} · ${a.strategy}`, asOf: a.markAt ?? a.decision?.at,
         status: a.message || (a.candidate ? "Hourly paper" : fast.status), equity: visible ? a.equity : undefined,
         forwardReturn: visible ? a.totalReturn : null,
         backtestReturn: study?.evaluation.totalReturn ?? ownReplay?.totalReturn ?? replay?.return,
+        backtestCagr: cagr, backtestCagrNote: cagr == null && !study && (ownReplay || replay) ? "Short replay" : undefined,
         walkForward: study?.evaluation.sharpe, maxDrawdown: study?.evaluation.maxDrawdown,
         backtestLabel: study ? study.retrospective ? "Retrospective hourly replay" : "Out-of-sample hourly replay"
           : ownReplay ? "Recent account replay" : "Recent strategy replay (BTC and ETH)",
@@ -502,7 +539,7 @@ export function createPaperModels(dataDir, { generated = () => null, legacy = ()
         executionCost: Math.abs(fill.notional) * fill.cost_bps / 10000 })), source: "Strategy lab forward fill simulation" });
       return { family: "experiments", id: a.id, name: a.name, asOf: a.forward?.asOf || a.createdAt, status: a.status, archived: a.status === "retired",
         equity: a.forward?.equity ?? equity, forwardReturn: a.forward?.totalReturn ?? (a.equity0 > 0 ? equity / a.equity0 - 1 : null),
-        backtestReturn: baseline?.totalReturn, walkForward: baseline?.sharpe,
+        backtestReturn: baseline?.totalReturn, backtestCagr: backtestGrowth(baseline), walkForward: baseline?.sharpe,
         backtestLabel: a.publishedRun ? "Published · pre-holdout" : "Experiment baseline", rules: a.strategy === "manual" ? ["Positions are entered by the user in the paper account."] :
           stockRules({ strategy: a.strategy, params: a.params }), settings: { strategy: a.strategy, params: a.params, tickers: a.tickers, allocations: a.allocations },
         periods: period("Experiment baseline", baseline, a.publishedRun ? "development" : "retrospective"), cash: a.forward?.cash ?? a.cash, positions: a.forward?.positions ?? positions,
@@ -532,7 +569,7 @@ export function createPaperModels(dataDir, { generated = () => null, legacy = ()
         status: paused ? "Forward observation paused" : paper ? "Frozen forward paper" : "Awaiting first forward close",
         equity: book?.equity, cash: book?.cash, forwardReturn: forward?.totalReturn ?? null,
         ...(history && dailyChange(history, a.design.initialEquity)),
-        backtestReturn: last.totalReturn, backtestLabel: "Second development window", maxDrawdown: last.maxDrawdown,
+        backtestReturn: last.totalReturn, backtestCagr: backtestGrowth(last), backtestLabel: "Second development window", maxDrawdown: last.maxDrawdown,
         settings: { ...a.design, frozenVersion: a.version }, rules: [a.hypothesis, ...stockRules({ strategy: a.design.family, params: a.design.params })],
         periods: [...a.results.flatMap((screen, i) => period(`Development screen ${i + 1}`, screen, "development")),
           ...period("Frozen forward paper", forward, "forward-paper")],
@@ -568,7 +605,7 @@ export function createPaperModels(dataDir, { generated = () => null, legacy = ()
         family: "dollar", id: a.id, name: a.label, asOf: live ? observation.session : a.last, equity: a.equity, forwardReturn: a.equity / 10000 - 1,
         status: a.active ? (a.ticker ? `Paper shadow · holds ${a.ticker}` : live ? "Paper shadow · cash" : a.pending ? `Paper shadow · ${a.pending} next open` : "Paper shadow · waiting") : "Research only",
         ...(a.history?.length > 1 ? dailyChange(a.history.map((r) => [r.date, r.equity]), 10000) : {}),
-        backtestReturn: a.backtest?.totalReturn, backtestLabel: "2025+ evaluation", walkForward: a.backtest?.sharpe,
+        backtestReturn: a.backtest?.totalReturn, backtestCagr: backtestGrowth(a.backtest), backtestLabel: "2025+ evaluation", walkForward: a.backtest?.sharpe,
         holdout: a.backtest?.sharpe, maxDrawdown: a.backtest?.maxDrawdown,
         settings: { family: a.driver, maxSessions: a.hold, profitTrigger: a.profitTrigger, profitFraction: a.profitFraction,
           openingStop: a.stop, cashReserve: a.cashReserve, costPerSide: 0.0005 },
@@ -589,7 +626,7 @@ export function createPaperModels(dataDir, { generated = () => null, legacy = ()
       archived: a.archived, status: a.archived ? "Archived forecast variant" : a.ticker ? `Holds ${a.ticker}` : a.pending ? `${a.pending} queued for the next open` : "Waiting for a signal",
       equity: a.equity, forwardReturn: a.equity / 10000 - 1,
       ...(a.history?.length > 1 ? dailyChange(a.history.map((r) => [r.date, r.equity]), 10000) : {}),
-      backtestReturn: a.backtest?.totalReturn, walkForward: a.backtest?.sharpe, backtestLabel: "2023 onward",
+      backtestReturn: a.backtest?.totalReturn, backtestCagr: backtestGrowth(a.backtest), walkForward: a.backtest?.sharpe, backtestLabel: "2023 onward",
       settings: { signal: a.driver, lookbackSessions: a.lookback, forecastHorizonSessions: 5, positive: "UUP", negative: "UDN",
         costPerSide: 0.0005, openingEquity: 10000, cashReserve: a.cashReserve, profitTrigger: a.profitTrigger,
         profitFraction: a.profitFraction, dailyMaximumHoldingSessions: 30, intradayMaximumHoldingMinutes: 30 },
@@ -625,6 +662,8 @@ export function createPaperModels(dataDir, { generated = () => null, legacy = ()
     if (key === "orb-backtest") return { columns: ["date", "return", "evaluation"], rows: column(join(swarm, "returns_daytrade.csv"), model.id, band(model.holdoutDates.orb)) };
     if (key === "stock-forward") return { columns: ["date", "equity"], rows: model.forwardEquityHistory };
     if (key === "crypto-backtest") return { columns: ["date", "return"], rows: column(join(crypto, "crypto_variant_returns.csv"), model.variant) };
+    if (key === "crypto-short-backtest") return { columns: ["date", "return"],
+      rows: column(join(crypto, "short", "crypto_short_returns.csv"), model.variant) };
     if (key === "crypto-forward") return { columns: ["date", "equity"], rows: column(join(paper, "forward_equity.csv"), model.id) };
     if (key === "dollar-backtest") {
       const file = join(root, "dollar_paper", "backtests.csv");

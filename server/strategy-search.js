@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { dayBefore, holdoutStartOf } from "./experiments.js";
 import { gridVersion, searchDesign, searchNeighbors, searchSize } from "./strategy-search-grid.js";
-import { advanceGeneratedPaper, availablePaperClose, generatedPaperAccount, generatedPaperStatus, installBackfillPriority, installGeneratedHoldings,
+import { advanceGeneratedPaper, availablePaperClose, generatedCatchupDue, generatedPaperAccount, generatedPaperStatus, installBackfillPriority, installGeneratedHoldings,
   installGeneratedPaper, installHistoricalFunding,
   openGeneratedPaper, paperLocked, paperStateLabel } from "./generated-paper.js";
 import { holdingsFilter, paperHoldingTypes } from "./paper-holdings.js";
@@ -68,9 +68,9 @@ function searchStore(file, mode, perform, now, dataDir) {
         installBackfillPriority(db);
         installGeneratedHoldings(db);
       }
-      if (version < 4) {
-        installEntryReplay(db);
-        db.exec("PRAGMA user_version=4");
+      if (version < 4) installEntryReplay(db);
+      if (version < 5) {
+        db.exec("CREATE INDEX IF NOT EXISTS generated_close ON generated_accounts(as_of); PRAGMA user_version=5");
       }
       const result = perform(db);
       db.exec("COMMIT");
@@ -291,6 +291,16 @@ export function createStrategySearch({ dataDir, stateDir = dataDir, quant, env =
     if (!busy(error)) log("warn", "Generated strategy worker could not advance", { error: error.message });
   }
 
+  async function runPaperBatch(signal, establishedOnly) {
+    const end = availableClose;
+    const maxActive = establishedOnly ? workersLimit : Math.min(4, workersLimit);
+    // Python can prepare independent books concurrently. Claims and verified ledger writes stay serialized in SQLite.
+    const results = await Promise.allSettled(Array.from({ length: maxActive }, () =>
+      advanceGeneratedPaper({ write, quant, end, now, signal, dataDir, lastEntryReplay, maxActive, establishedOnly })));
+    for (const result of results) if (result.status === "rejected") reportWorkerError(result.reason);
+    return results.some((result) => result.status === "fulfilled" && result.value);
+  }
+
   function pump() {
     if (pending || !runtimeReady() || !canRun()) return;
     if (paperUpdates && now() >= nextPaper) {
@@ -299,9 +309,10 @@ export function createStrategySearch({ dataDir, stateDir = dataDir, quant, env =
       if (existsSync(file)) {
         availableClose = availablePaperClose(dataDir, now());
         if (availableClose) {
-          runOne((signal) => advanceGeneratedPaper({ write, quant, end: availableClose, now, signal, dataDir, lastEntryReplay }))
+          const catchup = read((db) => generatedCatchupDue(db, availableClose, now()));
+          runOne((signal) => runPaperBatch(signal, catchup))
             .then((advanced) => {
-              if (advanced && (forcedOff || read((db) => enabledIn(db)) === false)) nextPaper = now();
+              if (advanced && (catchup || forcedOff || read((db) => enabledIn(db)) === false)) nextPaper = now();
               schedule(0);
             }).catch(reportWorkerError);
           return;
@@ -338,6 +349,10 @@ export function createStrategySearch({ dataDir, stateDir = dataDir, quant, env =
 
   function list({ sort, direction = "desc", query = "", minCagr = "", offset = 0, limit = 30, archived, holdings } = {},
     otherModels = null) {
+    availableClose ??= availablePaperClose(dataDir, now());
+    const returnSession = availableClose;
+    const forSession = (model) => model.dailyDate === returnSession && returnSession ? model
+      : { ...model, lastDailyReturn: model.dailyReturn, dailyReturn: null };
     if (!Object.hasOwn(order, sort) && !(otherModels && sort === "holdout")) sort = otherModels ? "dailyReturn" : "backtestCagr";
     const column = order[sort] ?? "NULL";
     const text = String(query).trim().slice(0, 80).toLowerCase();
@@ -347,7 +362,7 @@ export function createStrategySearch({ dataDir, stateDir = dataDir, quant, env =
     const other = otherModels?.filter((model) => (!model.archived || archived === "1") &&
       (holdingsMask == null || model.holdingsMask === holdingsMask) &&
       (!growthFilter || Number.isFinite(model.backtestCagr) && model.backtestCagr >= floor) &&
-      `${model.id} ${model.name} ${model.label ?? ""} ${model.family}`.toLowerCase().includes(text)) ?? [];
+      `${model.id} ${model.name} ${model.label ?? ""} ${model.family}`.toLowerCase().includes(text)).map(forSession) ?? [];
     limit = Math.trunc(Math.min(50, Math.max(1, Number(limit) || 30)));
     offset = Math.min(searchSize + other.length, Math.max(0, Math.trunc(Number(offset) || 0)));
     const pattern = `%${text}%`;
@@ -364,15 +379,17 @@ export function createStrategySearch({ dataDir, stateDir = dataDir, quant, env =
       // Even if every other model ranks first, these generated rows precede the requested page.
       const omitted = otherModels ? Math.min(found, Math.max(0, offset - other.length)) : offset;
       const byPaper = column.startsWith("a.");
+      const dailySort = sort === "dailyReturn";
+      const sortValue = dailySort ? "CASE WHEN a.as_of=? THEN a.daily_return END" : column;
       const from = byPaper ? "generated_accounts a CROSS JOIN trials t ON t.id=a.trial" :
         "trials t LEFT JOIN generated_accounts a ON a.trial=t.id";
       const rows = db.prepare(`SELECT t.id,t.name,t.cagr,t.total_return,t.sharpe,t.drawdown,t.completed_at,
         a.state AS paper_state,a.as_of,a.equity,a.daily_return,a.forward_return,a.inception,a.holdings_mask
         FROM ${from} WHERE ${where}
-        ORDER BY ${column} ${direction === "asc" ? "ASC NULLS LAST" : "DESC"}, ${byPaper ? "a.trial" : "t.id"} LIMIT ? OFFSET ?`)
-        .all(...args, otherModels ? offset - omitted + limit : limit, omitted);
+        ORDER BY ${sortValue} ${direction === "asc" ? "ASC NULLS LAST" : "DESC"}, ${byPaper ? "a.trial" : "t.id"} LIMIT ? OFFSET ?`)
+        .all(...args, ...(dailySort ? [returnSession] : []), otherModels ? offset - omitted + limit : limit, omitted);
       const counts = Object.fromEntries(db.prepare("SELECT status,count(*) AS n FROM trials GROUP BY status").all().map((row) => [row.status, row.n]));
-      const models = rows.map((row) => ({ family: "generated", id: row.id, name: row.name, status: paperStateLabel(row.paper_state, row.as_of, row.inception),
+      const models = rows.map((row) => forSession({ family: "generated", id: row.id, name: row.name, status: paperStateLabel(row.paper_state, row.as_of, row.inception),
         asOf: row.as_of ?? row.completed_at, dailyDate: row.as_of, equity: row.equity, dailyReturn: row.daily_return, forwardReturn: row.forward_return,
         backtestLabel: "Generated development backtest", backtestCagr: row.cagr, backtestReturn: row.total_return,
         walkForward: row.sharpe, maxDrawdown: row.drawdown, holdingTypes: paperHoldingTypes(row.holdings_mask) }));
@@ -393,7 +410,7 @@ export function createStrategySearch({ dataDir, stateDir = dataDir, quant, env =
     });
     return { enabled: true, found: other.length, models: page ? [] : mergePage([]), counts: {},
       pool: { workers: workersLimit, active: tasks.size, runtimeIssue, requeuedRuntime, contention }, ...page,
-      forcedOff, waiting, gridVersion, total: searchSize, offset, limit };
+      forcedOff, waiting, returnSession, gridVersion, total: searchSize, offset, limit };
   }
 
   function result(id) {
@@ -416,6 +433,7 @@ export function createStrategySearch({ dataDir, stateDir = dataDir, quant, env =
 
   return {
     list, result, priorLedgers, configure, step: () => runOne(execute), cycle: () => runOne(runCycle),
+    wakePaper() { availableClose = null; nextPaper = 0; schedule(0); },
     start() { if (!started) { started = true; serviceStart = now(); schedule(0); } },
     async stop() {
       started = false;

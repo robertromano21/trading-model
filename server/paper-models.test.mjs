@@ -12,7 +12,7 @@ test("paper models combine saved backtests and daily equity, and export only the
   const forward = join(swarm, "forward");
   mkdirSync(forward, { recursive: true });
   const account = { id: 1, label: "baseline", swing: { family: "tsmom_baseline" }, ok: true,
-    wfOos: { totalReturn: 0.03 }, holdout: { start: "2026-07-09", totalReturn: -0.01 } };
+    wfOos: { totalReturn: 0.03, cagr: 0.06 }, holdout: { start: "2026-07-09", totalReturn: -0.01 } };
   writeFileSync(join(swarm, "swarm_status.json"), JSON.stringify({
     designHash: "matches", design: { holdoutStart: "2026-07-09" }, leaderboard: [account],
   }));
@@ -38,6 +38,7 @@ test("paper models combine saved backtests and daily equity, and export only the
   writeFileSync(recoveredFile, JSON.stringify({ designHash: "matches", accounts: { 1: snapshot } }));
   const model = api.model("stocks", 1);
   assert.equal(model.backtestReturn, 0.03);
+  assert.equal(model.backtestCagr, 0.06);
   assert.ok(Math.abs(model.dailyReturn - 0.01) < 1e-10);
   assert.equal(model.dailyDate, "2026-11-27");
   assert.equal(model.accounting.markedValue, 5100);
@@ -55,6 +56,48 @@ test("paper models combine saved backtests and daily equity, and export only the
   assert.equal(api.model("stocks", 1).equity, undefined);
   writeFileSync(recoveredFile, JSON.stringify({ designHash: "matches", accounts: { 1: { ...snapshot, fills: [{ ...snapshot.fills[0], fill_price: 49 }] } } }));
   assert.equal(api.model("stocks", 1).equity, undefined);
+});
+
+test("crypto CAGR uses the saved long-window evidence and keeps short replays and missing backtests distinct", () => {
+  const root = mkdtempSync(join(tmpdir(), "paper-crypto-cagr-"));
+  const dir = join(root, "Research", "crypto", "paper");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "crypto_paper_status.json"), JSON.stringify({
+    initialEquity: 10000, accounts: [
+      { id: 203, label: "BTC trend", preHoldoutBacktest: { start: "2017-01-01", end: "2026-07-08", totalReturn: 18.5, cagr: .366 } },
+      { id: 220, label: "BTC with SBIT", shadow: true },
+      { id: 223, label: "Unmatched BTC with SBIT", shadow: true },
+    ],
+  }));
+  const short = join(root, "Research", "crypto", "short");
+  mkdirSync(short);
+  writeFileSync(join(short, "crypto_short_report.json"), JSON.stringify({ codeVersion: "crypto-short-1",
+    window: { start: "2025-01-01", end: "2025-12-31", days: 365 }, all: [{ id: 5, cagr: .13, sharpe: null }],
+  }).replace('"sharpe":null', '"sharpe":NaN'));
+  writeFileSync(join(short, "crypto_short_returns.csv"), "date,5\n2025-01-01,0.13\n");
+  const updatedAt = "2026-12-01T08:00:00Z";
+  writeFileSync(join(dir, "crypto_intraday_status.json"), JSON.stringify({ updatedAt, initialEquity: 10000,
+    accounts: [{ id: 224, symbol: "BTC", strategy: "Moving-average momentum" }, { id: 240, symbol: "ETH", strategy: "Hourly trend" }],
+    candidateStudy: { accounts: [{ id: 240, windows: {}, evaluation: {
+      start: "2025-11-28T06:00:00Z", end: "2026-11-28T06:00:00Z", totalReturn: -.18,
+    } }], baselines: { ETH: { "1y": .05 } } },
+  }));
+  writeFileSync(join(dir, "crypto_intraday_replay.json"), JSON.stringify({ updatedAt, accounts: { 224: [
+    { at: "2026-11-29T08:00:00Z", equity: 10000 }, { at: updatedAt, equity: 10100 },
+  ] } }));
+  const api = createPaperModels(root);
+  assert.equal(api.model("crypto", 203).backtestCagr, .366);
+  const sbit = api.model("crypto", 220);
+  assert.equal(sbit.backtestCagr, .13);
+  assert.match(sbit.backtestLabel, /SBIT signal study/);
+  assert.ok(Math.abs(sbit.backtestReturn - .13) < 1e-10);
+  assert.deepEqual(api.series(sbit, "crypto-short-backtest").rows, [["2025-01-01", .13]]);
+  assert.equal(api.model("crypto", 223).backtestCagrNote, "No saved backtest");
+  assert.ok(Math.abs(api.model("intraday", 240).backtestCagr + .18) < 1e-10);
+  const recent = api.model("intraday", 224);
+  assert.equal(recent.backtestCagr, undefined);
+  assert.equal(recent.backtestCagrNote, "Short replay");
+  assert.ok(Math.abs(recent.backtestReturn - .01) < 1e-10);
 });
 
 test("automatic analyst reviews are coalesced and remain scoped to the selected ticker or model", async () => {

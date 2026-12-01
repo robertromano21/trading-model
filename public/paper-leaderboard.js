@@ -67,7 +67,10 @@ function show() {
       const n = m[key];
       const val = !Number.isFinite(n) ? "—" : key === "equity" ? money.format(n)
         : /sharpe|walkForward|holdout/.test(key) ? n.toFixed(2) : percent.format(n);
-      cell(row, val, key === "dailyReturn" ? m.dailyDate : key === "backtestReturn" && Number.isFinite(n) ? m.backtestLabel : "");
+      const date = Number.isFinite(m.lastDailyReturn) ? `${percent.format(m.lastDailyReturn)} on ${m.dailyDate}` : m.dailyDate;
+      const sub = key === "dailyReturn" ? date : key === "backtestCagr" ? m.backtestCagrNote
+        : key === "backtestReturn" && Number.isFinite(n) ? m.backtestLabel : "";
+      cell(row, val, sub);
     }
   }
   list.replaceChildren(table);
@@ -78,7 +81,9 @@ function show() {
   previous.disabled = first === 0;
   next.disabled = first + shown.length >= count;
   page.textContent = `${first + 1}–${first + shown.length} of ${count.toLocaleString()}`;
-  note.textContent = `${count.toLocaleString()} matching strategies. Daily returns use each model’s latest recorded session.`;
+  note.textContent = generated?.returnSession
+    ? `${count.toLocaleString()} matching strategies · Daily return ranks for ${generated.returnSession}`
+    : `${count.toLocaleString()} matching strategies · Waiting for a completed market session`;
   if (!shown.length) list.append(el("p", "No paper models match this view."));
 }
 
@@ -90,7 +95,8 @@ function showSearchStatus() {
   const done = (counts.complete ?? 0) + (counts.failed ?? 0);
   const phase = pool?.runtimeIssue?.message ?? (forcedOff ? "Disabled by server setting" : pool?.active
     ? enabled ? "Backtesting" : "Pausing after current trials"
-    : !enabled ? "Paused" : done >= total ? "Grid complete" : waiting || "Ready for the next backtest");
+    : !enabled ? "Paused" : done >= total ? "Grid complete" : paper?.activeCount ? "Updating paper ledgers"
+    : waiting || "Ready for the next backtest");
   const eta = pool?.etaMinutes >= 1440 ? `${(pool.etaMinutes / 1440).toFixed(1)} days` :
     pool?.etaMinutes >= 60 ? `${(pool.etaMinutes / 60).toFixed(1)} hours` : `${Math.ceil(pool?.etaMinutes)} min`;
   generatedStatus.textContent = [
@@ -103,11 +109,11 @@ function showSearchStatus() {
   ].filter(Boolean).join(" · ");
   paperStatus.textContent = paper ? [
     `${paper.accounts.toLocaleString()} paper accounts started at $10,000`,
-    `${(paper.counts["awaiting-close"] ?? 0).toLocaleString()} awaiting first close`,
-    `${paper.due.toLocaleString()} queued for available closes`,
+    paper.availableClose ? `${paper.current?.toLocaleString() ?? 0} marked through ${paper.availableClose}` : "",
+    paper.establishedDue ? `${paper.establishedDue.toLocaleString()} existing ledgers catching up` : "",
     paper.pendingEntries ? `${paper.pendingEntries.toLocaleString()} queued for last-entry replay` : "",
     paper.counts.paused ? `${paper.counts.paused.toLocaleString()} on ledger review` : "",
-    paper.active ? `Updating #${paper.active}` : "",
+    paper.activeCount ? `${paper.activeCount} paper updates running` : "",
   ].filter(Boolean).join(" · ") : "Paper accounts open as backtests complete.";
   if (campaign) generatedStatus.title = `Development prices from ${campaign.start} through ${campaign.end}`;
   latest.replaceChildren();
@@ -133,7 +139,7 @@ async function loadGenerated(force = false) {
     const data = await response.json();
     if (ctrl.signal.aborted) return;
     const tableChanged = JSON.stringify(generated?.models) !== JSON.stringify(data.models) ||
-      generated?.offset !== data.offset || generated?.found !== data.found;
+      generated?.offset !== data.offset || generated?.found !== data.found || generated?.returnSession !== data.returnSession;
     generated = data;
     showSearchStatus();
     if (force || tableChanged) show();

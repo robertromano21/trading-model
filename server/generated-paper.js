@@ -142,29 +142,45 @@ export function generatedPaperAccount(db, id, design) {
   };
 }
 
+const dueAccounts = "state!='paused' AND next_session<=? AND retry_at<=?";
+
+export function generatedCatchupDue(db, end, clock) {
+  return Boolean(db.prepare(`SELECT 1 FROM generated_accounts WHERE ${dueAccounts}
+    AND as_of IS NOT NULL LIMIT 1`).get(end, clock));
+}
+
 export function generatedPaperStatus(db, end, clock) {
   const counts = Object.fromEntries(db.prepare("SELECT state,count(*) AS n FROM generated_accounts GROUP BY state").all().map((row) => [row.state, row.n]));
   const due = end ? db.prepare("SELECT count(*) AS n FROM generated_accounts WHERE state!='paused' AND next_session<=?").get(end).n : 0;
   const active = db.prepare("SELECT trial AS id FROM generated_accounts WHERE deadline>? LIMIT 1").get(clock);
-  return { accounts: Object.values(counts).reduce((a, b) => a + b, 0), counts, due, availableClose: end, active: active?.id ?? null };
+  const current = end ? db.prepare("SELECT count(*) AS n FROM generated_accounts WHERE as_of=?").get(end).n : 0;
+  const establishedDue = end ? db.prepare(`SELECT count(*) AS n FROM generated_accounts
+    WHERE state!='paused' AND as_of IS NOT NULL AND next_session<=?`).get(end).n : 0;
+  const activeCount = db.prepare("SELECT count(*) AS n FROM generated_accounts WHERE deadline>?").get(clock).n;
+  return { accounts: Object.values(counts).reduce((a, b) => a + b, 0), counts, due, current, establishedDue,
+    availableClose: end, active: active?.id ?? null, activeCount };
 }
 
-export async function advanceGeneratedPaper({ write, quant, end, now, signal, dataDir, lastEntryReplay = false }) {
+export async function advanceGeneratedPaper({ write, quant, end, now, signal, dataDir, lastEntryReplay = false,
+  maxActive = 1, establishedOnly = false }) {
   if (!end || signal.aborted) return false;
   const claimed = write((db) => {
     const clock = now();
-    if (paperLocked(db, clock) || db.prepare("SELECT 1 FROM trials WHERE status='running' AND deadline>? LIMIT 1").get(clock)) return null;
-    const due = "SELECT * FROM generated_accounts WHERE state!='paused' AND next_session<=? AND retry_at<=?";
+    if (db.prepare("SELECT count(*) AS n FROM generated_accounts WHERE deadline>?").get(clock).n >= maxActive ||
+        db.prepare("SELECT 1 FROM trials WHERE status='running' AND deadline>? LIMIT 1").get(clock)) return null;
+    const due = `SELECT * FROM generated_accounts WHERE ${dueAccounts} AND (deadline IS NULL OR deadline<=?)`;
     const pending = lastEntryReplay ? " AND trial NOT IN (SELECT trial FROM generated_entry_replays WHERE state='pending')" : "";
-    const existing = db.prepare(`${due}${pending} AND as_of IS NOT NULL ORDER BY next_session, trial LIMIT 1`).get(end, clock);
+    const existing = db.prepare(`${due}${pending} AND as_of IS NOT NULL ORDER BY next_session, trial LIMIT 1`).get(end, clock, clock);
+    const markedEntry = establishedOnly ? " AND a.as_of IS NOT NULL AND a.next_session<=?" : "";
     const entry = !existing && lastEntryReplay && db.prepare(`SELECT a.*, c.start AS search_start, c.warmup AS search_warmup
       FROM generated_entry_replays e CROSS JOIN generated_accounts a ON e.trial=a.trial JOIN campaign c ON c.id=1
-      WHERE e.state='pending' AND a.retry_at<=? AND (a.as_of IS NULL OR a.as_of<=?)
-      ORDER BY e.priority DESC, e.trial LIMIT 1`).get(clock, end);
-    const row = existing ?? (entry || null) ??
+      WHERE e.state='pending' AND a.state!='paused' AND a.retry_at<=? AND (a.as_of IS NULL OR a.as_of<=?)
+        AND (a.deadline IS NULL OR a.deadline<=?)${markedEntry}
+      ORDER BY e.priority DESC, e.trial LIMIT 1`).get(clock, end, clock, ...(establishedOnly ? [end] : []));
+    const row = existing ?? (entry || null) ?? (establishedOnly ? null :
       db.prepare(`${due}${pending} AND as_of IS NULL AND funding_date<inception
-        ORDER BY backtest_cagr DESC, next_session, trial LIMIT 1`).get(end, clock) ??
-      db.prepare(`${due}${pending} ORDER BY next_session, trial LIMIT 1`).get(end, clock);
+        ORDER BY backtest_cagr DESC, next_session, trial LIMIT 1`).get(end, clock, clock) ??
+      db.prepare(`${due}${pending} ORDER BY next_session, trial LIMIT 1`).get(end, clock, clock));
     if (!row) return null;
     const { design } = db.prepare("SELECT design FROM trials WHERE id=?").get(row.trial);
     const token = randomUUID();

@@ -260,6 +260,7 @@ async function completeJob(options, id, kind) {
     result = { status: "failed", message: error.message, barsCount: 0, sessions: [] };
   }
   job = { ...job, status: result.status, finishedAt: new Date().toISOString(), result };
+  if (!isModel && result.status !== "failed") strategySearch.wakePaper();
   const level = result.status === "failed" ? "error" : result.status === "partial" ? "warn" : "info";
   serverLog.log(level, `${jobLabels[kind]} finished`, {
     jobId: id, status: result.status, bars: result.barsCount ?? result.bars,
@@ -411,9 +412,11 @@ app.get("/api/paper/forward-risk.csv", (_request, response) => {
   }));
 });
 const paperModelSummaries = () => paperModels.catalog().models.map(paperModels.displayModel).map((model) => {
-  const { family, id, name, label, status, rank, walkForward, holdout, backtestReturn, backtestLabel, dailyReturn, dailyDate, forwardReturn, maxDrawdown, equity, asOf, archived } = model;
+  const { family, id, name, label, status, rank, walkForward, holdout, backtestReturn, backtestCagr, backtestCagrNote, backtestLabel,
+    dailyReturn, dailyDate, forwardReturn, maxDrawdown, equity, asOf, archived } = model;
   const holdingsMask = paperHoldingsMask(model.positions, family);
-  return { family, id, name, label, status, rank, walkForward, holdout, backtestReturn, backtestLabel, dailyReturn, dailyDate, forwardReturn, maxDrawdown, equity, asOf, archived,
+  return { family, id, name, label, status, rank, walkForward, holdout, backtestReturn, backtestCagr, backtestCagrNote, backtestLabel,
+    dailyReturn, dailyDate, forwardReturn, maxDrawdown, equity, asOf, archived,
     holdingsMask, holdingTypes: paperHoldingTypes(holdingsMask) };
 });
 app.get("/api/paper/models", (_request, response) => response.json(paperModelSummaries()));

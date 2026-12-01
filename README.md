@@ -90,7 +90,7 @@ Registration saves the selected account configuration and execution code hashes 
 
 ### Generated strategies and forward paper
 
-The Paper trading leaderboard combines all models and ranks by latest daily return. Use **Current holdings** to match an exact combination of security types. Bond, commodity, currency, and crypto funds count by their exposure. Residual cash does not affect the mix, and **Cash only** selects accounts with a recorded empty position snapshot.
+The Paper trading leaderboard combines all models and ranks by verified daily return for the latest completed stock session in the local database. Older returns remain dated on the row while the account catches up. Use **Current holdings** to match an exact combination of security types. Bond, commodity, currency, and crypto funds count by their exposure. Residual cash does not affect the mix, and **Cash only** selects accounts with a recorded empty position snapshot.
 
 The dashboard starts the search in the background at launch. Open **Paper trading** to see active workers, successful backtests, errors, recent throughput, and the estimated time remaining. You can sort by after-cost backtest CAGR or paper results, filter by a 12%, 18%, 24%, or 30% backtest CAGR floor, and open a strategy for positions, fills, evidence, and CSV data. **Pause search** stops new claims immediately and lets current trials finish. The setting persists across launches. Set `TRADING_STRATEGY_SEARCH=off` to pause new generation for a server instance. The paper accounts continue to receive price updates in either case.
 
@@ -104,7 +104,7 @@ Generated accounts search the available history before prospective tracking for 
 
 The strategy page shows one cumulative paper return and one continuous equity curve. The curve and CSV distinguish opening cash, reconstructed closes, and prospective closes. The page compares current equity to $10,000 compounded at the historical backtest CAGR over the same number of observed trading sessions, using 252 sessions per year.
 
-The worker pool reserves time between backtests for serialized paper updates using completed local stock sessions. It first updates accounts with established histories in date order, then starts eligible last-entry replays from highest to lowest after-cost backtest CAGR. If a replay cannot verify its engine version or reproduce a previously verified mark or fill for that version, the account retains its last verified ledger.
+As soon as a price import finishes, the worker pool checks for a new completed session. It catches up established paper ledgers first, then resumes development backtests and processes first-time historical replays from highest to lowest after-cost backtest CAGR in batches. Independent simulations can run concurrently while each verified ledger commit is serialized. If a replay cannot verify its engine version or reproduce a previously verified mark or fill for that version, the account retains its last verified ledger.
 
 The legacy reconstruction worker uses the native simulator for stock swarm, daily spot crypto, and published Strategy Lab and autonomous accounts. It keeps each original ledger available. Legacy accounts that require different historical inputs or have manually chosen entry dates continue to use their recorded ledgers.
 

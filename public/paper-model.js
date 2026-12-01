@@ -127,6 +127,9 @@ function render(model, firstLoad) {
     ["Daily return", pct(model.dailyReturn), model.dailyDate], ["Forward return", pct(model.forwardReturn)],
     ["Backtest return", pct(model.backtestReturn), model.backtestLabel], ["Equity", money(model.equity)],
   ];
+  if (Number.isFinite(model.backtestCagr) || model.backtestCagrNote) {
+    metrics.push(["Backtest CAGR", pct(model.backtestCagr), model.backtestCagrNote ?? model.backtestLabel]);
+  }
   $("model-metrics").replaceChildren(...metrics.map(([label, text, date]) => {
     const card = el("div"); card.className = "card";
     const title = el("div", label); title.className = "label";
