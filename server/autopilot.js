@@ -495,5 +495,6 @@ export function createAutopilot({ root, dataDir, python = "python", port = 3003,
   }
 
   return { mount, start, stop, status, runTask, tick, due, listChat, ask, addMessage, ingestMemory, _state: state,
+    cryptoPaperEnabled: () => enabled() && cryptoEnabled(),
     activeTask: () => (state.running ?? state.stockWatch ?? state.cryptoIntraday)?.name ?? null };
 }

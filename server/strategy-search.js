@@ -373,7 +373,7 @@ export function createStrategySearch({ dataDir, stateDir = dataDir, quant, env =
     const holdingsMask = holdingsFilter(holdings);
     const floor = Number(minCagr);
     const growthFilter = minCagr !== "" && Number.isFinite(floor);
-    const other = otherModels?.filter((model) => (!dynamicOnly || model.family === "dynamic") && (!model.archived || archived === "1") &&
+    const other = otherModels?.filter((model) => (!dynamicOnly || model.family === "dynamic" || model.rotating) && (!model.archived || archived === "1") &&
       (holdingsMask == null || model.holdingsMask === holdingsMask) &&
       (!growthFilter || Number.isFinite(model.backtestCagr) && model.backtestCagr >= floor) &&
       `${model.id} ${model.name} ${model.label ?? ""} ${model.family}`.toLowerCase().includes(text)).map(forSession) ?? [];

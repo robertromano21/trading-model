@@ -337,6 +337,9 @@ def run(directory=PAPER_DIR, now=None, load=candles, load_dollar=dollar_candles,
                       WHERE json_extract(payload, '$.fill') IS NOT NULL""")
         db.execute("""CREATE TABLE IF NOT EXISTS equity_marks (
             account INTEGER, close_time INTEGER, equity REAL NOT NULL, PRIMARY KEY (account, close_time))""")
+        transferred = set()
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='rotation_handoffs'").fetchone():
+            transferred = {row[0] for row in db.execute("SELECT id FROM rotation_handoffs")}
         for account, (symbol, strategy) in (ACCOUNTS | candidates).items():
             row = db.execute("SELECT state FROM accounts WHERE id = ?", (account,)).fetchone()
             state = json.loads(row[0]) if row else new_account()
@@ -351,14 +354,16 @@ def run(directory=PAPER_DIR, now=None, load=candles, load_dollar=dollar_candles,
                                           "annualShortCarry": hourly.SHORT_CARRY if strategy.direction < 0 else None}}
                 frame = hourly_frames.get(symbol)
                 decisions, message = ([], hourly_errors.get(symbol))
-                if frame is not None and not frame.empty and symbol not in hourly_errors:
+                if account not in transferred and frame is not None and not frame.empty and symbol not in hourly_errors:
                     decisions, message = advance_hourly(state, frame, hour, strategy, hourly_values[symbol][strategy.hours, strategy.direction])
                 elif symbol in hourly_frames and not message:
                     message = "Waiting for completed Coinbase hourly candles."
             else:
                 label = STRATEGIES[strategy][0]
                 bars, error = feeds[symbol]
-                decisions, message = advance(state, bars, latest, strategy, dollar_bars) if not error else ([], error)
+                decisions, message = advance(state, bars, latest, strategy, dollar_bars) if not error and account not in transferred else ([], error)
+            if account in transferred:
+                message = "24/7 spot rotation"
             if decisions:
                 for _, decision in decisions:
                     decision["implementationSha256"] = publication["implementationSha256"]
@@ -368,7 +373,7 @@ def run(directory=PAPER_DIR, now=None, load=candles, load_dollar=dollar_candles,
                 db.execute("INSERT OR REPLACE INTO accounts VALUES (?, ?)", (account, json.dumps(state)))
             n_new += len(decisions)
             n_fills += sum(d["fill"] is not None for _, d in decisions)
-            if account in candidates and state["last"] is not None:
+            if account in candidates and account not in transferred and state["last"] is not None:
                 quarter_bar = feeds[symbol][0].get(latest)
                 close_time = latest + INTERVAL
                 if quarter_bar and close_time % hourly.HOUR and close_time > state["last"] + hourly.HOUR:
@@ -423,6 +428,8 @@ def run(directory=PAPER_DIR, now=None, load=candles, load_dollar=dollar_candles,
         samples = {}
         with closing(sqlite3.connect(database, timeout=30)) as db:
             for a in accounts:
+                if a["id"] in transferred:
+                    continue
                 row = db.execute("""SELECT payload FROM decisions WHERE account=? AND candle BETWEEN ? AND ?
                                  AND (candle % 86400) IN (85500, 82800)
                                  AND unixepoch(json_extract(payload, '$.at')) % 86400 = 0

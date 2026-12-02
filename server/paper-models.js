@@ -282,6 +282,40 @@ function intradayBook(account, initial, fills) {
   return { trades, positions, accounting, cashEvents: financing > 0 ? [{ reason: "Estimated short financing to date", date: asOf, notional: -financing }] : [] };
 }
 
+function rotationSummary(original, live) {
+  if (!live) return original;
+  return { ...original, rotating: true, status: `24/7 rotation · ${live.status}`,
+    asOf: live.asOf, cash: live.cash, equity: live.equity, positions: live.positions, forwardReturn: live.forwardReturn,
+    dailyDate: live.dailyDate ?? original.dailyDate, dailyReturn: live.dailyReturn ?? original.dailyReturn,
+    intradayDate: live.intradayDate, intradayReturn: live.intradayReturn,
+    backtestLabel: original.rotating ? original.backtestLabel : original.backtestLabel + " · prior rules" };
+}
+
+function rotationDetail(original, live) {
+  const row = rotationSummary(original, live);
+  if (!live) return row;
+  const trades = [...live.trades.map((fill) => ({ ...fill, venue_price: fill.fill_price, fee: fill.execution_cost,
+    fill_price: fill.fill_price + fill.execution_cost / fill.shares })), ...original.trades];
+  const audit = reconcilePaperBook({
+    initialEquity: live.accounting.initialEquity, cash: live.cash, equity: live.equity,
+    positions: Object.fromEntries(live.positions.map((position) => [position.ticker, position])),
+    fills: trades.slice().reverse().map((fill) => ({ ticker: fill.ticker, quantity: fill.shares,
+      effectivePrice: fill.fill_price, executionCost: fill.fee })),
+    cashEvents: original.cashEvents.map(({ notional }) => notional),
+  });
+  return { ...row, trades, dynamicHistory: live.dynamicHistory, facts: live.facts,
+    settings: live.settings, rules: ["Scans spot crypto approximately every 30 seconds. The original balance and fills carry over at the switch.",
+      ...live.rules.slice(0, 2), "Uses simulated spot buys and sells at the bid or ask with fees and slippage. Positions can stay open overnight."],
+    evidence: [...row.evidence, ...value("24/7 rotation began", live.settings.handoffAt), ...value("Original strategy", row.name)],
+    downloads: row.downloads.map((dataset) => dataset.key === "crypto-decisions" ? { ...dataset, label: "Original candle decisions" } : dataset),
+    accountingNotice: audit ? null : "The combined paper ledger is awaiting reconciliation.",
+    accounting: audit ? { ...live.accounting, ...audit, financing: original.accounting?.financing ?? 0,
+      source: "Recorded crypto paper fills before and after rotation" } : null,
+    evidenceMetadata: { ...row.evidenceMetadata, research: { historicalExecution: row.evidenceMetadata.execution,
+      rotationStartedAt: live.settings.handoffAt }, execution: live.evidenceMetadata.execution },
+  };
+}
+
 function intradayMarks(path, id, asOf) {
   if (!asOf || !existsSync(path)) return [];
   const db = new DatabaseSync(path, { readOnly: true });
@@ -293,7 +327,7 @@ function intradayMarks(path, id, asOf) {
 }
 
 export function createPaperModels(dataDir, { generated = () => null, legacy = () => null,
-  dynamic = () => null, dynamicSummaries = () => [] } = {}) {
+  dynamic = () => null, dynamicSummaries = () => [], cryptoModel = () => null, cryptoSummaries = () => [] } = {}) {
   const root = join(dataDir, "Research");
   const swarm = join(root, "swarm"), crypto = join(root, "crypto"), paper = join(crypto, "paper");
   const catalog = () => {
@@ -425,6 +459,7 @@ export function createPaperModels(dataDir, { generated = () => null, legacy = ()
     const fillsByAccount = fast ? intradayFills(fastDb) : new Map();
     const candidateStudy = fast?.candidateStudy;
     const candidateStats = new Map(array(candidateStudy?.accounts).map((a) => [a.id, a]));
+    const rotation = new Map(cryptoSummaries().map((a) => [a.id, a]));
     const fastModels = array(fast?.accounts).map((a) => {
       const replay = array(fast.replayLeaderboard?.rows).find((r) => r.label === a.strategy);
       const ownReplay = fastReplay?.updatedAt === fast.updatedAt ? replayStats(array(fastReplay?.accounts?.[a.id]), fast.initialEquity) : null;
@@ -435,7 +470,7 @@ export function createPaperModels(dataDir, { generated = () => null, legacy = ()
       const visible = !hasLedger || book.accounting;
       const cagr = backtestGrowth(study?.evaluation ?? ownReplay);
       const windows = [["24h", "Trailing 24 hours"], ["7d", "Trailing 7 days"], ["1m", "Trailing month"], ["1y", "Trailing year"]];
-      return {
+      return rotationSummary({
         family: "intraday", id: a.id, name: `${a.symbol} · ${a.strategy}`, asOf: a.markAt ?? a.decision?.at,
         status: a.message || (a.candidate ? "Hourly paper" : fast.status), equity: visible ? a.equity : undefined,
         forwardReturn: visible ? a.totalReturn : null,
@@ -481,7 +516,7 @@ export function createPaperModels(dataDir, { generated = () => null, legacy = ()
           ...(visible ? [{ key: "intraday-equity", label: "Forward equity history" }] : []),
           ...(study ? [{ key: "crypto-candidate-replay", label: "Hourly backtest prices, equity, and fills" }] : []),
           ...(ownReplay ? [{ key: "intraday-replay", label: "Account replay equity and signal inputs" }] : [])],
-      };
+      }, rotation.get(a.id));
     });
     const swing = read(join(root, "paper_status.json")), day = read(join(root, "daytrade_status.json"));
     const { swingBook, dayBook, dayHistory } = scheduledLedgers(join(dataDir, "paper_trading.sqlite3"), swing, day);
@@ -654,7 +689,8 @@ export function createPaperModels(dataDir, { generated = () => null, legacy = ()
     });
     });
     const recorded = [...research, ...coinModels, ...fastModels, ...active, ...optionModels, ...experiments, ...autonomous, ...dollarModels];
-    return { models: [...recorded.map(withTradingEvidence), ...dynamicSummaries()], benchmarks: status.benchmarks ?? {} };
+    return { models: [...recorded.map((row) => row.rotating ? row : withTradingEvidence(row)), ...dynamicSummaries()],
+      benchmarks: status.benchmarks ?? {} };
   };
 
   function series(model, key) {
@@ -681,7 +717,8 @@ export function createPaperModels(dataDir, { generated = () => null, legacy = ()
     if (key === "intraday-equity") {
       const database = join(paper, "crypto_intraday.sqlite3");
       const decisions = decisionRows(database, model.id).filter((d) => Number.isFinite(d.equity) && d.at <= model.asOf);
-      const rows = [...decisions.map((d) => [d.at, d.equity]), ...intradayMarks(database, model.id, model.asOf)];
+      const rows = [...decisions.map((d) => [d.at, d.equity]), ...intradayMarks(database, model.id, model.asOf),
+        ...array(model.dynamicHistory).map(({ at, equity }) => [at, equity])];
       return { columns: ["time_utc", "equity"], rows: rows.sort((a, b) => Date.parse(a[0]) - Date.parse(b[0])) };
     }
     if (key === "intraday-replay") return { columns: ["time_utc", "equity", "signal", "dollar_return"],
@@ -735,7 +772,8 @@ export function createPaperModels(dataDir, { generated = () => null, legacy = ()
   function model(family, id) {
     const data = ["generated", "dynamic"].includes(family) ? null : catalog();
     const original = data?.models.find((a) => a.family === family && String(a.id) === String(id));
-    const row = family === "dynamic" ? dynamic(id) : data ? original && displayModel(original) : generatedModel(generated(id));
+    const row = family === "dynamic" ? dynamic(id) : original?.rotating ? rotationDetail(original, cryptoModel(id))
+      : data ? original && displayModel(original) : generatedModel(generated(id));
     if (!row) return null;
     const downloads = [...row.downloads.filter(({ key }) => key === "crypto-decisions" ? existsSync(join(paper, "crypto_intraday.sqlite3"))
       : key === "crypto-candidate-replay" ? existsSync(join(paper, `crypto_candidate_${row.id}.csv`)) : series(row, key)?.rows?.length),
@@ -756,6 +794,7 @@ export function createPaperModels(dataDir, { generated = () => null, legacy = ()
   }
 
   function displayModel(model) {
+    if (model.rotating) return model;
     const replay = legacy(model.family, model.id);
     const book = verifiedBook(replay?.book);
     if (!book) return model;

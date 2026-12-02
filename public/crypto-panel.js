@@ -90,17 +90,30 @@ async function renderIntraday() {
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     const doc = await r.json();
     const opened = new Set([...box.querySelectorAll("details[open]")].map((el) => el.id));
-    const rows = doc.accounts.map((a) => `<tr><td><a href="${cryptoModel(a.id)}">${a.id}</a></td><td>${esc(a.symbol)}</td><td>${esc(a.strategy)}</td><td>${money(a.equity)}</td>
-      <td class="${cls(a.totalReturn)}">${pct(a.totalReturn, 2)}</td><td>${num(a.positionSide === "short" ? -a.qty : a.qty, 5)}</td>
-      <td>${esc(a.message || a.decision?.signal || "Waiting")}</td><td>${esc(a.decision?.reason)}</td>
-      <td>${esc(dateTime(a.decision?.at))}</td></tr>`).join("");
-    const fills = doc.recentFills.map((f) => `<tr><td>${esc(dateTime(f.at))}</td><td>${f.account}</td>
+    const rotation = doc.rotation;
+    const live = new Map((rotation?.accounts ?? []).map((account) => [account.id, account]));
+    const rows = doc.accounts.map((a) => {
+      const account = live.get(a.id);
+      const total = account?.forwardReturn ?? a.totalReturn;
+      const position = account ? account.positions.map((p) => `${num(p.shares, 5)} ${p.ticker}`).join(", ") || "Cash"
+        : num(a.positionSide === "short" ? -a.qty : a.qty, 5);
+      return `<tr><td><a href="${cryptoModel(a.id)}">${a.id}</a></td><td>${esc(a.symbol)}</td><td>${esc(a.strategy)}</td><td>${money(account?.equity ?? a.equity)}</td>
+        <td class="${cls(total)}">${pct(total, 2)}</td><td>${esc(position)}</td>
+        <td>${esc(account ? "24/7 spot rotation" : a.message || a.decision?.signal || "Waiting")}</td>
+        <td>${esc(account?.status ?? a.decision?.reason)}</td><td>${esc(dateTime(account?.asOf ?? a.decision?.at))}</td></tr>`;
+    }).join("");
+    const fills = [...(rotation?.recentFills ?? []), ...doc.recentFills].sort((a, b) => Date.parse(b.at) - Date.parse(a.at)).slice(0, 20)
+      .map((f) => `<tr><td>${esc(dateTime(f.at))}</td><td>${f.account}</td>
       <td>${esc(f.symbol)}</td><td>${esc(f.side)}</td><td>${num(f.qty, 5)}</td><td>${num(f.price)}</td>
       <td>${num(f.fee)}</td></tr>`).join("");
-    box.innerHTML = `<p>Checked ${esc(dateTime(doc.updatedAt))}. Decisions use completed Coinbase candles.
+    box.innerHTML = `${rotation ? `<p>${live.size} of ${rotation.total ?? doc.accounts.length} accounts on 24/7 spot rotation.
+      ${rotation.error ? esc(rotation.error) : !rotation.enabled ? "New entries paused." : rotation.at ?
+        `Last scan ${esc(dateTime(rotation.at))} · ${Number(rotation.quotes)} fresh quotes · ${Number(rotation.candidates)} setups after estimated costs.`
+        : "Waiting for the first rotation scan."}</p>` : ""}
+      <p>Original rules checked ${esc(dateTime(doc.updatedAt))} using completed Coinbase candles.
       Paper fills include ${pct(doc.fees.perSide, 2)} fees per side and ${pct(doc.fees.slippage, 2)} slippage.</p>
       <div data-crypto-backtests>${candidateLeaderboard(doc.candidateStudy)}</div>
-      <h4>${doc.intervalMinutes}-minute strategy leaderboard</h4>
+      <h4>Original ${doc.intervalMinutes}-minute strategy results</h4>
       <p>Equal BTC and ETH weighting over shared bars, ranked after costs. The dollar comparison uses one-minute UUP prices when available.${doc.dollar?.lastBar ?
         ` Last UUP bar ${esc(dateTime(doc.dollar.lastBar))}.` : ""}</p>
       ${ranked(doc.leaderboard)}
@@ -108,7 +121,7 @@ async function renderIntraday() {
         <p>A short replay of recent prices. Results are preliminary.</p>${ranked(doc.replayLeaderboard)}</details>
       <details id="crypto-accounts" ${opened.has("crypto-accounts") ? "open" : ""}><summary>Accounts and latest decisions</summary>
         <table><tr><th>Acct</th><th>Coin</th><th>Strategy</th><th>Equity</th><th>Forward return</th><th>Position</th><th>Decision</th>
-        <th>Reason</th><th>Bar close</th></tr>${rows}</table></details>
+        <th>Reason</th><th>Last update</th></tr>${rows}</table></details>
       ${fills ? `<details id="crypto-fills" ${opened.has("crypto-fills") ? "open" : ""}><summary>Recent paper fills</summary><table><tr><th>Time</th><th>Acct</th><th>Coin</th>
         <th>Side</th><th>Quantity</th><th>Price</th><th>Fee</th></tr>${fills}</table></details>` : "<p>No intraday fills yet.</p>"}`;
     const backtests = box.querySelector("[data-crypto-backtests]");
@@ -145,4 +158,4 @@ async function renderCrypto() {
 renderCrypto();
 setInterval(renderCrypto, 5 * 60 * 1000);
 renderIntraday();
-setInterval(renderIntraday, 60_000);
+setInterval(() => { if (!document.hidden) void renderIntraday(); }, 30_000);

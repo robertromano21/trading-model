@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { createDynamicPaper } from "./dynamic-paper.js";
 import { equityWindow, exchangeSymbols, liveQuote } from "./dynamic-paper-market.js";
+import { createPaperModels } from "./paper-models.js";
 
 const epoch = Date.parse("2026-11-30T14:30:00Z");
 const minute = 60_000;
@@ -13,6 +14,53 @@ const session = (date = "2026-11-30", open = epoch) => ({ date, open, close: ope
 const opportunity = (ticker, edge) => ({ ticker, edge, n: 5, method: "Trend", samples: 16, support: 0, sourceModel: null });
 const price = (at, mid = 100) => ({ at, mid, bid: mid - .01, ask: mid + .01, assetType: "EQUITY" });
 const fixture = () => mkdtempSync(join(tmpdir(), "dynamic-paper-"));
+
+test("crypto rotation hands off reconciled cash, retains old fills, and leaves open shorts with their original rules", async () => {
+  const dataDir = fixture();
+  const dir = join(dataDir, "Research", "crypto", "paper");
+  mkdirSync(dir, { recursive: true });
+  const db = new DatabaseSync(join(dir, "crypto_intraday.sqlite3"));
+  db.exec("CREATE TABLE accounts(id INTEGER PRIMARY KEY,state TEXT); CREATE TABLE decisions(account INTEGER,candle INTEGER,payload TEXT)");
+  const stamp = "2026-11-30T21:00:00Z";
+  const flat = { id: 224, symbol: "BTC", strategy: "Original momentum", qty: 0, cash: 10018, equity: 10018,
+    profitCash: 18, totalReturn: .0018, decision: { at: stamp } };
+  const short = { ...flat, id: 259, qty: 1, symbol: "ETH", positionSide: "short" };
+  const mismatched = { ...flat, id: 225 };
+  for (const account of [flat, short, mismatched]) db.prepare("INSERT INTO accounts VALUES(?,?)").run(account.id, JSON.stringify(account));
+  const decision = db.prepare("INSERT INTO decisions VALUES(?,?,?)");
+  decision.run(224, 1, JSON.stringify({ at: "2026-11-30T20:45:00Z", equity: 9999,
+    fill: { at: "2026-11-30T20:45:00Z", qty: 1, fee: 1, price: 100, side: "BUY" } }));
+  decision.run(224, 2, JSON.stringify({ at: stamp, equity: 10018, fill: { at: stamp, qty: 1, fee: 1, price: 120, side: "SELL" } }));
+  writeFileSync(join(dir, "crypto_intraday_status.json"), JSON.stringify({ accounts: [flat, short, mismatched], initialEquity: 10000 }));
+  let clock = Date.parse("2026-12-01T04:00:00Z"), candidates = [];
+  const options = { dataDir, now: () => clock, cryptoEnabled: () => true, loadSession: async () => null,
+    loadMarket: async () => ({ at: clock, candidates, quotes: new Map([
+      ["ETH", { ...price(clock), assetType: "CRYPTO" }], ["SPY", price(clock)]]) }) };
+  const paper = createDynamicPaper(options);
+  await paper.tick();
+  assert.equal(paper.status().accounts, 0);
+  assert.equal(paper.cryptoStatus().total, 3);
+  assert.equal(paper.cryptoModel(224).equity, 10018);
+  assert.equal(paper.cryptoModel(259), null);
+  assert.equal(paper.cryptoModel(225), null);
+  assert.deepEqual(db.prepare("SELECT id FROM rotation_handoffs").all().map(({ id }) => id), [224]);
+  db.close();
+
+  clock += 30_000;
+  candidates = [opportunity("SPY", .05), opportunity("ETH", .03)];
+  const restarted = createDynamicPaper(options);
+  await restarted.tick();
+  const models = createPaperModels(dataDir, { cryptoSummaries: restarted.cryptoSummaries, cryptoModel: restarted.cryptoModel });
+  const model = models.model("intraday", 224);
+  assert.equal(model.rotating, true);
+  assert.match(model.backtestLabel, /prior rules$/);
+  assert.equal(model.accounting.fillCount, 3);
+  assert.deepEqual(model.trades.map(({ ticker }) => ticker), ["ETH", "BTC", "BTC"]);
+  assert.equal(model.positions[0].ticker, "ETH");
+  assert.equal(models.series(model, "trades").rows.length, 3);
+  assert.ok(Math.abs(model.accounting.recordedExecutionCosts - (2 + model.trades[0].fee)) < 1e-9);
+  assert.equal(restarted.cryptoStatus().fills, 1);
+});
 
 test("cohorts fund once per live session, with 100 initially and 50 on the next session", async () => {
   const dataDir = fixture();

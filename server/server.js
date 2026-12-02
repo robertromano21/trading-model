@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { basename, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -241,6 +241,37 @@ function runEngine({ script = "fetch_and_model.py", args = [], options, id }) {
   });
 }
 
+let regimeRefresh;
+const regimePath = join(dataDir, "regime_state.json");
+function publishedRegime() {
+  try { return JSON.parse(readFileSync(regimePath, "utf8")); }
+  catch { return null; }
+}
+
+function refreshRegime() {
+  if (regimeRefresh || job?.status === "running") return;
+  regimeRefresh = Promise.resolve().then(async () => {
+    const through = availablePaperClose(dataDir, Date.now());
+    const current = publishedRegime();
+    if (!through || (current?.model === "hmm" && current.asOf >= through)) return;
+    const started = Date.now();
+    serverLog.info("Refreshing HMM regime from local prices", { through });
+    const snapshot = await runEngine({ script: "refresh_regime.py", args: ["--through", through] });
+    if (snapshot?.asOf !== through || snapshot?.model !== "hmm") throw new Error("HMM did not return the requested completed session.");
+    const latest = publishedRegime();
+    if (latest?.asOf > through || (latest?.asOf === through && latest.model === "hmm")) return;
+    const temporary = `${regimePath}.${randomUUID()}.tmp`;
+    try {
+      writeFileSync(temporary, JSON.stringify(snapshot, null, 2) + "\n", { flag: "wx" });
+      renameSync(temporary, regimePath);
+    } finally {
+      rmSync(temporary, { force: true });
+    }
+    serverLog.info("HMM regime refreshed", { asOf: through, regime: snapshot.regime, durationMs: Date.now() - started });
+  }).catch((error) => serverLog.warn("HMM regime refresh delayed", { error: error.message }))
+    .finally(() => { regimeRefresh = null; });
+}
+
 async function completeJob(options, id, kind) {
   let result;
   const isModel = kind === "strategies";
@@ -264,6 +295,7 @@ async function completeJob(options, id, kind) {
   }
   job = { ...job, status: result.status, finishedAt: new Date().toISOString(), result };
   if (!isModel && result.status !== "failed") strategySearch.wakePaper();
+  if (!isModel) refreshRegime();
   const level = result.status === "failed" ? "error" : result.status === "partial" ? "warn" : "info";
   serverLog.log(level, `${jobLabels[kind]} finished`, {
     jobId: id, status: result.status, bars: result.barsCount ?? result.bars,
@@ -337,14 +369,14 @@ app.get("/api/status", (_request, response) => response.json({
 }));
 
 // Read-only results from the research runner and the Python paper trader (engine/research.py, engine/paper_trader.py).
-function sendResearchFile(response, name, missing) {
+function sendResearchFile(response, name, missing, transform = (value) => value) {
   const path = join(dataDir, "Research", name);
   if (!existsSync(path)) {
     response.status(404).json({ error: missing });
     return;
   }
   try {
-    response.json(JSON.parse(readFileSync(path, "utf8")));
+    response.json(transform(JSON.parse(readFileSync(path, "utf8"))));
   } catch (error) {
     serverLog.error("Research file unreadable", { name, error: error.message });
     response.status(500).json({ error: `${name} could not be read.` });
@@ -396,10 +428,12 @@ app.get("/api/crypto/status", (_request, response) => sendResearchFile(
   response, join("crypto", "paper", "crypto_paper_status.json"),
   "No crypto paper accounts yet. Run engine/crypto_paper.py run --fetch."));
 app.get("/api/crypto/intraday", (_request, response) => sendResearchFile(
-  response, join("crypto", "paper", "crypto_intraday_status.json"), "The crypto intraday runner is waiting for its first check."));
+  response, join("crypto", "paper", "crypto_intraday_status.json"), "The crypto intraday runner is waiting for its first check.",
+  (data) => ({ ...data, rotation: dynamicPaper.cryptoStatus() })));
 const paperModels = createPaperModels(dataDir, { generated: (id) => strategySearch.result(id),
   legacy: (family, id) => legacyPaper.read(family, id),
-  dynamic: (id) => dynamicPaper.model(id), dynamicSummaries: () => dynamicPaper.summaries() });
+  dynamic: (id) => dynamicPaper.model(id), dynamicSummaries: () => dynamicPaper.summaries(),
+  cryptoModel: (id) => dynamicPaper.cryptoModel(id), cryptoSummaries: () => dynamicPaper.cryptoSummaries() });
 const paperPromotion = createPaperPromotion({ dataDir, paperModels });
 app.get("/api/research/evidence/:study", (request, response) => {
   const manifest = researchEvidence(dataDir, request.params.study);
@@ -417,10 +451,10 @@ app.get("/api/paper/forward-risk.csv", (_request, response) => {
 });
 const paperModelSummaries = () => paperModels.catalog().models.map(paperModels.displayModel).map((model) => {
   const { family, id, name, label, status, rank, walkForward, holdout, backtestReturn, backtestCagr, backtestCagrNote, backtestLabel,
-    dailyReturn, dailyDate, intradayReturn, intradayDate, forwardReturn, maxDrawdown, equity, asOf, archived } = model;
+    dailyReturn, dailyDate, intradayReturn, intradayDate, forwardReturn, maxDrawdown, equity, asOf, archived, rotating } = model;
   const holdingsMask = paperHoldingsMask(model.positions, family);
   return { family, id, name, label, status, rank, walkForward, holdout, backtestReturn, backtestCagr, backtestCagrNote, backtestLabel,
-    dailyReturn, dailyDate, intradayReturn, intradayDate, forwardReturn, maxDrawdown, equity, asOf, archived,
+    dailyReturn, dailyDate, intradayReturn, intradayDate, forwardReturn, maxDrawdown, equity, asOf, archived, rotating,
     holdingsMask, holdingTypes: paperHoldingTypes(holdingsMask) };
 });
 app.get("/api/paper/models", (_request, response) => response.json(paperModelSummaries()));
@@ -622,7 +656,8 @@ const dynamicPaper = createDynamicPaper({ dataDir, loadSession: createSessionClo
     }
     return workbench.quotes(tickers);
   }, cryptoQuote: (coin) => aiKit.cryptoChart.marketQuote(coin),
-    published: () => paperModels.catalog().models.filter((model) => model.family !== "dynamic") }),
+    published: () => paperModels.catalog().models.filter((model) => model.family !== "dynamic" && !model.rotating) }),
+  cryptoEnabled: () => autopilot.cryptoPaperEnabled(),
   log: (level, message, meta) => serverLog.log(level, message, { source: "dynamic-paper", ...meta }) });
 app.get("/api/paper/dynamic", (_request, response) => response.json(dynamicPaper.status()));
 app.post("/api/paper/dynamic/settings", (request, response) => {
@@ -964,6 +999,9 @@ server.listen(port, host, () => {
   aiKit.actions?.attach({ baseUrl: `http://${host}:${port}` });
   // PRICES_SKIP_LAUNCH_SYNC=1 starts without the launch price sync (used for a side-by-side test server).
   if (process.env.PRICES_SKIP_LAUNCH_SYNC !== "1") syncPricesOnLaunch();
+  else refreshRegime();
+  const regimeTimer = setInterval(refreshRegime, 5 * 60_000);
+  regimeTimer.unref();
   autopilot.start();
   strategySearch.start();
   dynamicPaper.start();

@@ -71,6 +71,7 @@ export function observedStrategies(directory, models) {
     const result = { family, id, name: row.name, version: version.slice(0, 12), registeredAt,
       observations: marks.length, firstClose: marks[0]?.date ?? null, lastClose: marks.at(-1)?.date ?? null, return: totalReturn };
     if (!model) return { ...result, state: "Account unavailable" };
+    if (model.rotating) return { ...result, state: "Ended at 24/7 rotation handoff" };
     if (strategyVersion(model, family).version !== version) return { ...result, state: "Version changed" };
     const files = model.forwardVersion?.implementationFiles;
     if (!files || Object.entries(row.implementation).some(([file, hash]) => files[file] !== hash)) {

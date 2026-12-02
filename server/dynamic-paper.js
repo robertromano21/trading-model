@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { createCryptoHandoff } from "./crypto-rotation.js";
 import { easternDay, equityWindow, executionCost, sessionDate, signalMethods } from "./dynamic-paper-market.js";
 
 const capital = 10_000;
@@ -131,7 +132,8 @@ function updateAccount(account, mark, snapshot, day, equity, allowEntries, inser
       if (!q || (q.assetType !== "CRYPTO" && snapshot.at >= equity.end - 20 * minute)) continue;
       const { price, fee } = modeledPrice(q, true);
       const size = (free, nav) => {
-        const budget = Math.min(free - nav * config.cashFloor, nav * config.positionCap);
+        const reserve = Math.max(nav * config.cashFloor, config.legacyReserve ?? 0);
+        const budget = Math.min(free - reserve, nav * config.positionCap);
         if (budget < 25) return 0;
         const units = budget / (price * (1 + fee));
         return q.assetType === "CRYPTO" ? Math.floor(units * 1e8) / 1e8 : Math.floor(units);
@@ -171,9 +173,11 @@ function updateAccount(account, mark, snapshot, day, equity, allowEntries, inser
 }
 
 export function createDynamicPaper({ dataDir, loadSession, loadMarket, now = Date.now, log = () => {},
-  intervalMs = cadence, activeLimit = 1000 }) {
+  intervalMs = cadence, activeLimit = 1000, cryptoEnabled = () => false }) {
   const file = join(dataDir, "Research", "dynamic-paper.sqlite3");
+  const handoff = createCryptoHandoff(dataDir);
   let timer, pending, visible = {}, active = false;
+  let cryptoScan = {};
   function read(fn, fallback) {
     if (!existsSync(file)) return fallback;
     const db = new DatabaseSync(file, { readOnly: true });
@@ -199,20 +203,20 @@ export function createDynamicPaper({ dataDir, loadSession, loadMarket, now = Dat
   function status() {
     const summary = read((db) => ({
       enabled: !!db.prepare("SELECT enabled FROM program WHERE id=1").get().enabled,
-      accounts: db.prepare("SELECT count(*) AS n FROM accounts").get().n,
-      activeAccounts: db.prepare("SELECT count(*) AS n FROM accounts WHERE retired_at IS NULL").get().n,
+      accounts: db.prepare("SELECT count(*) AS n FROM accounts WHERE id>0").get().n,
+      activeAccounts: db.prepare("SELECT count(*) AS n FROM accounts WHERE id>0 AND retired_at IS NULL").get().n,
       lastCohort: db.prepare("SELECT * FROM cohorts ORDER BY session DESC LIMIT 1").get() ?? null,
     }), { enabled: false, accounts: 0, activeAccounts: 0, lastCohort: null });
     return { ...summary, activeLimit, ...visible };
   }
   function startCohort(db, session, stamp) {
-    const { n } = db.prepare("SELECT coalesce(max(id),0) AS n FROM accounts").get();
+    const { n } = db.prepare("SELECT coalesce(max(id),0) AS n FROM accounts WHERE id>0").get();
     if (db.prepare("SELECT 1 FROM cohorts WHERE session=?").get(session.date)) return 0;
     const target = n ? 50 : 100;
-    const { active } = db.prepare("SELECT count(*) AS active FROM accounts WHERE retired_at IS NULL").get();
+    const { active } = db.prepare("SELECT count(*) AS active FROM accounts WHERE id>0 AND retired_at IS NULL").get();
     const roomNeeded = Math.max(0, active + target - activeLimit);
     const retired = roomNeeded ? db.prepare(`UPDATE accounts SET retired_at=?,status='Retired in cash' WHERE id IN
-      (SELECT id FROM accounts WHERE retired_at IS NULL AND positions='{}' ORDER BY session,id LIMIT ?)`).run(stamp, roomNeeded).changes : 0;
+      (SELECT id FROM accounts WHERE id>0 AND retired_at IS NULL AND positions='{}' ORDER BY session,id LIMIT ?)`).run(stamp, roomNeeded).changes : 0;
     const count = Math.min(target, activeLimit - active + retired);
     if (count <= 0) return 0;
     db.prepare("INSERT INTO cohorts VALUES(?,?,?)").run(session.date, stamp, count);
@@ -225,23 +229,37 @@ export function createDynamicPaper({ dataDir, loadSession, loadMarket, now = Dat
     const clock = now();
     const today = easternDay(clock);
     const yesterday = sessionDate(today.start - 1);
-    if (!enabled() && !read((db) => Boolean(db.prepare(`SELECT 1 FROM accounts WHERE retired_at IS NULL AND positions!='{}'
+    const generalEntries = enabled();
+    const cryptoEntries = cryptoEnabled() && handoff.available();
+    if (!generalEntries && !cryptoEntries && !read((db) => Boolean(db.prepare(`SELECT 1 FROM accounts WHERE retired_at IS NULL AND positions!='{}'
       UNION ALL SELECT 1 FROM daily WHERE session>=? AND final=0 LIMIT 1`).get(yesterday)), false)) return;
     let session, calendarIssue;
     try { session = await loadSession(clock); }
     catch { calendarIssue = "Equity calendar unavailable"; }
-    if (!equityWindow(session, clock) && !read((db) => Boolean(db.prepare("SELECT 1 FROM accounts WHERE retired_at IS NULL LIMIT 1").get()), false)) {
+    if (!cryptoEntries && !equityWindow(session, clock) && !read((db) => Boolean(db.prepare("SELECT 1 FROM accounts WHERE retired_at IS NULL LIMIT 1").get()), false)) {
       visible = { state: "Waiting for the first U.S. trading session", quoteStatus: calendarIssue };
       return;
     }
-    const snapshot = await loadMarket(session);
+    const equityExposure = generalEntries || read((db) => Boolean(db.prepare(
+      "SELECT 1 FROM accounts WHERE id>0 AND retired_at IS NULL AND positions!='{}' LIMIT 1").get()), false);
+    const snapshot = await loadMarket(equityExposure ? session : null);
     const day = easternDay(snapshot.at);
     const equity = equityWindow(session, snapshot.at);
     const stamp = new Date(snapshot.at).toISOString();
+    const claimed = cryptoEntries ? handoff.claim(stamp) : null;
+    const spotQuotes = new Map([...snapshot.quotes].filter(([, quote]) => quote.assetType === "CRYPTO"));
+    const spot = { ...snapshot, quotes: spotQuotes, candidates: snapshot.candidates.filter(({ ticker }) => spotQuotes.has(ticker)) };
     const result = write((db) => {
       const entries = !!db.prepare("SELECT enabled FROM program WHERE id=1").get().enabled;
       if (!db.prepare("INSERT OR IGNORE INTO snapshots VALUES(?,?)").run(day.date, Math.floor(snapshot.at / cadence)).changes) return null;
       const added = entries && equity && session.date === day.date ? startCohort(db, session, stamp) : 0;
+      if (claimed?.accounts.length) {
+        const transfer = db.prepare("INSERT OR IGNORE INTO accounts(id,session,config,cash,equity,peak) VALUES(?,?,?,?,?,?)");
+        for (const { id, at, cash, reserve } of claimed.accounts) {
+          const config = { ...configuration(id + 1_000_000), handoffAt: at, legacyReserve: reserve };
+          transfer.run(-id, sessionDate(Date.parse(at)), JSON.stringify(config), cash, cash, Math.max(capital, cash));
+        }
+      }
       const fill = db.prepare(`INSERT INTO fills(account,session,at,ticker,asset_type,shares,fill_price,execution_cost,reason,
         method,estimated_edge,samples,source_model) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`);
       const mark = db.prepare("SELECT * FROM daily WHERE account=? AND session=?");
@@ -251,7 +269,7 @@ export function createDynamicPaper({ dataDir, loadSession, loadMarket, now = Dat
       const close = db.prepare(`INSERT INTO daily VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(account,session)
         DO UPDATE SET equity=CASE WHEN daily.final=0 THEN excluded.equity ELSE daily.equity END,
           at=CASE WHEN daily.final=0 THEN excluded.at ELSE daily.at END,fill_count=excluded.fill_count,halted=excluded.halted`);
-      let trades = 0;
+      let trades = 0, cryptoFills = 0;
       for (const account of db.prepare("SELECT * FROM accounts WHERE retired_at IS NULL ORDER BY id").all()) {
         const prior = mark.get(account.id, day.date);
         if (!prior) {
@@ -262,14 +280,19 @@ export function createDynamicPaper({ dataDir, loadSession, loadMarket, now = Dat
                 p.markAt >= day.start - 2 * minute && p.markAt < day.start)) finalize.run(account.id, priorDay);
           }
         }
-        if (!entries && !prior && account.positions === "{}") continue;
-        const row = updateAccount(account, prior, snapshot, day, equity, entries, (...args) => { fill.run(...args); trades++; });
+        const rotating = account.id < 0;
+        const allowEntries = rotating ? cryptoEntries : entries;
+        if (!allowEntries && !prior && account.positions === "{}") continue;
+        const row = updateAccount(account, prior, rotating ? spot : snapshot, day, rotating ? null : equity,
+          allowEntries, (...args) => { fill.run(...args); if (rotating) cryptoFills++; else trades++; });
         update.run(row.cash, row.equity, row.peak, row.drawdown, JSON.stringify(row.held), row.stamp, row.status, account.id);
         close.run(account.id, day.date, row.base, row.equity, row.stamp, 0, row.fills, Number(row.halted));
       }
-      return { added, trades };
+      return { added, trades, cryptoFills };
     });
     if (result?.added) log("info", "Dynamic paper cohort funded", { session: session.date, accounts: result.added });
+    if (cryptoEntries) cryptoScan = { at: stamp, total: claimed.total, quotes: spotQuotes.size,
+      candidates: spot.candidates.length, fills: result?.cryptoFills ?? cryptoScan.fills };
     visible = { state: snapshot.quotes.size ? "Scanning live opportunities" : "Waiting for fresh quotes",
       market: equity ? `Equities ${equity.kind} and spot crypto` : "Spot crypto only",
       at: stamp, session: day.date, quotes: snapshot.quotes.size, candidates: snapshot.candidates.length,
@@ -300,7 +323,9 @@ export function createDynamicPaper({ dataDir, loadSession, loadMarket, now = Dat
   function summary(row, closed, live) {
     const positions = Object.entries(JSON.parse(row.positions)).map(([ticker, p]) => ({ ticker, shares: p.shares,
       last: p.last, marketValue: p.last * p.shares, average: p.average, assetType: p.assetType, method: p.method }));
-    return { family: "dynamic", id: row.id, name: `Dynamic day trader #${row.id}`, label: `Dynamic paper · ${row.session}`,
+    const rotating = row.id < 0;
+    return { family: rotating ? "intraday" : "dynamic", id: Math.abs(row.id),
+      name: `Dynamic day trader #${Math.abs(row.id)}`, label: `Dynamic paper · ${row.session}`,
       status: row.status, archived: !!row.retired_at, equity: row.equity, asOf: row.updated_at ?? row.session, cash: row.cash, positions,
       dailyReturn: closed?.base > 0 ? closed.equity / closed.base - 1 : null, dailyDate: closed?.session,
       intradayReturn: live?.base > 0 && row.status !== "Waiting for fresh position marks" ? row.equity / live.base - 1 : null,
@@ -308,19 +333,20 @@ export function createDynamicPaper({ dataDir, loadSession, loadMarket, now = Dat
       forwardReturn: row.equity / capital - 1, maxDrawdown: row.drawdown };
   }
 
-  function summaries() {
+  function summaries(rotating = false) {
     return read((db) => db.prepare(`SELECT a.*,d.session AS closed_date,d.equity AS close_equity,d.base AS close_base,
       l.session AS live_date,l.base AS live_base FROM accounts a
       LEFT JOIN daily l ON l.account=a.id AND l.session=?
-      LEFT JOIN daily d ON d.account=a.id AND d.session=(SELECT session FROM daily WHERE account=a.id AND final=1 ORDER BY session DESC LIMIT 1)`)
+      LEFT JOIN daily d ON d.account=a.id AND d.session=(SELECT session FROM daily WHERE account=a.id AND final=1 ORDER BY session DESC LIMIT 1)
+      WHERE a.id${rotating ? "<" : ">"}0`)
       .all(sessionDate(now())).map((row) => summary(row, { session: row.closed_date, base: row.close_base, equity: row.close_equity },
         { session: row.live_date, base: row.live_base })), []);
   }
 
-  function model(id) {
+  function model(id, rotating = false) {
     if (!/^\d+$/.test(String(id)) || !Number.isSafeInteger(Number(id))) return null;
     return read((db) => {
-      const row = db.prepare("SELECT * FROM accounts WHERE id=?").get(Number(id));
+      const row = db.prepare("SELECT * FROM accounts WHERE id=?").get(Number(id) * (rotating ? -1 : 1));
       if (!row) return null;
       const history = db.prepare("SELECT session,base,equity,final,at FROM daily WHERE account=? ORDER BY session").all(row.id);
       const trades = db.prepare(`SELECT ticker,shares,fill_price,execution_cost,at AS fill_date,reason,method,estimated_edge,samples,
@@ -340,7 +366,14 @@ export function createDynamicPaper({ dataDir, loadSession, loadMarket, now = Dat
     }, null);
   }
 
-  return { status, configure, summaries, model, tick,
+  function cryptoStatus() {
+    const accounts = summaries(true);
+    const recentFills = read((db) => db.prepare(`SELECT -account AS account, ticker AS symbol, abs(shares) AS qty,
+      CASE WHEN shares>0 THEN 'BUY' ELSE 'SELL' END AS side, fill_price AS price, execution_cost AS fee,
+      at,reason FROM fills WHERE account<0 ORDER BY id DESC LIMIT 20`).all(), []);
+    return { ...cryptoScan, enabled: cryptoEnabled(), error: visible.error, accounts, recentFills };
+  }
+  return { status, configure, summaries, model, cryptoStatus, cryptoSummaries: () => summaries(true), cryptoModel: (id) => model(id, true), tick,
     start() { if (!active) { active = true; void tick(); schedule(); } },
     async stop() { active = false; clearTimeout(timer); await pending; } };
 }
