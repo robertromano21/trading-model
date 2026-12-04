@@ -133,7 +133,7 @@ async function loadHealth(refresh = false) {
         <dt>Excluded tickers</dt><dd>${esc(a.excludedCount)} with unresolved anomalies (open/persists)</dd>
         <dt>Masked days</dt><dd>${(a.masked ?? []).map((m) => `${esc(m.ticker)} ${esc(m.date)}`).join(", ") || "none"}</dd>
         <dt>Dividends</dt><dd>${d.available ? `${esc(d.first_date)} → ${esc(d.last_date)}, ${esc(d.events)} events (latest ex-date ${esc(d.latestExDate)})` : "not synced"}</dd>
-        <dt>Schwab intraday cache</dt><dd>${i.available ? (i.byFrequency ?? []).map((x) => `${x.frequency}-min: ${x.bars.toLocaleString()} bars, ${x.symbols} symbols, ${x.sessions} sessions ${x.first} → ${x.last}`).join("<br>") + `<br>last fetch ${esc(i.lastFetch)}, ${esc(i.quoteRows)} cached quotes` : "empty"}</dd>
+        <dt>Schwab intraday cache</dt><dd>${i.available ? (i.byFrequency ?? []).map((x) => `${x.frequency}-min: ${x.bars.toLocaleString()} bars, ${x.symbols} symbols, ${x.sessions} sessions ${x.first} → ${x.last}`).join("<br>") + `<br>last fetch ${esc(i.lastFetch)}, ${esc(i.quoteRows)} cached quotes${i.path ? `<br>${esc(i.path)}` : ""}` : "empty"}</dd>
         <dt>Output files</dt><dd>${Object.entries(h.outputs ?? {}).map(([k, v]) => `${esc(k)}: ${esc(v ?? "missing")}`).join("<br>")}</dd>
       </dl>
       <h3>Anomalies by kind/status</h3><table id="anom"></table>

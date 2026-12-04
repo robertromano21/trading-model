@@ -21,9 +21,10 @@ import numpy as np
 import pandas as pd
 
 from fetch_and_model import DATABASE, DATA_DIR
+from local_env import intraday_db_path
 import indicators
 
-INTRADAY_DB = DATA_DIR / "intraday.sqlite3"
+INTRADAY_DB = intraday_db_path(DATA_DIR)
 PAPER_DB = DATA_DIR / "paper_trading.sqlite3"
 MARKET = "SPY"
 EXCLUDING_KINDS = ("jump_reversal", "unadjusted_split", "split_basis_mismatch")
@@ -168,7 +169,7 @@ def _build(ticker, tf, sessions, start, prices):
         sessions = sessions or (5 if frequency == 1 else 20)
         cache = _ro(INTRADAY_DB)
         if cache is None or not _has_table(cache, "intraday_bars"):
-            payload["warnings"].append("No Schwab intraday cache yet (Massive/intraday.sqlite3). Run schwab_data.py fetch.")
+            payload["warnings"].append(f"No Schwab intraday cache yet at {INTRADAY_DB}. Run schwab_data.py fetch.")
             return payload
         # load extra history for indicator warm-up (200-bar averages), then trim to the requested sessions
         frame = intraday_frame(cache, ticker, frequency, sessions + 3)

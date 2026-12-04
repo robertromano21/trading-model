@@ -42,7 +42,7 @@ const localEnv = join(root, ".env.local");
 if (existsSync(localEnv)) process.loadEnvFile(localEnv);
 const serverVersion = createHash("sha256").update(readFileSync(fileURLToPath(import.meta.url))).digest("hex");
 const publicDir = join(root, "public");
-const logsDir = join(root, "logs");
+const logsDir = resolve(process.env.TRADING_LOG_DIR || join(root, "logs"));
 const dataDir = resolve(process.env.PRICES_DATA_DIR || join(root, "Massive"));
 const workbook = resolve(process.env.ADX_WORKBOOK_PATH || join(root, "ADX worksheet 2.0.xlsm"));
 const python = process.env.PRICES_PYTHON || (process.platform === "win32" ? "python" : "python3");

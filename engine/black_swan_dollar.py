@@ -31,6 +31,8 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 
+from local_env import intraday_db_path
+
 ET = ZoneInfo("America/New_York")
 
 # Pre-declared. Do not tune these on the holdout (or at all in this module).
@@ -577,15 +579,15 @@ def _split_events(events):
 # Intraday lead-lag
 # ---------------------------------------------------------------------------
 def _intraday_db():
-    path = _data_dir() / "intraday.sqlite3"
+    path = intraday_db_path(_data_dir())
     return path if path.is_file() else None
 
 
 def describe_intraday():
     db = _intraday_db()
     if not db:
-        return {"available": False, "reason": "No Massive/intraday.sqlite3 on disk."}
-    with sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True) as con:
+        return {"available": False, "reason": f"No intraday cache at {intraday_db_path(_data_dir())}."}
+    with sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True) as con:
         rows = con.execute(
             "SELECT symbol, min(session_date), max(session_date), count(*), min(frequency), max(frequency) "
             "FROM intraday_bars GROUP BY symbol"
@@ -626,7 +628,7 @@ def intraday_after_events(events, tickers=INTRADAY_TICKERS):
                 "tests": [], "summaries": []}
 
     wanted = [t for t in tickers if t in (info.get("symbols") or [])]
-    with sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True) as con:
+    with sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True) as con:
         q_marks = ",".join("?" * len(wanted))
         dates = sorted({str(pd.Timestamp(e["date"]).date()) for e in usable})
         # pull a few extra sessions after each event for t+1

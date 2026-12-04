@@ -1,6 +1,12 @@
 # Local data tables (all under `Massive/`, gitignored, never committed)
 
 ## `Massive/intraday.sqlite3` — Schwab market data cache (written by `engine/schwab_data.py`)
+
+On Windows, `./start-local-intraday.ps1` copies this cache to `%LOCALAPPDATA%\TradingModel\intraday.sqlite3`,
+sets `PRICES_INTRADAY_DB` for the Windows user, and starts the dashboard. It also directs runtime logs to
+`%LOCALAPPDATA%\TradingModel\logs` through `TRADING_LOG_DIR` so OneDrive cannot interrupt writes to active logs.
+Data Health shows the active cache path. Other PCs that write to the OneDrive cache need their own local copy before
+you archive the synced original. Stop the dashboard and intraday jobs before running the migration.
 Read-only market data from Schwab's `/marketdata/v1` API (no account or order endpoints are ever called).
 Other components (e.g. the AI analyst layer) may read these tables; open SQLite read-only
 (`file:...intraday.sqlite3?mode=ro`, WAL mode) and do not write to them.

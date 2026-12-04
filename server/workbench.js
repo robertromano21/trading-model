@@ -7,7 +7,7 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { createSchwabBudget, SCHWAB_PER_MINUTE } from "./schwab-budget.js";
 
 const SCHWAB = "https://api.schwabapi.com";
@@ -85,6 +85,8 @@ export function createWorkbench({ root, dataDir, python = "python", log = () => 
   const researchDir = join(dataDir, "Research");
   const jobsDir = join(researchDir, "jobs");
   const tokenPath = env.SCHWAB_TOKEN_PATH || join(root, "schwab_token.json");
+  const intradayOverride = env.PRICES_INTRADAY_DB?.trim();
+  const intradayDbPath = intradayOverride ? resolve(root, intradayOverride) : join(dataDir, "intraday.sqlite3");
   const quoteCache = new Map();          // symbol -> { at, quote }
   const persisted = new Map();           // symbol -> last persisted ms
   const barRefresh = new Map();          // symbol|freq -> ms
@@ -218,7 +220,7 @@ export function createWorkbench({ root, dataDir, python = "python", log = () => 
   async function persistQuotes(list) {
     const due = list.filter((q) => q.last != null && (persisted.get(q.symbol) ?? 0) < now() - QUOTE_PERSIST_MS);
     if (!due.length) return;
-    const connection = await db(join(dataDir, "intraday.sqlite3"), false);
+    const connection = await db(intradayDbPath, false);
     if (!connection) return;
     try {
       connection.exec("PRAGMA busy_timeout = 3000");
@@ -310,7 +312,7 @@ export function createWorkbench({ root, dataDir, python = "python", log = () => 
         }
       }
     }
-    const dbPath = join(dataDir, intraday ? "intraday.sqlite3" : "prices.sqlite3");
+    const dbPath = intraday ? intradayDbPath : join(dataDir, "prices.sqlite3");
     const stamp = `${stampOf(dbPath)}|${stampOf(join(dataDir, "paper_trading.sqlite3"))}|${stampOf(join(dataDir, "Research", "ondemand", "updated.stamp"))}`;   // on-demand Schwab history (chart picker)
     const key = `${ticker}|${tf}|${sessions ?? ""}`;
     const hit = chartCache.get(key);

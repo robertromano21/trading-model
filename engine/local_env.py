@@ -9,6 +9,11 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
+def intraday_db_path(data_dir):
+    configured = os.environ.get("PRICES_INTRADAY_DB", "").strip()
+    return PROJECT_ROOT / configured if configured else data_dir / "intraday.sqlite3"
+
+
 def load_local_env(path=None):
     """Copy KEY=VALUE pairs from .env.local into os.environ without overriding existing values."""
     env_file = Path(path) if path else PROJECT_ROOT / ".env.local"

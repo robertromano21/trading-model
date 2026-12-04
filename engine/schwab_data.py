@@ -30,12 +30,12 @@ from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
 
 from fetch_and_model import DATA_DIR, write_atomically
-from local_env import PROJECT_ROOT, load_local_env
+from local_env import PROJECT_ROOT, intraday_db_path, load_local_env
 
 API = "https://api.schwabapi.com"
 ALLOWED_PREFIXES = ("/marketdata/v1/", "/v1/oauth/token")
 FORBIDDEN_PREFIXES = ("/trader/",)
-CACHE_DB = DATA_DIR / "intraday.sqlite3"
+CACHE_DB = intraday_db_path(DATA_DIR)
 REQUEST_BUDGET_DB = DATA_DIR / "schwab_request_budget.sqlite3"
 SCHWAB_PER_MINUTE = 90
 DEFAULT_SYMBOLS = ("SPY", "QQQ", "IWM", "DIA", "AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOGL", "TSLA", "AMD",

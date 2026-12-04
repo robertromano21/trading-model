@@ -13,8 +13,9 @@ from datetime import date, datetime
 from pathlib import Path
 
 from fetch_and_model import DATABASE, DATA_DIR, HISTORY_JSON, check_session_date, read_results
+from local_env import intraday_db_path
 
-INTRADAY_DB = DATA_DIR / "intraday.sqlite3"
+INTRADAY_DB = intraday_db_path(DATA_DIR)
 RESEARCH = DATA_DIR / "Research"
 EXCLUDING_KINDS = ("jump_reversal", "unadjusted_split", "split_basis_mismatch")
 
@@ -126,7 +127,7 @@ def intraday_report():
         fetch = cache.execute("SELECT MAX(fetched_at) FROM intraday_fetches").fetchone()[0] if _has(cache, "intraday_fetches") else None
         quotes = cache.execute("SELECT COUNT(*), MAX(fetched_at) FROM intraday_quotes").fetchone() if _has(cache, "intraday_quotes") else (0, None)
     return {"available": True, "byFrequency": freq, "lastFetch": fetch, "quoteRows": quotes[0], "lastQuote": quotes[1],
-            "path": "Massive/intraday.sqlite3"}
+            "path": str(INTRADAY_DB.resolve())}
 
 
 def schwab_report():
