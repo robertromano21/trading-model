@@ -26,6 +26,7 @@ import { researchEvidence } from "./research-evidence.js";
 import { attachMacroRoutes } from "./macro-routes.js";
 import { createMacroCalendar } from "./macro-calendar.js";
 import { attachBlackSwanRoutes } from "./black-swan-routes.js";
+import { mountMarketNews } from "./market-news.js";
 import { createNowcastRoutes } from "./nowcast-routes.js";
 import { createMassiveKeyRoutes } from "./massive-key-routes.js";
 import { installDashboardLifecycle, CRITICAL_JOB_NAMES } from "./dashboard-lifecycle.js";
@@ -417,6 +418,8 @@ app.get("/api/paper2/drift", (_request, response) => sendResearchFile(
   response, "drift_status.json", "No drift report yet. It is written after the daily paper run."));
 attachMacroRoutes(app, { dataDir });
 attachBlackSwanRoutes(app, { dataDir });
+const marketNews = mountMarketNews(app, { root, dataDir, python,
+  log: (level, message, metadata) => serverLog.log(level, message, metadata) });
 const macroCalendar = createMacroCalendar({
   root, dataDir, python,
   log: (level, message, meta) => serverLog.log(level, message, { source: "macro-calendar", ...meta }),
@@ -947,6 +950,7 @@ installDashboardLifecycle(app, {
     error: (message, meta) => serverLog.error(message, meta),
   },
   beforeClose: async () => {
+    marketNews.stop();
     try { autopilot.stop(); } catch (error) { serverLog.warn("Autopilot did not stop cleanly", { error: error.message }); }
     try { await strategySearch.stop(); } catch (error) { serverLog.warn("Generated strategy search did not stop cleanly", { error: error.message }); }
     try { await dynamicPaper.stop(); } catch (error) { serverLog.warn("Dynamic paper trader did not stop cleanly", { error: error.message }); }
@@ -1003,6 +1007,7 @@ server.listen(port, host, () => {
   const regimeTimer = setInterval(refreshRegime, 5 * 60_000);
   regimeTimer.unref();
   autopilot.start();
+  marketNews.start();
   strategySearch.start();
   dynamicPaper.start();
   legacyPaper.start();

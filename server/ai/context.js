@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { cryptoBlock, isCryptoQuestion } from "./crypto.js";
 import { macroCalculus } from "./calculus.js";
+import { isMarketNewsQuestion, marketNewsContext } from "../market-news.js";
 const massiveDir = (dataDir) => dataDir || process.env.PRICES_DATA_DIR || fileURLToPath(new URL("../../Massive", import.meta.url));
 const readJsonSafe = (path) => { try { return JSON.parse(readFileSync(path, "utf8")); } catch { return null; } };
 const pct = (x, d = 1) => (x == null ? "n/a" : (x * 100).toFixed(d) + "%");
@@ -243,6 +244,8 @@ export function allocationBlock(dataDir) {
     + (rec.livePaperUnchanged ? " Live paper account is unchanged." : "");
 }
 
+export const CYBER_NEWS = /\b(?:post[\s-]+quantum|quantum[\s-]+resistant|cryptograph\w*|encryption|cybersecurity|cyber[\s-]*attack\w*|national security agency)\b/i;
+
 export function blackSwanContextBlock(dataDir) {
   const dir = join(massiveDir(dataDir), "Research", "black_swan");
   const state = readJsonSafe(join(dir, "state.json"));
@@ -301,7 +304,7 @@ export function nowcastBlock(dataDir, maxChars = 900) {
 const RESEARCH_TOPICS = [
   { id: "calculus", re: CALCULUS_QUESTION, load: macroCalculusBlock },
   { id: "regime_allocation", re: /\b(over-?extension|overextended|allocation|hedge|state[- ]dependent|stretch|vol(?:atility)?[- ]target)\b/i, load: allocationBlock },
-  { id: "black_swan", re: /\b(black[- ]swan|geopolit|shock|war|sanction|invasion|crisis)\b/i, load: blackSwanContextBlock },
+  { id: "black_swan", re: /\b(black[- ]swan|geopolit\w*|shock|war|sanction|invasion|crisis)\b/i, load: blackSwanContextBlock },
   { id: "macro_nowcast", re: /\b(nowcast|economy|economic|recession|gdp|cpi|inflation|pce|payrolls?|jobs report|unemployment|macro)\b/i, load: nowcastBlock },
   { id: "dxy_forecast", re: /\b(dollar|dxy|currency|fx|\busd\b)\b/i, load: dxyOutlookBlock },
   { id: "dollar_growth", re: /\b(dollar|dxy|usd|imports?|exports?|commodit\w*|gold|oil|trade balance)\b/i, load: dollarStudyBlock },
@@ -312,12 +315,13 @@ const RESEARCH_TOPICS = [
 /** Local study summaries for a general question. Used by the no-key fallback and by RESEARCH with no ticker. */
 export function researchFallbackText(question, { dataDir, budgetChars = 3500 } = {}) {
   const q = String(question || "");
-  const loaded = RESEARCH_TOPICS.map((topic) => ({ ...topic, text: topic.load(dataDir) })).filter((t) => t.text);
-  const matched = loaded.filter((t) => t.re.test(q));
+  const loaded = RESEARCH_TOPICS.map((topic) => ({ ...topic, text: topic.load(dataDir, q) })).filter((t) => t.text);
+  const matched = loaded.filter((t) => t.re.test(q) || (t.id === "black_swan" && CYBER_NEWS.test(q)));
   const chosen = matched.length ? matched : loaded;
-  if (!chosen.length) return "";
+  const news = isMarketNewsQuestion(q) ? marketNewsContext(massiveDir(dataDir), q, { budget: Math.min(2500, budgetChars - 120) }) : null;
+  if (!chosen.length && !news) return "";
   const header = matched.length ? "Local research summaries that match the question:" : "Local research summaries on file (no close keyword match):";
-  return fitBlocks([header, ...chosen.map((t) => t.text)], budgetChars);
+  return fitBlocks([chosen.length ? header : null, news, ...chosen.map((t) => t.text)].filter(Boolean), budgetChars);
 }
 
 /** research: output of advisor.research(); returns the context string within the character budget. */
@@ -327,6 +331,7 @@ export function buildContext(researchList, { budgetChars = Number(process.env.TR
   const reserved = Math.min(8000, Math.max(1200, Math.floor(budgetChars * 0.35)));
   const globals = fitBlocks([
     CALCULUS_QUESTION.test(question) ? macroCalculusBlock(dataDir) : null,
+    isMarketNewsQuestion(question) ? marketNewsContext(dataDir || root, question, { budget: Math.min(3000, reserved - 100) }) : null,
     isCryptoQuestion(question) ? cryptoBlock(dataDir) : null,   // crypto questions: market + paper accounts first
     dollarStudyBlock(dataDir),
     regimeBlock(regime),

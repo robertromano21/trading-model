@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="/macro-nowcast.css">
   <script src="/nav.js"></script>
   <script type="module" src="/macro-nowcast.js"></script>
+  <script type="module" src="/market-news.js"></script>
   <script type="module" src="/research-evidence.js"></script>
   <script type="module" src="/dollar-study.js"></script>
   <script type="module" src="/calculus-panel.js"></script>
@@ -22,6 +23,26 @@
       <p class="muted">GDPNow-style estimates of the next CPI, core CPI, core PCE, unemployment, payrolls and GDP prints, rebuilt from point-in-time FRED/ALFRED data (claims, gasoline, oil, breakevens, the dollar, NFCI, WEI, the yield curve…). Outside forecasts (Cleveland Fed, GDPNow, SPF, a consensus slot) are shown beside ours for comparison only and are never model inputs. Research only; the paper accounts are unchanged.</p>
       <details data-research-evidence="nowcast"><summary>Forecast evidence</summary></details>
       <div id="nowcast-panel"></div></section>
+    <section id="market-news" class="box">
+      <h2>Macro and market news</h2>
+      <form>
+        <label for="market-news-query">Search headlines</label>
+        <input id="market-news-query" type="search" maxlength="200" placeholder="Jobs, yields, encryption">
+        <label for="market-news-category">Coverage</label>
+        <select id="market-news-category">
+          <option value="">All sources</option>
+          <option value="macro">Macroeconomics</option>
+          <option value="markets">Markets</option>
+          <option value="policy">Policy and regulation</option>
+          <option value="technology">Technology</option>
+          <option value="official">Official releases</option>
+        </select>
+        <button type="submit">Search</button>
+      </form>
+      <p class="muted" data-news-status role="status">Loading headlines?</p>
+      <ul data-news-results></ul>
+      <details><summary>Feed status</summary><ul data-news-sources></ul></details>
+    </section>
     <section id="dollar" class="box"><h2>Dollar growth, markets, and trade</h2>
       <details data-research-evidence="dollar"><summary>Dollar forecast strategy evidence</summary></details>
       <div id="dollar-study">Loading…</div></section>

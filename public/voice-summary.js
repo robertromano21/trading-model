@@ -76,7 +76,12 @@
   function narrateReply(v, mode = "verbose") {
     if (!v || v.kind === "help" || v.kind === "job") return "";
     if (mode === "light" || (!v.explanation && v.kind === "decision")) return summarizeReply(v);
-    return speakable(plain(v.explanation || v.answer || v.text || ""));
+    return String(v.explanation || v.answer || v.text || "")
+      .replace(/\`\`\`[\s\S]*?\`\`\`/g, "\n\n")
+      .split(/\r?\n(?:[^\S\n]*\r?\n)+/)
+      .map((paragraph) => speakable(plain(paragraph)))
+      .filter(Boolean)
+      .join("\n\n");
   }
 
   return { narrateReply, summarizeReply, plain, sentences, speakable, clip, MAX };

@@ -63,13 +63,17 @@
   }
   registerProcessor('tm-sid-queue',SidQueueProcessor);
   }
-  // The processor class is serialized, not evaluated on the page's main thread.
+  if(typeof AudioWorkletProcessor==='function'&&typeof registerProcessor==='function'){
+    processorModule();
+    return;
+  }
+  // Self-contained players can still install the processor from their embedded source.
   const workletSource='('+processorModule.toString()+')();';
-  async function install(context){
+  async function install(context,workletUrl){
     if(!context.audioWorklet)throw Error('Live SID needs AudioWorklet. Open this page on localhost or HTTPS in a modern browser.');
     if(!installed.has(context)){
       // data: modules also load when the self-contained workshop has an opaque file: origin.
-      const promise=context.audioWorklet.addModule('data:text/javascript;charset=utf-8,'+encodeURIComponent(workletSource));installed.set(context,promise);
+      const promise=context.audioWorklet.addModule(workletUrl||'data:text/javascript;charset=utf-8,'+encodeURIComponent(workletSource));installed.set(context,promise);
       promise.catch(()=>installed.delete(context));
     }
     await installed.get(context);
@@ -85,19 +89,23 @@
     cancelScheduledValues(time){this.events=this.events.filter(e=>e.time<time);this.player.node.port.postMessage({action:'rate',cancel:Math.round(time*this.player.context.sampleRate)});return this;}
   }
   class Player {
-    static async open(bytes,{context,destination,source,seconds,subtune=1,loop=true,time=0,clock,model='auto',onError=()=>{}}={}){
-      await install(context);
-      const player=new Player(context,destination||context.destination,source,onError);
+    static async open(bytes,{context,destination,source,workerUrl,workletUrl,seconds,subtune=1,loop=true,time=0,clock,model='auto',onError=()=>{}}={}){
+      await install(context,workletUrl);
+      const player=new Player(context,destination||context.destination,source,onError,workerUrl);
       try{await player.request({action:'open',bytes,seconds,subtune,loop,time,clock,model,sampleRate:context.sampleRate});return player;}
       catch(error){player.dispose();throw error;}
     }
-    constructor(context,destination,source,onError){
+    constructor(context,destination,source,onError,workerUrl){
       this.context=context;this.paused=true;this.disposed=false;this.duration=0;this.base=0;this.played=0;this.epoch=0;this.pending=0;this.volume=1;this.info=null;
       this.underruns=0;this.missing=0;this.lastUpdate=0;
       this.gain=context.createGain();this.gain.connect(destination);
       this.node=new AudioWorkletNode(context,'tm-sid-queue',{numberOfInputs:0,numberOfOutputs:1,outputChannelCount:[1]});this.node.connect(this.gain);
       this.playbackRate=new RateParam(this);
-      const url=URL.createObjectURL(new Blob([source],{type:'text/javascript'}));this.worker=new Worker(url);URL.revokeObjectURL(url);
+      if(workerUrl)this.worker=new Worker(workerUrl);
+      else {
+        const url=URL.createObjectURL(new Blob([source],{type:'text/javascript'}));
+        try{this.worker=new Worker(url);}finally{URL.revokeObjectURL(url);}
+      }
       this.onError=onError;
       // Buffer demand bypasses the main/UI thread, which can be busy constructing a room.
       const channel=new MessageChannel();this.node.port.postMessage({action:'connect',port:channel.port1},[channel.port1]);this.worker.postMessage({action:'connect',port:channel.port2},[channel.port2]);

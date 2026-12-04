@@ -5,6 +5,7 @@ import { INTENT_SYSTEM } from "./prompts.js";
 import { INTENT as INTENTS } from "./enums.js";
 import { complete } from "./transport.js";
 import { isCryptoQuestion, stripCoinTickers } from "./crypto.js";
+import { CYBER_NEWS } from "./context.js";
 
 export const NAMES = Object.freeze({
   NVIDIA: "NVDA", APPLE: "AAPL", MICROSOFT: "MSFT", AMAZON: "AMZN", GOOGLE: "GOOGL", ALPHABET: "GOOGL", META: "META",
@@ -42,6 +43,13 @@ export function conversationContext(history) {
   return turns.length ? "Prior turns in this chat (context for the latest request only; never repeat or approve earlier actions):\n" + JSON.stringify(turns) : "";
 }
 
+function topicTickers(tickers, text) {
+  const symbols = stripCoinTickers(tickers, text);
+  // NSA is also the symbol for National Storage Affiliates.
+  return CYBER_NEWS.test(text) && !/\$NSA\b|\bNSA\s+(?:stock|shares?|ticker|dividend|REIT|earnings)\b|\bnational storage affiliates\b/i.test(text)
+    ? symbols.filter((ticker) => ticker !== "NSA") : symbols;
+}
+
 export function fallbackIntent(text, has = () => true) {
   const upper = ` ${text.toUpperCase()} `;
   const tickers = [];
@@ -50,7 +58,7 @@ export function fallbackIntent(text, has = () => true) {
     const t = m[1];
     if ((m[0].startsWith("$") || !STOP.has(t)) && has(t)) tickers.push(t);
   }
-  const unique = stripCoinTickers([...new Set(tickers)], text);   // BTC/ETH/SOL in a crypto question are coins, not stocks
+  const unique = topicTickers([...new Set(tickers)], text);   // BTC/ETH/SOL in a crypto question are coins, not stocks
   const l = text.toLowerCase();
   let intent = "NONE";
   if (/^\s*(help|\?)\s*$/.test(l)) intent = "HELP";
@@ -102,8 +110,8 @@ export async function classify(text, { models, prices, sources, fetchImpl, sleep
         question: r.value.question || text, source: "model" };
     } catch { result = fallback; }
   }
-  result.tickers = stripCoinTickers(result.tickers, text);
-  if (isCryptoQuestion(text) && !result.tickers.length && ["ASK_STOCK", "COMPARE", "MARKET", "PORTFOLIO", "DECISION", "HELP", "NONE"].includes(result.intent)) {
+  result.tickers = topicTickers(result.tickers, text);
+  if ((isCryptoQuestion(text) || CYBER_NEWS.test(text)) && !result.tickers.length && ["ASK_STOCK", "COMPARE", "MARKET", "PORTFOLIO", "DECISION", "HELP", "NONE"].includes(result.intent)) {
     result = { ...result, intent: "GENERAL" };
   }
   // Validate tickers against local history; unknown names go through Massive's ticker search.

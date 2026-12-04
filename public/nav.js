@@ -3,7 +3,7 @@
 (() => {
   if (document.querySelector(".suite-nav")) return;
   // Bump on UI changes: injected scripts/styles get ?v=<this> so browsers fetch the new copy.
-  const V = (window.__tmAssetVersion = "202611280150");
+  const V = (window.__tmAssetVersion = "202612032030");
   const references = document.createElement("script");
   references.type = "module";
   references.src = `/chart-references.js?v=${V}`;

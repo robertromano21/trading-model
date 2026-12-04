@@ -392,7 +392,8 @@
     },
   };
 
-  let audioCtx = null, voiceReady = null, workerSourceText = null, sidAvailable = true;
+  let audioCtx = null, voiceReady = null, sidAvailable = true;
+  const sidPlayerUrl = "/voice/sidPlayer.js" + (root.__tmAssetVersion ? "?v=" + root.__tmAssetVersion : "");
   let gestureSeen = false, unlockWaiters = [];
 
   function audioLocked() {
@@ -438,7 +439,7 @@
     try { root.speechSynthesis && root.speechSynthesis.cancel(); } catch {}
   }
 
-  function speakBrowser(text) {
+  function speakBrowser(text, setStop) {
     return new Promise((resolve, reject) => {
       const synth = root.speechSynthesis;
       if (!synth || typeof root.SpeechSynthesisUtterance !== "function") return reject(new Error("speechSynthesis unavailable"));
@@ -446,13 +447,22 @@
       u.volume = Math.min(1, settings.volume);
       u.rate = settings.rate;
       const voices = synth.getVoices ? synth.getVoices() : [];
-      const want = settings.gender === "male" ? /male|david|guy|mark|ryan/i : /female|zira|aria|jenny|samantha/i;
+      const want = settings.gender === "male" ? /\bmale\b|david|guy|mark|ryan/i : /female|zira|aria|jenny|samantha/i;
       const v = voices.find((x) => /^en/i.test(x.lang) && want.test(x.name)) || voices.find((x) => /^en/i.test(x.lang));
       if (v) u.voice = v;
-      const done = setTimeout(resolve, Math.min(30000, 3000 + text.length * 90));
-      u.onend = () => { clearTimeout(done); resolve(); };
-      u.onerror = (e) => { clearTimeout(done); (e && e.error === "interrupted" ? resolve : reject)(new Error("speech " + (e && e.error))); };
-      currentStop = () => { synth.cancel(); resolve(); };
+      const finish = (error) => {
+        clearTimeout(timer);
+        u.onend = u.onerror = null;
+        if (error) reject(error);
+        else resolve();
+      };
+      const timer = setTimeout(() => {
+        finish(new Error("Browser speech timed out"));
+        synth.cancel();
+      }, 4000 + text.length * 110 / u.rate);
+      u.onend = () => finish();
+      u.onerror = (e) => finish(new Error("speech " + e.error));
+      if (!setStop(() => { finish(); synth.cancel(); })) { finish(); return; }
       synth.speak(u);
     });
   }
@@ -471,12 +481,7 @@
   async function ensureVoice() {
     if (voiceReady) return voiceReady;
     voiceReady = (async () => {
-      await loadScript("/voice/sidPlayer.js");
-      const src = await fetch("/voice/sid-worker.js").then((r) => {
-        if (!r.ok) throw new Error("SID worker " + r.status);
-        return r.text();
-      });
-      workerSourceText = src;
+      await loadScript(sidPlayerUrl);
       if (!root.TradingSidPlayer) throw new Error("TradingSidPlayer missing");
       return true;
     })().catch((error) => { voiceReady = null; throw error; });
@@ -498,16 +503,25 @@
   }
 
   function captionChunks(text) {
-    const max = 200;
+    // Keep each request under the WAV fallback's 400-character limit, including when SID is unavailable.
+    const max = root.matchMedia?.("(max-width: 520px)").matches ? 260 : 360;
     const chunks = [];
-    for (let sentence of sentenceSplit(text)) {
-      while (sentence.length > max) {
-        const end = sentence.lastIndexOf(" ", max);
-        const split = end > 0 ? end : max;
-        chunks.push(sentence.slice(0, split));
-        sentence = sentence.slice(split).trimStart();
+    for (const paragraph of String(text || "").split(/\n[ \t]*\n+/)) {
+      let chunk = "";
+      for (let sentence of sentenceSplit(paragraph)) {
+        if (chunk && chunk.length + 1 + sentence.length > max) {
+          chunks.push(chunk);
+          chunk = "";
+        }
+        while (sentence.length > max) {
+          const end = sentence.lastIndexOf(" ", max);
+          const split = end > 0 ? end : max;
+          chunks.push(sentence.slice(0, split));
+          sentence = sentence.slice(split).trimStart();
+        }
+        chunk = chunk ? chunk + " " + sentence : sentence;
       }
-      if (sentence) chunks.push(sentence);
+      if (chunk) chunks.push(chunk);
     }
     return chunks;
   }
@@ -546,123 +560,157 @@
     try { for (const s of sentenceSplit(text).slice(0, 6)) fetchScore(s).catch(() => {}); } catch {}
   }
 
-  async function playWavFallback(text) {
+  async function playWavFallback(text, setStop) {
     const ctx = unlockAudio();
     const r = await fetch("/api/alerts/speak.wav", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text, gender: settings.gender, clock: settings.clock }),
+      body: JSON.stringify({ text, gender: settings.gender, clock: settings.clock, rate: 4.6 * settings.rate }),
     });
     if (!r.ok) throw new Error("wav " + r.status);
     const buf = await r.arrayBuffer();
     if (ctx) {
-      const audio = await ctx.decodeAudioData(buf.slice(0));
+      const audio = await ctx.decodeAudioData(buf);
       const src = ctx.createBufferSource();
-      const g = ctx.createGain();
-      g.gain.value = settings.volume;
+      const gain = ctx.createGain();
+      gain.gain.value = settings.volume;
       src.buffer = audio;
-      src.connect(g); g.connect(ctx.destination);
-      await new Promise((resolve, reject) => {
-        src.onended = resolve;
-        src.onerror = reject;
+      src.connect(gain);
+      gain.connect(ctx.destination);
+      await new Promise((resolve) => {
+        const finish = () => {
+          src.onended = null;
+          src.disconnect();
+          gain.disconnect();
+          resolve();
+        };
+        src.onended = finish;
+        if (!setStop(() => { try { src.stop(); } finally { finish(); } })) { finish(); return; }
         src.start();
-        setTimeout(resolve, (audio.duration + 0.3) * 1000);
       });
       return;
     }
-    const blob = new Blob([buf], { type: "audio/wav" });
-    const url = URL.createObjectURL(blob);
-    await new Promise((resolve, reject) => {
-      const a = new Audio(url);
-      a.volume = Math.min(1, settings.volume);
-      a.onended = () => { URL.revokeObjectURL(url); resolve(); };
-      a.onerror = (e) => { URL.revokeObjectURL(url); reject(e); };
-      a.play().catch(reject);
+    const url = URL.createObjectURL(new Blob([buf], { type: "audio/wav" }));
+    try {
+      await new Promise((resolve, reject) => {
+        const audio = new Audio(url);
+        audio.volume = Math.min(1, settings.volume);
+        audio.onended = resolve;
+        audio.onerror = reject;
+        if (!setStop(() => { audio.pause(); resolve(); })) { resolve(); return; }
+        audio.play().catch(reject);
+      });
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+
+  function playSidScore(player, duration, setStop) {
+    return new Promise((resolve, reject) => {
+      const finish = (error) => {
+        clearTimeout(timer);
+        player.onended = null;
+        if (error) reject(error);
+        else resolve();
+      };
+      const timer = setTimeout(() => finish(new Error("SID playback timed out")), (duration + 1) * 1000);
+      player.onended = () => finish();
+      player.onError = finish;
+      if (!setStop(() => { try { player.stop(); } finally { finish(); } })) { finish(); return; }
+      player.play().catch(finish);
     });
   }
 
-  async function speakSid(alert, card) {
+  async function speakAlert(alert, card) {
     const text = alert.speech || alert.text;
-    const sents = sentenceSplit(text);
-    if (!sents.length) return;
     if (audioLocked()) {
       revealCard(card, text);
       await waitForAudio();
-      // Muted meanwhile, or too old to be worth saying now: skip.
-      if (!voiceOn() || (!alert.__force && !shouldSpeak(alert, new Date()))) return;
       if (alert.ts && Date.now() - Date.parse(alert.ts) > 10 * 60 * 1000) return;
     }
-    if (settings.engine === "browser" || !sidAvailable) {
-      sub.show(alert.__speaker || ("AI Analyst (" + (settings.gender === "male" ? "male" : "female") + ")"), false);
-      sub.reveal(text); revealCard(card, text);
-      try { await speakBrowser(text); } finally { sub.hide(); currentStop = null; }
-      return;
-    }
+    if (!voiceOn() || (!alert.__force && !shouldSpeak(alert, new Date()))) return;
+
+    const useSid = settings.engine === "sid" && sidAvailable;
+    const parts = alert.__narrate ? captionChunks(text) : useSid ? sentenceSplit(text) : [text];
+    if (!parts.length) return;
     const speaker = alert.__speaker || ("AI Analyst (" + (settings.gender === "male" ? "male" : "female") + ")");
-    sub.show(speaker, true);
-    const reveal = () => { sub.reveal(text); revealCard(card, text); };
-    try {
-      await ensureVoice();
-      const ctx = unlockAudio();
-      if (!ctx) throw new Error("audio locked");
-      if (ctx.state !== "running") await ctx.resume();
-      const scores = sents.map((s) => fetchScore(s));
-      scores.forEach((p) => p.catch(() => {}));
-      const first = await scores[0];
-      const g = ctx.createGain();
-      g.gain.value = settings.volume;
-      g.connect(ctx.destination);
-      let end = ctx.currentTime + 0.03;
-      let stopped = false;
-      const play = async (score) => {
-        const player = await root.TradingSidPlayer.open(score.bytes, {
-          context: ctx, destination: g, source: workerSourceText, loop: false,
-        });
-        player.volume = Math.min(1, settings.volume);
-        end = Math.max(end, ctx.currentTime + 0.03);
-        if (alert.__narrate && !shouldSpeak(alert, new Date())) { player.dispose(); return; }
-        let finish;
-        const done = new Promise((resolve) => {
-          const timer = setTimeout(resolve, (score.duration + 0.4) * 1000);
-          finish = () => { clearTimeout(timer); resolve(); };
-          player.onended = finish;
-        });
-        currentStop = () => { stopped = true; try { player.stop(); } finally { finish(); } };
-        try { await player.play(end); end += player.duration; await done; }
-        finally { finish(); currentStop = null; try { player.dispose(); } catch {} }
-      };
-      reveal();
-      await play(first);
-      for (let i = 1; i < scores.length && !stopped; i++) {
-        const score = await scores[i];
-        end = Math.max(end + 0.12, ctx.currentTime + 0.03);
-        await play(score);
-      }
-    } catch (error) {
+    const players = new Set();
+    let stopped = false, stopPlayback = null, context = null, gain = null;
+    const canContinue = () => !stopped && voiceOn() && (alert.__force || shouldSpeak(alert, new Date()));
+    const setStop = (stop) => {
+      if (!canContinue()) return false;
+      stopPlayback = stop;
+      return true;
+    };
+    currentStop = () => { stopped = true; stopPlayback?.(); };
+
+    async function prepare(part) {
+      if (!context || !part || !canContinue()) return null;
       try {
-        reveal();
-        await playWavFallback(text);
-      } catch (err) {
-        reveal();
-        try { await speakBrowser(text); }
-        catch {
-          await new Promise((r) => setTimeout(r, Math.min(8000, 2000 + text.split(/\s+/).length * 280)));
-          throw error;
+        const score = await fetchScore(part);
+        if (!canContinue()) return null;
+        const player = await root.TradingSidPlayer.open(score.bytes, {
+          context, destination: gain, workerUrl: "/voice/sid-worker.js", workletUrl: sidPlayerUrl, loop: false,
+        });
+        if (!canContinue()) { player.dispose(); return null; }
+        player.volume = Math.min(1, settings.volume);
+        players.add(player);
+        return { player, duration: score.duration };
+      } catch {
+        return null;
+      }
+    }
+
+    sub.show(speaker, true);
+    revealCard(card, text);
+    try {
+      if (useSid) {
+        try {
+          await ensureVoice();
+          const ctx = unlockAudio();
+          if (ctx) {
+            if (ctx.state !== "running") await ctx.resume();
+            gain = ctx.createGain();
+            gain.gain.value = settings.volume;
+            gain.connect(ctx.destination);
+            context = ctx;
+          }
+        } catch { /* Fall back to WAV or browser speech. */ }
+      }
+
+      let next = prepare(parts[0]);
+      for (let index = 0; index < parts.length && canContinue(); index++) {
+        const part = parts[index];
+        const ready = await next;
+        if (!canContinue()) break;
+        // Open the following player while this one speaks, so it has samples ready at the handoff.
+        next = prepare(parts[index + 1]);
+        sub.reveal(alert.__narrate ? part : text);
+        let played = false;
+        if (ready) {
+          const { player, duration } = ready;
+          try { await playSidScore(player, duration, setStop); played = true; }
+          catch { /* Retry this caption with the fallback voice. */ }
+          finally { stopPlayback = null; players.delete(player); player.dispose(); }
+        }
+        if (!played && canContinue()) {
+          if (useSid && part.length <= 400) {
+            try { await playWavFallback(part, setStop); played = true; }
+            catch { /* Use browser speech if the server fallback is unavailable. */ }
+            finally { stopPlayback = null; }
+          }
+          if (!played && canContinue()) {
+            try { await speakBrowser(part, setStop); }
+            finally { stopPlayback = null; }
+          }
         }
       }
     } finally {
+      stopped = true;
+      for (const player of players) player.dispose();
+      gain?.disconnect();
       sub.hide();
       currentStop = null;
-    }
-  }
-
-  async function speakAlert(alert, card) {
-    if (!alert.__narrate) return speakSid(alert, card);
-    const parts = captionChunks(alert.speech || alert.text);
-    for (let index = 0; index < parts.length; index++) {
-      if (!shouldSpeak(alert, new Date())) return;
-      if (index + 1 < parts.length && !audioLocked() && settings.engine === "sid") prefetch(parts[index + 1]);
-      await speakSid({ ...alert, speech: parts[index] }, index === 0 ? card : null);
     }
   }
 
