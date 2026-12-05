@@ -172,6 +172,10 @@ if (dynamicToggle && dynamicStatus) {
         dynamic.enabled && dynamic.market,
         dynamic.enabled && dynamic.quotes != null ? `${dynamic.quotes} live quotes · ${dynamic.candidates} qualifying signals` : "",
         dynamic.enabled && dynamic.modelsScanned != null ? `${dynamic.modelsScanned.toLocaleString()} published models checked` : "",
+        dynamic.bottoming ? ["short", "medium", "long"].map((scale) => {
+          const signal = dynamic.bottoming.counts[scale];
+          return scale + " " + signal.reversing + "/" + signal.covered;
+        }).join(" · ") + " stabilizing or reclaimed (bottoming evidence)" : "",
         dynamic.quoteStatus || dynamic.error,
       ].filter(Boolean).join(" · ");
       dynamicToggle.textContent = dynamic.enabled ? "Pause new entries" : dynamic.accounts ? "Resume dynamic paper trading" : "Start dynamic paper trading";

@@ -19,6 +19,7 @@ import { createCodeInterpreter } from "./code-interpreter.js";
 import { formulaReference } from "./formula-reference.js";
 import { createActions, ADJUDICATION } from "./actions.js";
 import { cleanLabChanges, LAB_FIELDS } from "../../public/strategy-lab-fields.js";
+import { isBottomQuestion } from "./bottom-request.js";
 import { createWebSearch } from "./web-search.js";
 import { webSearchQuery } from "../../public/analyst-web.js";
 
@@ -170,7 +171,7 @@ export function createCommandHandler(ai, { startFlagJob } = {}) {
     if (webQuery !== null && ai.webSearch) return ai.webSearch.run(webQuery, { modelId });
     // Actions first: the adjudicator returns null for plain questions (ASK_ANALYST), which fall through to Q&A.
     // Existing slash commands (/ask, /flag, /tool, /note, ...) keep their own handling.
-    if (ai.actions && (!raw.trim().startsWith("/") || /^\/do\b/i.test(raw.trim()))) {
+    if (ai.actions && ((!isBottomQuestion(raw) && !raw.trim().startsWith("/")) || /^\/do\b/i.test(raw.trim()))) {
       const acted = await ai.actions.handle(raw, conversation);
       if (acted) return acted.kind === "action" && acted.ok !== false ? explained(acted) : acted;
     }
@@ -248,7 +249,7 @@ export function createBriefHandler(advisor, paperModels, { now = Date.now } = {}
     record.result = (async () => {
       try {
         let reply = await advisor.ask(`${question}\n${instruction}`, target.symbol ? [target.symbol] : [], {
-          conversation: conversationContext(body.history) ?? "", useTools: Boolean(q), modelEvidence: evidence, interpreterInput: q,
+          conversation: conversationContext(body.history) ?? "", useTools: Boolean(q), modelEvidence: evidence, bottomAsset: target.symbol ? "listed" : undefined, interpreterInput: q,
         });
         if (model && reply.source === "FALLBACK") {
           const a = model.accounting;

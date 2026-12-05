@@ -20,7 +20,8 @@ import { createVoiceFeed } from "./alerts/voice-feed.js";
 import { createAnalystScoring } from "./analyst-scoring.js";
 import { createPaperModels, encodeCsv } from "./paper-models.js";
 import { createDynamicPaper } from "./dynamic-paper.js";
-import { createDynamicFeed, createSessionClock } from "./dynamic-paper-market.js";
+import { createBottomMarket } from "./bottom-market.js";
+import { createDynamicFeed, createSessionClock, exchangeSymbols, spotCoins } from "./dynamic-paper-market.js";
 import { createPaperPromotion } from "./paper-promotion.js";
 import { researchEvidence } from "./research-evidence.js";
 import { attachMacroRoutes } from "./macro-routes.js";
@@ -476,6 +477,22 @@ app.get("/api/research/probabilities", (request, response) => {
     return { ...(forward?.asof > study.asof ? forward : { ...study, source: "walk_forward_study" }), assetClass: "listed" };
   });
 });
+const bottomReader = createQuantRunner({ root, python, dataDir, script: join(root, "engine", "bottom_signal.py") });
+const bottomMarket = createBottomMarket({ run: bottomReader.run, symbols: { listed: exchangeSymbols, spot: spotCoins },
+  log: (level, message, meta) => serverLog.log(level, message, meta) });
+app.get("/api/research/bottom", async (request, response) => {
+  const symbol = String(request.query.symbol || "").toUpperCase();
+  const asset = String(request.query.asset || "auto");
+  const scale = String(request.query.scale || "all");
+  if (!/^[A-Z][A-Z0-9.-]{0,11}$/.test(symbol) || !["auto", "listed", "spot", "futures"].includes(asset) ||
+      !["all", "short", "medium", "long"].includes(scale)) {
+    return response.status(400).json({ error: "Choose a valid symbol and asset class." });
+  }
+  const out = await bottomReader.run("bottom_signal", { tickers: [symbol], asset, scale,
+    quoteBars: bottomMarket.candles(asset + ":" + symbol) }, { timeoutMs: 20000, threads: 1 });
+  if (!out.ok) return response.status(503).json({ error: out.error?.message || "Bottoming indicator unavailable." });
+  response.json(out.result.readings[symbol]);
+});
 app.get("/api/research/prob-walkforward", (_request, response) => sendResearchFile(
   response, "prob_walkforward.json", "No probability walk-forward yet. Run engine/research.py prob."));
 app.get("/api/research/dollar-study", (_request, response) => sendResearchFile(
@@ -736,7 +753,7 @@ const workbench = createWorkbench({ root, dataDir, python, requestId: logKit.cur
   log: (level, message, meta) => serverLog.log(level, message, { source: "workbench", ...meta }) });
 workbench.mount(app);
 const dynamicPaper = createDynamicPaper({ dataDir, loadSession: createSessionClock(python),
-  loadMarket: createDynamicFeed({ dataDir, stockQuotes: (tickers) => {
+  loadMarket: createDynamicFeed({ dataDir, bottomMarket, stockQuotes: (tickers) => {
     const status = workbench.schwabStatus();
     if (status.requestsLastMinute >= status.limitPerMinute - 10) {
       return { quotes: {}, schwab: { reason: "Schwab budget reserved for other jobs" } };

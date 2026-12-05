@@ -138,6 +138,7 @@ Commands:
   /memory NVDA <query>    show what the analyst remembers (MiniLM recall, fixed budget)
   /web <question>         search the public web and cite original sources
   /python <task>         run a custom calculation or formula prototype in hosted Python
+  /tool BOTTOM_SIGNAL BTC   check daily support, reclaim and historical rebound evidence
   /tool SAVED_FORMULAS <term>   find the app's implemented formulas and saved drafts
   /tool TOOL[/METHOD] TICKERS key=value   run a computation directly, e.g. /tool STATS/NORMALITY NVDA horizons=[1,5,20],
                           /tool RUN_BACKTEST/TSMOM max_positions=5, /tool RISK NVDA horizon=5, /tool VOL_FORECAST NVDA

@@ -3,6 +3,7 @@
 // FIXED operation (engine/quant_tools.py op, or a Node function for memory / research / paper status), runs it with a
 // timeout, logs the full result to ai_log (untruncated) and returns a compact summary for the prompt.
 // Nothing here can place orders: quant_tools.py only reads the price database, research files and Schwab bar cache.
+import { createQuantRunner } from "./quant.js";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -44,6 +45,8 @@ export const TOOLS = Object.freeze({
   OPTIONS: { timeoutMs: 120000, cache: false, methods: { DEFAULT: "options_chain", CHAIN: "options_chain", GREEKS: "options_greeks", PAYOFF: "options_payoff", POP: "options_pop", EXPECTED_MOVE: "expected_move", TOP_RISK: "top_risk", VOL_REGIME: "vol_regime" }, horizon: "days", options: "strikes, expirations, prefer (schwab|snapshot|model) for CHAIN; spot, vol, strike, dte, kind (call|put) for GREEKS; strategy (long_put, bear_put_spread, iron_condor, covered_call, ...), expiration, strikes (JSON {k|k1..k4}), back_expiration, qty or legs (JSON [{kind, qty, strike, expiration, price}]) for PAYOFF / POP; straddle for EXPECTED_MOVE", help: "Options analytics: chain (live Schwab market data when authorized, else local snapshot, else MODELED), Black-Scholes greeks, payoff / max loss / breakevens / probability of profit, expected move, the top / adverse-regime detector reading and the VIX vol-regime + VIXY/SVIX sleeve state. Market data only: never previews or places orders." },
   MACRO_CALENDAR: { node: "macroCalendar", timeoutMs: 20000, help: "Economic calendar (times in ET), upcoming releases, latest surprises, watcher status and the [MACRO_EVENTS] context block. Never places orders." },
   ATTRIBUTION: { op: "attribute_returns", timeoutMs: 180000, cache: true, options: "strategy (tsmom|meanrev|combined|daytrade|paper|all), source (backtest|walkforward|paper|daytrade|all), recompute (bool)", help: "Break strategy or paper-account returns into market beta, sector/bond bets and residual alpha (CAPM / multi-factor HAC, rolling alpha, Brinson). Uses the saved attribution.json unless recompute is true." },
+  BOTTOM_SIGNAL: { op: "bottom_signal", timeoutMs: 20000, options: "one to four tickers; asset (auto|spot|listed|futures); scale (all|short|medium|long, default all); end (optional ISO date)",
+    help: "Completed intraday, daily swing and weekly bars: ATR-scaled support, reclaim and invalidation, momentum stabilization and non-overlapping historical rebound counts. State the bar interval and as-of date separately for each scale. Use BTC for spot, BTC-FUT for cached futures, or asset=listed for a same-symbol ETF." },
   PROB_MODEL: { op: "prob_forecast", timeoutMs: 60000, cache: false, options: "ticker or tickers (optional), asset (auto|listed|spot)", help: "Dated walk-forward probability estimates. Stocks and ETFs use the frozen study target. Spot crypto uses completed UTC candles with 5- and 20-day return targets. Auto treats coin symbols as spot. Set asset=listed only for an explicitly listed security such as a same-symbol ETF. Research evidence." },
   MACRO_NOWCAST: { node: "macroNowcast", timeoutMs: 20000, options: "target (CPI_MOM|CORE_CPI_MOM|CORE_PCE_MOM|UNRATE|PAYROLLS|GDP_SAAR, optional)", help: "Our own GDPNow-style nowcasts of the next CPI / core CPI / core PCE / unemployment / payrolls / GDP prints from raw point-in-time data: nowcast, 80% band, last print, implied surprise, top drivers, regime, track record. Outside forecasts (Cleveland Fed, GDPNow, SPF, consensus) are shown for comparison only, never inputs. Research only; never places orders." },
   BLACK_SWAN: { node: "blackSwan", timeoutMs: 20000, help: "Current geopolitical / black swan state, market confirmation, playbook permissions, recent events, and the event-study summary. Never places orders." },
@@ -112,6 +115,7 @@ export function planCall(call) {
     for (const [k, v] of Object.entries(options)) if (!(k in args) && k !== "family") args[k] = v;
   }
   if (tool === "ECONOMETRICS" && op === "arima" && args.horizon) { args.steps = args.horizon; delete args.horizon; }
+  if (tool === "BOTTOM_SIGNAL") delete args.quoteBars; // only chart service may attach observed feed samples
   if (tool === "MEMORY_SEARCH") args.query = String(call.query || call.purpose || "");
   if (tool === "SAVED_FORMULAS" && call.query) args.query = String(call.query);
   return { tool, method, family: args.family || null, kind: spec.node ? "node" : "python", op: spec.node || op, args, timeoutMs: spec.timeoutMs, cache: Boolean(spec.cache) };
@@ -146,6 +150,7 @@ export function summarize(result, maxChars = PROMPT_RESULT_CHARS) {
 
 // ---------------------------------------------------------------- executor
 export function createTools({ root, dataDir, quant, store, memory = null, research = null, prices = null, interpreter = null, paperModels = null, python = null, log = () => {} }) {
+  const bottom = root ? createQuantRunner({ root, dataDir, python, script: join(root, "engine", "bottom_signal.py") }) : null;
   const readJson = (names) => {
     for (const n of names) {
       const p = join(dataDir, "Research", n);
@@ -338,7 +343,8 @@ export function createTools({ root, dataDir, quant, store, memory = null, resear
       else if (plan.kind === "node") {
         try { out = { ok: true, result: await withTimeout(node[plan.op](plan.args, { timeoutMs, modelId, historicalDraft }), timeoutMs, plan.tool) }; }
         catch (error) { out = { ok: false, error: { code: error.code || "TOOL_FAILED", message: error.message } }; }
-      } else if (!quant) out = { ok: false, error: { code: "NO_PYTHON", message: "quant tools are not configured" } };
+      } else if (plan.tool === "BOTTOM_SIGNAL" && bottom) out = await bottom.run(plan.op, plan.args, { timeoutMs, threads: 1 });
+      else if (!quant) out = { ok: false, error: { code: "NO_PYTHON", message: "quant tools are not configured" } };
       else out = await quant.run(plan.op, plan.args, { timeoutMs });
       if (out.ok && plan.cache && store) { try { store.cachePut(key, "tool", plan.args.tickers?.[0] || null, out, CACHE_TTL_MS); } catch { /* cache only */ } }
     }
@@ -355,6 +361,12 @@ export function createTools({ root, dataDir, quant, store, memory = null, resear
     log(out.ok ? "info" : "warn", "AI tool run", { tool: plan.tool, op: plan.op, ms: record.ms, cached, error: out.ok ? undefined : out.error });
     if (!out.ok) record.summary = `ERROR ${out.error?.code}: ${out.error?.message}`;
     else if (plan.tool === "CALCULATOR") record.summary = JSON.stringify(out.result);
+    else if (plan.tool === "BOTTOM_SIGNAL") record.summary = summarize(Object.fromEntries(Object.entries(out.result.readings).map(([ticker, row]) => [ticker,
+      { asset: row.asset, scales: Object.fromEntries(Object.entries(row.scales).map(([scale, r]) => [scale, r.available ?
+        { state: r.state, asof: r.asof, bars: r.sessionUnit, stale: r.stale, close: r.close, source: r.source, low: r.levels.recentLow,
+          zone: [r.levels.zoneLow, r.levels.zoneHigh], reclaim: r.levels.reclaimClose, invalidation: r.levels.invalidationClose,
+          history: r.history?.groups[r.state], outcomeBars: r.history?.sessions } : { unavailable: r.reason }])) }
+    ])), promptChars);
     else if (plan.tool === "CODE_INTERPRETER") record.summary = summarize({ model: out.result.model, answer: out.result.answer,
       output: out.result.executions.map((item) => item.output), formulas: out.result.formulas }, promptChars);
     else record.summary = summarize(out.result, promptChars);

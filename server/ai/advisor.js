@@ -5,6 +5,7 @@ import { renameSync, writeFileSync, mkdirSync, readFileSync, existsSync } from "
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import * as E from "./enums.js";
+import { bottomToolCall } from "./bottom-request.js";
 import { ANSWER, TOOL_STEP, VERDICT } from "./schemas.js";
 import { ANSWER_TASK, VERDICT_TASK, systemPrompt, toolTask } from "./prompts.js";
 import { renderMaster } from "./strategyCard.js";
@@ -396,8 +397,8 @@ export function createAdvisor({ dataDir, models, store, sources, prices, memory 
   // ---- tool loop: the model picks tools via the Retort enums (analystToolStep), the server runs them, results are fed
   // back as [TOOL_RESULTS]; bounded by steps, calls per step and a wall-clock budget. Any model or tool failure ends
   // the loop and the answer is produced with whatever evidence exists (never an exception to the caller).
-  async function toolLoop({ sys, context, question, modelId, interpreterInput, scope }) {
-    const runs = [], seen = new Set(), steps = [];
+  async function toolLoop({ sys, context, question, modelId, interpreterInput, scope, initial = [] }) {
+    const runs = [...initial], seen = new Set(), steps = [];
     if (!tools || maxToolSteps === 0 || !canCallModel(modelId)) return { runs, steps };
     const limit = Math.min(maxToolSteps, scope ? 2 : maxToolSteps);
     const deadline = Date.now() + Math.min(toolBudgetMs, scope ? 95_000 : toolBudgetMs);
@@ -424,6 +425,9 @@ export function createAdvisor({ dataDir, models, store, sources, prices, memory 
       const fresh = [];
       for (const planned of value.calls.slice(0, MAX_CALLS_PER_STEP)) {
         if (scope && !scope.tools.includes(planned.tool)) continue;
+        if (planned.tool === "BOTTOM_SIGNAL" && initial.some((r) => r.ok && r.tool === planned.tool &&
+            planned.tickers.length && planned.tickers.every((ticker) => r.args.tickers.includes(ticker)) &&
+            (!planned.end || planned.end === r.args.end) && !planned.options.length)) continue;
         const call = scope && !["CALCULATOR", "CODE_INTERPRETER", "SAVED_FORMULAS"].includes(planned.tool)
           ? { ...planned, end: planned.end && planned.end < scope.cutoff ? planned.end : scope.cutoff } : planned;
         const key = call.tool === "CODE_INTERPRETER" ? call.tool
@@ -456,7 +460,7 @@ export function createAdvisor({ dataDir, models, store, sources, prices, memory 
     return { toolEvidence: runs.length ? toolResultsBlock(runs) : "", tools: summarizeRuns(runs) };
   }
 
-  async function ask(question, tickers, { modelId, refresh = false, useTools = true, conversation, modelEvidence, interpreterInput = question } = {}) {
+  async function ask(question, tickers, { modelId, refresh = false, useTools = true, conversation, modelEvidence, bottomAsset, interpreterInput = question } = {}) {
     const names = (tickers || []).map((t) => String(t).toUpperCase()).filter(Boolean).slice(0, 4);
     const list = names.length ? await Promise.all(names.map((t) => research(t, { refresh }))) : [];
     let context = buildContext(list, { regime: regime(), book: list[0]?.book || paperBook(dataDir), dataDir, question });
@@ -468,7 +472,9 @@ export function createAdvisor({ dataDir, models, store, sources, prices, memory 
     if (memoryText) context += "\n\n" + memoryText;
     if (conversation) context += "\n\n" + conversation;
     const sys = await system();
-    const { runs, steps } = useTools ? await toolLoop({ sys, context, question, modelId, interpreterInput }) : { runs: [], steps: [] };
+    const bottom = useTools && tools ? bottomToolCall(interpreterInput, names, bottomAsset) : null;
+    const initial = bottom ? [{ step: 0, purpose: bottom.purpose, ...(await tools.execute(bottom, { modelId })) }] : [];
+    const { runs, steps } = useTools ? await toolLoop({ sys, context, question, modelId, interpreterInput, initial }) : { runs: [], steps: [] };
     const toolSummary = summarizeRuns(runs);
     const dataAsOf = list.map((r) => ({ ticker: r.ticker, lastBar: r.features?.lastBarDate, price: r.features?.priceAsOf, news: r.news?.fetchedAt, gaps: r.gaps }));
     try {

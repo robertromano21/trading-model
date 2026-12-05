@@ -177,7 +177,7 @@ export function createDynamicPaper({ dataDir, loadSession, loadMarket, now = Dat
   const file = join(dataDir, "Research", "dynamic-paper.sqlite3");
   const handoff = createCryptoHandoff(dataDir);
   let timer, pending, visible = {}, active = false;
-  let cryptoScan = {};
+  let cryptoScan = {}, bottomReadings = {};
   function read(fn, fallback) {
     if (!existsSync(file)) return fallback;
     const db = new DatabaseSync(file, { readOnly: true });
@@ -243,6 +243,8 @@ export function createDynamicPaper({ dataDir, loadSession, loadMarket, now = Dat
     const equityExposure = generalEntries || read((db) => Boolean(db.prepare(
       "SELECT 1 FROM accounts WHERE id>0 AND retired_at IS NULL AND positions!='{}' LIMIT 1").get()), false);
     const snapshot = await loadMarket(equityExposure ? session : null);
+    bottomReadings = snapshot.bottoming?.readings ?? {};
+    const bottoming = snapshot.bottoming && { asof: snapshot.bottoming.asof, counts: snapshot.bottoming.counts, mode: "evidence" };
     const day = easternDay(snapshot.at);
     const equity = equityWindow(session, snapshot.at);
     const stamp = new Date(snapshot.at).toISOString();
@@ -296,7 +298,7 @@ export function createDynamicPaper({ dataDir, loadSession, loadMarket, now = Dat
     visible = { state: snapshot.quotes.size ? "Scanning live opportunities" : "Waiting for fresh quotes",
       market: equity ? `Equities ${equity.kind} and spot crypto` : "Spot crypto only",
       at: stamp, session: day.date, quotes: snapshot.quotes.size, candidates: snapshot.candidates.length,
-      modelsScanned: snapshot.scanned, pricedUniverse: snapshot.inputs, quoteStatus: calendarIssue ?? snapshot.quoteStatus, fills: result?.trades };
+      bottoming, modelsScanned: snapshot.scanned, pricedUniverse: snapshot.inputs, quoteStatus: calendarIssue ?? snapshot.quoteStatus, fills: result?.trades };
   }
 
   function tick() {
@@ -354,9 +356,16 @@ export function createDynamicPaper({ dataDir, loadSession, loadMarket, now = Dat
       for (const fill of trades) fill.action = fill.shares > 0 ? "Buy" : "Sell";
       const view = summary(row, history.findLast((m) => m.final), history.findLast((m) => m.session === sessionDate(now())));
       const settings = JSON.parse(row.config);
+      const bottomEvidence = view.positions.flatMap(({ ticker, assetType }) => {
+        const key = (assetType === "CRYPTO" ? "spot:" : "listed:") + ticker;
+        return Object.entries(bottomReadings[key]?.scales ?? {}).filter(([, reading]) => reading.available).map(([scale, reading]) => ({
+          label: ticker + " " + scale + " bottoming",
+          value: reading.state.replaceAll("_", " ") + " · " + reading.asof + " · " + reading.sessionUnit + (reading.stale ? " · stale" : ""),
+        }));
+      });
       return { ...view, trades, cashEvents: [], settings, rules, downloads: [{ key: "dynamic-equity", label: "Paper session equity" }],
         periods: [], facts: view.positions.map(({ ticker, method }) => ({ ticker, signal: method })),
-        evidence: [{ label: "Funding session", value: row.session }, { label: "Historical estimate", value: "Same signal, next completed close; shrunk toward zero" }],
+        evidence: [{ label: "Funding session", value: row.session }, { label: "Historical estimate", value: "Same signal, next completed close; shrunk toward zero" }, ...bottomEvidence],
         dynamicHistory: history,
         accounting: { initialEquity: capital, cash: row.cash, markedValue: row.equity - row.cash,
           equity: row.equity, change: row.equity - capital, fillCount: trades.length, asOf: view.asOf, source: "Dynamic paper fill ledger" },

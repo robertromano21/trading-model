@@ -157,7 +157,7 @@ function publishedVotes(dataDir, latest, published) {
   return { votes, scanned: scanned + existing.length };
 }
 
-export function createDynamicFeed({ dataDir, stockQuotes, cryptoQuote, published = () => [], now = Date.now }) {
+export function createDynamicFeed({ dataDir, stockQuotes, cryptoQuote, published = () => [], bottomMarket, now = Date.now }) {
   let training, support, trainedAt, supportAt;
   return async (session) => {
     const start = now(), day = sessionDate(start);
@@ -207,7 +207,8 @@ export function createDynamicFeed({ dataDir, stockQuotes, cryptoQuote, published
         }
       }
     }
-    return { at: clock, quotes: map, candidates, scanned: support.scanned, inputs: training.inputs.size,
+    const bottoming = bottomMarket?.scan(map, clock);
+    return { at: clock, quotes: map, candidates, bottoming, scanned: support.scanned, inputs: training.inputs.size,
       quoteStatus: stocks.value?.schwab?.reason ?? null };
   };
 }
