@@ -19,6 +19,8 @@ import { createCodeInterpreter } from "./code-interpreter.js";
 import { formulaReference } from "./formula-reference.js";
 import { createActions, ADJUDICATION } from "./actions.js";
 import { cleanLabChanges, LAB_FIELDS } from "../../public/strategy-lab-fields.js";
+import { createWebSearch } from "./web-search.js";
+import { webSearchQuery } from "../../public/analyst-web.js";
 
 const TICKER = /^[A-Z]{1,5}(\.[A-Z])?$/;
 const cleanTickers = (list) => [...new Set((Array.isArray(list) ? list : String(list || "").split(/[\s,]+/))
@@ -93,6 +95,7 @@ export function createAi({ root, dataDir, python, paperModels, log = () => {}, e
   const card = createStrategyCard({ root, dataDir, quant, log });
   let advisor = null;
   const interpreter = createCodeInterpreter({ models, fetchImpl });
+  const webSearch = createWebSearch({ models, fetchImpl });
   const tools = createTools({ root, dataDir, quant, store, prices, memory, interpreter, paperModels, research: (t) => advisor.research(t), python, log });
   advisor = createAdvisor({ dataDir, models, store, sources, prices, memory, tools, card, env, fetchImpl,
     log: (kind, entry) => log(entry.status === "failed" ? "warn" : "info", "AI model call", { kind, ...entry }) });
@@ -149,7 +152,7 @@ ${fields}` },
         parameters: ADJUDICATION, temperature: 0, timeoutMs: 20000, messages: [{ role: "system", content: system }, { role: "user", content: user }] });
       return r.value;
     } });
-  return { models, store, sources, prices, advisor, memory, quant, card, tools, actions, suggestWizard, proposeResearch,
+  return { models, store, sources, prices, advisor, memory, quant, card, tools, actions, webSearch, suggestWizard, proposeResearch,
     explainResult: (question, result, modelId) => explainResult({ models, fetchImpl, question, result, modelId }) };
 }
 
@@ -162,6 +165,9 @@ export function createCommandHandler(ai, { startFlagJob } = {}) {
     const askOptions = { modelId, interpreterInput: raw, ...(conversation === undefined ? {} : { conversation }) };
     const explained = async (result) => ({ ...result, explanation: await ai.explainResult?.(raw, result, modelId) || resultFallback(result) });
     if (isHelpRequest(raw)) return { kind: "help", intent: { intent: "HELP", tickers: [], question: raw, source: "help" }, text: HELP };
+    const webQuery = webSearchQuery(raw);
+    if (webQuery === "") return { kind: "help", text: "Use /web followed by your public search question, for example /web find the official NSA post-quantum advisory." };
+    if (webQuery !== null && ai.webSearch) return ai.webSearch.run(webQuery, { modelId });
     // Actions first: the adjudicator returns null for plain questions (ASK_ANALYST), which fall through to Q&A.
     // Existing slash commands (/ask, /flag, /tool, /note, ...) keep their own handling.
     if (ai.actions && (!raw.trim().startsWith("/") || /^\/do\b/i.test(raw.trim()))) {
@@ -291,7 +297,7 @@ export function mountAi(app, options) {
   });
 
   app.get("/api/ai/status", (_q, r) => r.json({ model: models.current(), keys: models.keys(), massive: sources.hasMassive(),
-    pricesDb: Boolean(prices), targets: advisor.targets(), advisoryPath: advisor.advisoryPath(), regime: advisor.regime() }));
+    pricesDb: Boolean(prices), webSearch: ai.webSearch.available(), targets: advisor.targets(), advisoryPath: advisor.advisoryPath(), regime: advisor.regime() }));
 
   // ----- command prompt / Q&A
   const dispatch = createCommandHandler(ai, { startFlagJob });

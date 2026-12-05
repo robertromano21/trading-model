@@ -28,6 +28,13 @@ Optional: TRADING_AI_KEY_DIR (other key folder), TRADING_AI_MODEL, TRADING_AI_TA
 TRADING_AI_CONTEXT_CHARS, TRADING_AI_MAX_AGE_DAYS, SEC_USER_AGENT ("Name email" recommended by the SEC).
 Data keys already used by the model: MASSIVE_API_KEY; Schwab token file + SCHWAB_APP_KEY / SCHWAB_APP_SECRET for refresh.
 
+## Public web search
+
+In the analyst chat, ask for a public statement, release, filing or recent news. To search explicitly, type
+`/web <question>` such as `/web find the NSA's December 2 post-quantum advisory`.
+The answer includes inline links and a Sources list. The search uses the configured OpenAI key and sends the
+lookup text to OpenAI's hosted web search. The request carries only the current lookup text.
+
 ## Paper-trader contract (read by engine/advisory.py)
 `Massive/Research/advisory_verdicts.json` (override ADVISORY_VERDICTS_PATH), rewritten atomically after each flag run:
 ```json

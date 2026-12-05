@@ -18,6 +18,7 @@
       .join(" ")
       .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")         // links -> text
       .replace(/https?:\/\/\S+/g, "")
+      .replace(/【\d+】/g, "")
       .replace(/[*_`>#]+/g, "")
       .replace(/\s+/g, " ")
       .trim();

@@ -1,5 +1,17 @@
 const pending = new Map();
 
+export function briefAnswer(value) {
+  return value?.target && value.reply?.kind === "answer" ? value.reply : value;
+}
+
+// Earlier chart/model follow-ups stored the response wrapper as a question-only entry.
+export function echoedBriefRequest(entry) {
+  const v = entry?.v;
+  if (entry?.type !== "analyst" || !/^p:[0-9a-f-]{36}$/.test(entry.id || "") ||
+      v?.kind !== "answer" || v.answer || !v.prompt || v.prompt !== v.text) return null;
+  return { id: entry.id, requestId: entry.id.slice(2), text: v.prompt, ts: entry.ts };
+}
+
 export function briefKey(target) {
   return target.kind === "ticker" ? `ticker-${target.symbol}` : `model-${target.family}-${target.id}`;
 }

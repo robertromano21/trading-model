@@ -1,3 +1,6 @@
+import { citationLinks, webSearchQuery } from "./analyst-web.js";
+import { briefAnswer } from "./analyst-brief.js";
+
 /* Command console: centered command prompt + lower-right scrolling log on every dashboard page
  * (loaded by nav.js; styles live in /analyst-dock.css because the dashboard's Content-Security-Policy
  * blocks injected <style> tags).
@@ -180,7 +183,7 @@
     for (const k of ["answer", "text", "explanation", "message", "prompt", "stance", "conviction", "source", "model", "error"]) if (v[k] != null) keep[k] = String(v[k]).slice(0, 12000);
     if (Array.isArray(v.followUps)) keep.followUps = v.followUps.slice(0, 4).map((x) => String(x).slice(0, 200));
     if (Array.isArray(v.levels)) keep.levels = v.levels.slice(0, 8).map((l) => ({ label: String(l.label ?? ""), price: l.price }));
-    if (Array.isArray(v.citations)) keep.citations = v.citations.slice(0, 8).map((c) => ({ source: String(c.source ?? ""), asOf: String(c.asOf ?? ""), detail: String(c.detail ?? "").slice(0, 300) }));
+    if (Array.isArray(v.citations)) keep.citations = v.citations.slice(0, 8).map((c) => ({ source: String(c.source ?? ""), asOf: String(c.asOf ?? ""), detail: String(c.detail ?? "").slice(0, 300), url: String(c.url ?? "").slice(0, 2048), reference: c.reference }));
     if (Array.isArray(v.decisions)) keep.decisions = v.decisions.slice(0, 30).map((d) => ({ ticker: d.ticker, usable: !!d.usable, flag: d.flag, action: d.action, sizeScale: d.sizeScale, stop: d.stop, reason: d.reason }));
     if (v.kind === "job" && v.result) keep.text = String(v.result).slice(0, 4000);
     if (!keep.answer && !keep.text && (keep.message || keep.prompt)) keep.text = keep.message || keep.prompt;
@@ -199,10 +202,10 @@
   const tableCells = (line) => line.trim().replace(/^\||(?<!\\)\|$/g, "").split(tablePipe)
     .map((cell) => cell.trim().replace(/\\\|/g, "|"));
 
-  function markdown(text) { // small, safe subset: escape first, then format
+  function markdown(text, linkCitations = (html) => html) { // small, safe subset: escape first, then format
     const lines = esc(text).split(/\r?\n/), out = [];
     let list = false;
-    const inline = (s) => s.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>").replace(/`([^`]+)`/g, "<code>$1</code>");
+    const inline = (s) => linkCitations(s.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>").replace(/`([^`]+)`/g, "<code>$1</code>"));
     for (let index = 0; index < lines.length; index++) {
       const line = lines[index];
       const h = line.match(/^(#{1,4})\s+(.*)$/), li = line.match(/^\s*[-*]\s+(.*)$/);
@@ -277,9 +280,9 @@
       const meta = [v.stance && `<span class="tmc-b">${esc(v.stance)}</span>`, v.conviction && `conviction ${esc(v.conviction)}`,
         v.source && `<span class="tmc-b ${v.source === "LLM" ? "" : "fb"}">${esc(v.source)}${v.model ? " · " + esc(v.model) : ""}</span>`].filter(Boolean).join(" ");
       const levels = (v.levels || []).map((l) => `<li>${esc(l.label)}: ${esc(l.price)}</li>`).join("");
-      const cites = (v.citations || []).map((c) => `<li>${esc(c.source)} (${esc(c.asOf)}): ${esc(c.detail)}</li>`).join("");
+      const { inline, items: cites } = citationLinks(v.citations, esc);
       const fu = (v.followUps || []).map((f) => `<button type="button" class="tmc-fu">${esc(f)}</button>`).join("");
-      return (meta ? `<div class="tmc-meta">${meta}</div>` : "") + markdown(v.answer) +
+      return (meta ? `<div class="tmc-meta">${meta}</div>` : "") + markdown(v.answer, inline) +
         (levels ? `<details><summary>Levels</summary><ul>${levels}</ul></details>` : "") +
         (cites ? `<details><summary>Sources</summary><ul>${cites}</ul></details>` : "") + (fu ? `<div class="tmc-fus">${fu}</div>` : "");
     }
@@ -525,6 +528,7 @@
       if (isAlert(e)) div.dataset.alert = "";
       let body;
       if (t === "user") body = `<span class="tmc-cmd">&gt; ${esc(e.text)}</span>`;
+      else if (t === "pending" && webSearchQuery(e.text) !== null) body = '<em class="tmc-work">Searching the public web</em>';
       else if (t === "pending") body = `<em class="tmc-work">${e.strategyLab ? "Reviewing the strategy and running relevant checks…" : "Working… gathering quotes, history, filings and news"}<span class="tmc-dots"></span></em>`;
       else if (t === "err") body = `${esc(e.text)}${e.retry ? ` <button type="button" class="tmc-fu tmc-retry">Ask again</button>` : ""}`;
       else if (t === "analyst") body = renderReply(e.v || {}).replace(e.picked ? /class="tmc-opt"/g : /$^/, 'class="tmc-opt" disabled')
@@ -711,7 +715,8 @@
       text = String(text || "").trim().slice(0, MAX_INPUT);
       if (!text || busy) return;
       if (text === "/new" || text === "/clear") { chat.draft = ""; openChat(freshChat()); return; }
-      const labQuestion = strategyLab && (/^\/ask\s+\S/i.test(text) || (!text.startsWith("/") && !/^(help|\?)$/i.test(text)))
+      const webLookup = webSearchQuery(text) !== null;
+      const labQuestion = !webLookup && strategyLab && (/^\/ask\s+\S/i.test(text) || (!text.startsWith("/") && !/^(help|\?)$/i.test(text)))
         ? text.replace(/^\/ask\s+/i, "") : "";
       chat.entries = readChat(chat.id)?.entries ?? chat.entries;
       const history = conversation();
@@ -728,8 +733,8 @@
       let entry;
       try {
         let v = labQuestion ? await strategyLab.ask(labQuestion, history, model)
-          : chat.subject && !text.startsWith("/")
-          ? (await api("brief", { ...chat.subject, question: text, history })).reply
+          : chat.subject && !webLookup && !text.startsWith("/")
+          ? briefAnswer(await api("brief", { ...chat.subject, question: text, history }))
           : await api("command", { text, history, model });
         if (v.kind === "job" && v.job?.id) v = await pollJob(v.job.id);
         entry = { type: "analyst", v: compact(v), ts: new Date().toISOString() };

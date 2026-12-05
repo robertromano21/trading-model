@@ -136,6 +136,7 @@ Commands:
   /verdicts               latest stored verdicts
   /note NVDA <text>       save a note to the analyst's memory (ticker optional)
   /memory NVDA <query>    show what the analyst remembers (MiniLM recall, fixed budget)
+  /web <question>         search the public web and cite original sources
   /python <task>         run a custom calculation or formula prototype in hosted Python
   /tool SAVED_FORMULAS <term>   find the app's implemented formulas and saved drafts
   /tool TOOL[/METHOD] TICKERS key=value   run a computation directly, e.g. /tool STATS/NORMALITY NVDA horizons=[1,5,20],

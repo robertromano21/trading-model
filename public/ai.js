@@ -1,3 +1,5 @@
+import { citationLinks } from "./analyst-web.js";
+
 // AI Analyst page: command prompt, model picker, provider-key entry and verdicts.
 (function () {
   "use strict";
@@ -6,11 +8,11 @@
   let historyIndex = 0, models = null;
 
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-  function markdown(text) { // small, safe Markdown subset (escape first, then format)
+  function markdown(text, linkCitations = (html) => html) { // small, safe Markdown subset (escape first, then format)
     const lines = esc(text).split(/\r?\n/), out = [];
     let list = false;
     for (const line of lines) {
-      const inline = (s) => s.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>").replace(/`([^`]+)`/g, "<code>$1</code>");
+      const inline = (s) => linkCitations(s.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>").replace(/`([^`]+)`/g, "<code>$1</code>"));
       const h = line.match(/^(#{1,4})\s+(.*)$/), li = line.match(/^\s*[-*]\s+(.*)$/);
       if (li) { if (!list) { out.push("<ul>"); list = true; } out.push("<li>" + inline(li[1]) + "</li>"); continue; }
       if (list) { out.push("</ul>"); list = false; }
@@ -35,11 +37,11 @@
     return div.querySelector(".body");
   }
   function renderAnswer(v) {
-    const badge = `<span class="badge ${esc(v.stance)}">${esc(v.stance)}</span> <span class="badge ${v.source === "LLM" ? "" : "FALLBACK"}">${esc(v.source)}${v.model ? " · " + esc(v.model) : ""}</span>`;
+    const badge = `${v.stance ? '<span class="badge ' + esc(v.stance) + '">' + esc(v.stance) + '</span> ' : ""}<span class="badge ${v.source === "LLM" ? "" : "FALLBACK"}">${esc(v.source)}${v.model ? " · " + esc(v.model) : ""}</span>`;
     const levels = (v.levels || []).map((l) => `<li>${esc(l.label)}: ${esc(l.price)}</li>`).join("");
-    const cites = (v.citations || []).map((c) => `<li>${esc(c.source)} (${esc(c.asOf)}): ${esc(c.detail)}</li>`).join("");
+    const { inline, items: cites } = citationLinks(v.citations, esc);
     const asOf = (v.dataAsOf || []).map((d) => `${esc(d.ticker)}: bar ${esc(d.lastBar)}, price ${esc(d.price)}${d.gaps?.length ? ", gaps: " + esc(d.gaps.join("; ")) : ""}`).join("<br>");
-    return `<div class="meta">${badge} conviction ${esc(v.conviction)}</div>${markdown(v.answer)}` +
+    return `<div class="meta">${badge}${v.conviction ? " conviction " + esc(v.conviction) : ""}</div>${markdown(v.answer, inline)}` +
       (levels ? `<h4>Levels</h4><ul>${levels}</ul>` : "") + (cites ? `<details><summary>Sources</summary><ul>${cites}</ul></details>` : "") +
       (v.followUps?.length ? `<div class="meta">Try: ${v.followUps.map(esc).join(" · ")}</div>` : "") + `<div class="meta">${asOf}</div>`;
   }
