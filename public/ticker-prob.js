@@ -34,9 +34,10 @@ function render(host, doc, symbol) {
   const spyKeys = Object.keys(spy).filter((k) => k.startsWith("spy_up") || k.startsWith("excess") || k.startsWith("ret_"));
   const spyRows = (spyKeys.length ? spyKeys : ["excess_5", "excess_20"]).map((k) => `<dt>SPY ${label(k)}</dt><dd>${pct(spy[k])}</dd>`).join("");
   const recs = doc.verdict?.recommendation ? `<p class="small">${doc.verdict.recommendation}</p>` : "";
+  const method = doc.source === "frozen_forward" ? "Daily estimate from the frozen model" : "Walk-forward study snapshot";
   host.classList.remove("muted");
-  host.innerHTML = `<p class="small muted">As of ${doc.asof || "–"}. Walk-forward, purged and calibrated. Advisory only — the paper trader is still plain trend-following unless you change it.</p>
-    ${rec ? `<dl class="kv">${rows}</dl>` : `<p class="muted">No row for ${symbol} in the latest tape (the study universe is the core ETFs plus the watchlist).</p>`}
+  host.innerHTML = `<p class="small muted">As of ${doc.asof || "–"}. ${method}. Advisory only — the paper trader is still plain trend-following unless you change it.</p>
+    ${rec ? `<dl class="kv">${rows}</dl>${rec.coverage === "expanded_universe" ? '<p class="muted small">Expanded coverage. Calibration was measured on the study universe.</p>' : ""}` : `<p class="muted">No stock or ETF forecast for ${symbol} on this session.</p>`}
     <h3 class="small">Market</h3><dl class="kv">${spyRows || "<dt>SPY</dt><dd>–</dd>"}</dl>
     ${recs}`;
 }

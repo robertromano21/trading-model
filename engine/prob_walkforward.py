@@ -21,6 +21,7 @@ import shutil
 import sys
 import time
 from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
 
 import numpy as np
@@ -700,23 +701,60 @@ def run(skip_holdout=False, min_train=MIN_TRAIN, out_dir=None, mutate_swarm=True
 
 
 def latest_for_tool(args=None):
-    """Analyst-tool entry: latest calibrated probabilities, optionally for one ticker."""
+    """Read dated listed-security or spot-crypto forecasts by symbol."""
     args = args or {}
     path = Path(args.get("path") or pm.LATEST_PATH)
-    if not path.is_file():
-        return {"available": False, "reason": "No probability study yet. Run python research.py prob."}
-    doc = json.loads(path.read_text(encoding="utf-8"))
+    asset = args.get("asset") or "auto"
+    if asset not in ("auto", "listed", "spot"):
+        return {"available": False, "reason": "Use asset=listed or asset=spot to select an instrument class."}
+    listed, spot = {}, {}
+    if path.is_file():
+        study = path.read_bytes()
+        listed = {**json.loads(study), "source": "walk_forward_study", "assetClass": "listed"}
+        if path == pm.LATEST_PATH:
+            forward_path = path.with_name("prob_forward_latest.json")
+            try:
+                forward = json.loads(forward_path.read_bytes())
+            except (OSError, ValueError):
+                forward = {}
+            if (forward.get("studyVersion") == sha256(study).hexdigest() and
+                    (forward.get("asof") or "") > (listed.get("asof") or "")):
+                listed = {**forward, "assetClass": "listed"}
+    if path == pm.LATEST_PATH:
+        from crypto_data import COINS
+
+        try:
+            spot = json.loads(path.with_name("prob_spot_latest.json").read_bytes())
+        except (OSError, ValueError):
+            pass
+    else:
+        COINS = {}
     ticker = (args.get("ticker") or args.get("symbol") or "").strip().upper()
     tickers = args.get("tickers") or ([] if not ticker else [ticker])
     if isinstance(tickers, str):
         tickers = [tickers]
     tickers = [str(t).upper() for t in tickers if t]
-    if tickers:
-        wanted = {t: (doc.get("tickers") or {}).get(t) for t in tickers}
-        return {"asof": doc.get("asof"), "tickers": wanted, "spy": doc.get("spy"),
-                "metrics": doc.get("metrics"), "verdict": doc.get("verdict"),
-                "caveats": doc.get("caveats"), "available": True}
-    return {**doc, "available": True}
+    if not tickers:
+        doc = spot if asset == "spot" else listed
+        return {**doc, "available": bool(doc), **({"reason": "No probability forecast is saved for this asset class."} if not doc else {})}
+
+    classes = {t: "spot_crypto" if asset == "spot" or asset == "auto" and t in COINS else "listed" for t in tickers}
+    snapshots = {"spot_crypto": spot, "listed": listed}
+    wanted, unavailable = {}, {}
+    for symbol, asset_class in classes.items():
+        row = (snapshots[asset_class].get("tickers") or {}).get(symbol)
+        wanted[symbol] = {**row, "assetClass": asset_class} if row is not None else None
+        if row is None:
+            unavailable[symbol] = f"No {asset_class.replace('_', ' ')} forecast for this symbol and session."
+    used = set(classes.values())
+    if len(used) == 1:
+        doc = snapshots[next(iter(used))]
+        evidence = {key: doc[key] for key in ("asof", "source", "assetClass", "spy", "metrics", "verdict",
+                    "caveats", "studyAsOf", "liveTarget", "coverage") if key in doc}
+    else:
+        evidence = {"source": "mixed_assets", "asOfByAsset": {key: snapshots[key].get("asof") for key in sorted(used)},
+                    "metricsByAsset": {key: snapshots[key].get("metrics") for key in sorted(used)}}
+    return {**evidence, "tickers": wanted, "unavailable": unavailable, "available": any(bool(snapshots[key]) for key in used)}
 
 
 def main(argv=None):

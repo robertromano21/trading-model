@@ -34,7 +34,7 @@ export function dayBefore(date) {
 }
 const etNow = (now) => new Date(now).toLocaleString("sv-SE", { timeZone: "America/New_York" });
 
-export function createExperiments({ dataDir, quant = null, priceOf = async () => null, memory = null, log = () => {},
+export function createExperiments({ dataDir, quant = null, probabilityQuant = null, priceOf = async () => null, memory = null, log = () => {},
   suggestWizard = null,
   env = process.env, now = () => Date.now() } = {}) {
   const dir = join(dataDir, "Research", "experiments");
@@ -123,13 +123,20 @@ export function createExperiments({ dataDir, quant = null, priceOf = async () =>
     const warmup = a.start ? new Date(Date.parse(a.start) - 850 * 86400000).toISOString().slice(0, 10) : null;
     await slot();
     try {
-      const out = await quant.run("backtest", { family: a.strategy, params: engineParams(a.strategy, a.params), ...(a.tickers.length ? { tickers: a.tickers } : {}), end,
+      const args = { family: a.strategy, params: engineParams(a.strategy, a.params), ...(a.tickers.length ? { tickers: a.tickers } : {}), end,
         ...(a.wizard ? { wizard: true, initial_equity: a.equity, allocations: a.allocations,
-          ...(warmup ? { start: warmup, evaluation_start: a.start } : {}) } : {}) }, { timeoutMs: 300000 });
+          ...(warmup ? { start: warmup, evaluation_start: a.start } : {}) } : {}) };
+      const out = await quant.run("backtest", args, { timeoutMs: 300000 });
       if (!out.ok) return { ok: false, error: out.error?.message || "backtest failed", end };
       const r = out.result || {}, perf = r.performance || {};
       if (r.waiting) return { ok: false, error: "There are no completed price bars in this test window.", end };
-      return { ok: true, end: perf.end || end, evaluationStart: r.evaluationStart, sharpe: perf.sharpe ?? null, cagr: perf.cagr ?? null,
+      let probabilityComparison;
+      if (a.probabilityThreshold != null && probabilityQuant) {
+        const comparison = await probabilityQuant.run("compare_filter", { ...args, probability_threshold: a.probabilityThreshold },
+          { timeoutMs: 120000, threads: 1 });
+        probabilityComparison = comparison.ok ? comparison.result : { error: comparison.error?.message || "Probability comparison unavailable." };
+      }
+      return { ok: true, end: perf.end || end, probabilityComparison, evaluationStart: r.evaluationStart, sharpe: perf.sharpe ?? null, cagr: perf.cagr ?? null,
         totalReturn: perf.totalReturn ?? null, maxDrawdown: perf.maxDrawdown ?? null, vol: perf.volatility ?? perf.vol ?? null,
         trades: r.tradeStats?.trades ?? null, sessions: perf.sessions ?? null, monthlyEquity: r.monthlyEquity || {},
         provenance: r.provenance, costModel: r.costModel, execution: r.execution, annualTurnover: r.annualTurnover,
@@ -155,7 +162,7 @@ export function createExperiments({ dataDir, quant = null, priceOf = async () =>
       periods: [{ ...baseline, phase: "development", label: "Strategy lab backtest", start: baseline.evaluationStart, return: baseline.totalReturn, fills: baseline.trades }] },
     { output: run.id, provenance: baseline.provenance, selection: { method: "Interactive pre-holdout configuration" },
       trials: run.trialCounts, capital: { initial: design.equity },
-      metrics: { annualTurnover: baseline.annualTurnover, fillCount: baseline.trades },
+      metrics: { annualTurnover: baseline.annualTurnover, fillCount: baseline.trades, probabilityComparison: baseline.probabilityComparison },
       input: { source: "Local stock price panel", through: baseline.end },
       execution: { costs: baseline.costModel, fillTiming: baseline.execution }, benchmark: baseline.benchmarkSPY });
   }
@@ -183,11 +190,14 @@ export function createExperiments({ dataDir, quant = null, priceOf = async () =>
     };
     const start = isoDay("start"), end = isoDay("end"), cutoff = dayBefore(holdoutStartOf(dataDir));
     if (start && start >= (end || cutoff) || end && end > cutoff) throw err(400, `Use a start before the end, with an end on or before ${cutoff}.`);
-    return { name, strategy, equity, tickers, params, allocations, allocationMode: allocations ? "fixed" : "model", start, end, wizard: true };
+    const probabilityThreshold = body.probabilityThreshold == null ? null : Number(body.probabilityThreshold);
+    if (probabilityThreshold != null && !(probabilityThreshold >= 0.50 && probabilityThreshold <= 0.95))
+      throw err(400, "Use a probability threshold from 50% to 95%.");
+    return { name, strategy, equity, tickers, params, allocations, ...(probabilityThreshold != null && { probabilityThreshold }), allocationMode: allocations ? "fixed" : "model", start, end, wizard: true };
   }
   async function wizardBacktest(body) {
     const design = wizardDesign(body);
-    const configHashValue = configHash(design.strategy, design.tickers, { ...design.params, allocations: design.allocations, start: design.start, end: design.end });
+    const configHashValue = configHash(design.strategy, design.tickers, { ...design.params, allocations: design.allocations, start: design.start, end: design.end, ...(design.probabilityThreshold != null && { probabilityThreshold: design.probabilityThreshold }) });
     trial({ kind: "strategy", origin: "user_ui", strategy: design.strategy, tickers: design.tickers, params: design.params,
       configHash: configHashValue, holdoutLook: false, workflow: "wizard" });
     const baseline = await baselineFor(design);

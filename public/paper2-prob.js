@@ -39,7 +39,8 @@ async function loadProbStudy() {
         ${row("Deflated Sharpe prob (cumulative)", num(study.stats?.deflatedSharpeCumulative?.deflatedSharpeProbability))}
         ${row("SPA p vs TSMOM (holdout)", num(study.stats?.tests?.["tsmom_baseline:holdout"]?.spaP))}
         ${row("Holdout looks", study.holdoutLedger?.views ?? "–")}
-        ${row("SPY P(20d excess > 0)", pct(spyP.excess_20, 0))}
+        ${row("Forecast session", latest.asof || "–")}
+        ${row("SPY P(20d return > 0)", pct(spyP.ret_20_0p0, 0))}
       </table>
       <p>${v.recommendation || ""}</p>
       <p class="muted small">Calibration (pre-holdout fold means)</p>

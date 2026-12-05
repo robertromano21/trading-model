@@ -273,6 +273,80 @@ function refreshRegime() {
     .finally(() => { regimeRefresh = null; });
 }
 
+let probabilityRefresh;
+const probabilityStudyPath = join(dataDir, "Research", "prob_latest.json");
+const probabilityForwardPath = join(dataDir, "Research", "prob_forward_latest.json");
+const probabilityPackPath = join(dataDir, "Research", "prob_model", "frozen.json");
+
+function forwardProbabilities(studyVersion) {
+  try {
+    const snapshot = JSON.parse(readFileSync(probabilityForwardPath, "utf8"));
+    return snapshot.studyVersion === studyVersion ? snapshot : null;
+  } catch { return null; }
+}
+
+function refreshProbabilities() {
+  if (probabilityRefresh || job?.status === "running" || !existsSync(probabilityPackPath) || !existsSync(probabilityStudyPath)) return;
+  probabilityRefresh = Promise.resolve().then(async () => {
+    const through = availablePaperClose(dataDir, Date.now());
+    if (!through) return;
+    const study = readFileSync(probabilityStudyPath);
+    const studyVersion = createHash("sha256").update(study).digest("hex");
+    if (JSON.parse(study).asof >= through || forwardProbabilities(studyVersion)?.asof >= through) return;
+    const snapshot = await runEngine({ script: "refresh_probabilities.py", args: ["--through", through] });
+    if (snapshot?.asof !== through || snapshot.source !== "frozen_forward" || snapshot.studyVersion !== studyVersion) {
+      throw new Error("The probability model did not return a forecast for the requested session and study.");
+    }
+    if (createHash("sha256").update(readFileSync(probabilityStudyPath)).digest("hex") !== studyVersion) return;
+    writeProbabilitySnapshot(probabilityForwardPath, snapshot);
+    serverLog.info("Probability forecasts refreshed", { asOf: through, target: snapshot.liveTarget, symbols: Object.keys(snapshot.tickers).length });
+  }).catch((error) => serverLog.warn("Probability forecast refresh delayed", { error: error.message }))
+    .finally(() => { probabilityRefresh = null; });
+}
+
+function writeProbabilitySnapshot(path, snapshot) {
+  const temporary = path + "." + randomUUID() + ".tmp";
+  try {
+    writeFileSync(temporary, JSON.stringify(snapshot, null, 2) + "\n", { flag: "wx" });
+    renameSync(temporary, path);
+  } finally {
+    rmSync(temporary, { force: true });
+  }
+}
+
+let spotProbabilityRefresh;
+const spotProbabilityPath = join(dataDir, "Research", "prob_spot_latest.json");
+const spotCandleDir = resolve(root, process.env.CRYPTO_OUT || join(dataDir, "Research", "crypto"), "spot");
+
+function readSpotProbabilities() {
+  try { return JSON.parse(readFileSync(spotProbabilityPath, "utf8")); }
+  catch { return null; }
+}
+
+function refreshSpotProbabilities() {
+  if (spotProbabilityRefresh || job?.status === "running" || !existsSync(spotCandleDir)) return;
+  spotProbabilityRefresh = Promise.resolve().then(async () => {
+    const candles = readdirSync(spotCandleDir).filter((name) => /^[A-Z0-9]+\.csv$/.test(name)).sort();
+    if (!candles.length) return;
+    const inputStamp = candles.map((name) => name + ":" + statSync(join(spotCandleDir, name)).mtimeMs).join(",");
+    if (readSpotProbabilities()?.inputStamp === inputStamp) return;
+    const snapshot = await runEngine({ script: "crypto_probability.py" });
+    if (snapshot?.assetClass !== "spot_crypto" || !snapshot.asof || !snapshot.coverage?.scored) {
+      throw new Error("No dated spot-crypto forecast was returned.");
+    }
+    writeProbabilitySnapshot(spotProbabilityPath, { ...snapshot, inputStamp });
+    serverLog.info("Spot-crypto probability forecasts refreshed", { asOf: snapshot.asof, symbols: snapshot.coverage.scored });
+  }).catch((error) => serverLog.warn("Spot-crypto probability refresh delayed", { error: error.message }))
+    .finally(() => { spotProbabilityRefresh = null; });
+}
+
+
+function refreshDailyModels() {
+  refreshRegime();
+  refreshProbabilities();
+  refreshSpotProbabilities();
+}
+
 async function completeJob(options, id, kind) {
   let result;
   const isModel = kind === "strategies";
@@ -296,7 +370,7 @@ async function completeJob(options, id, kind) {
   }
   job = { ...job, status: result.status, finishedAt: new Date().toISOString(), result };
   if (!isModel && result.status !== "failed") strategySearch.wakePaper();
-  if (!isModel) refreshRegime();
+  if (!isModel) refreshDailyModels();
   const level = result.status === "failed" ? "error" : result.status === "partial" ? "warn" : "info";
   serverLog.log(level, `${jobLabels[kind]} finished`, {
     jobId: id, status: result.status, bars: result.barsCount ?? result.bars,
@@ -390,8 +464,18 @@ app.get("/api/research/summary", (_request, response) => sendResearchFile(
   response, "research_summary.json", "No research results yet. Run engine/research.py all."));
 app.get("/api/research/attribution", (_request, response) => sendResearchFile(
   response, "attribution.json", "No return attribution yet. Run engine/research.py attribution (or the Research: return attribution job)."));
-app.get("/api/research/probabilities", (_request, response) => sendResearchFile(
-  response, "prob_latest.json", "No probability study yet. Run engine/research.py prob (or the Research: probability walk-forward job)."));
+app.get("/api/research/probabilities", (request, response) => {
+  if (request.query.asset === "spot") {
+    const spot = readSpotProbabilities();
+    return spot ? response.json(spot) : response.status(404).json({ error: "No spot-crypto probability forecast yet." });
+  }
+  return sendResearchFile(
+  response, "prob_latest.json", "No probability study yet. Run engine/research.py prob (or the Research: probability walk-forward job).", (study) => {
+    const version = createHash("sha256").update(readFileSync(probabilityStudyPath)).digest("hex");
+    const forward = forwardProbabilities(version);
+    return { ...(forward?.asof > study.asof ? forward : { ...study, source: "walk_forward_study" }), assetClass: "listed" };
+  });
+});
 app.get("/api/research/prob-walkforward", (_request, response) => sendResearchFile(
   response, "prob_walkforward.json", "No probability walk-forward yet. Run engine/research.py prob."));
 app.get("/api/research/dollar-study", (_request, response) => sendResearchFile(
@@ -894,7 +978,8 @@ const voiceFeed = createVoiceFeed({ emit: alertsKit.emitAlert, listChat: (query)
 createAnalystScoring({ root, dataDir, python, log: (level, message, meta) => serverLog.log(level, message, { source: "analyst-scoring", ...meta }) }).mount(app);
 // Experiment PAPER accounts (ids 1000-9999; never the live paper config) and the analyst's adjudicated actions,
 // which call these same routes over loopback after an explicit Allow in the command console. See server/experiments.js.
-const experiments = createExperiments({ dataDir, quant: aiKit.quant, memory: aiKit.memory,
+const probabilityQuant = createQuantRunner({ root, python, dataDir, script: join(root, "engine", "probability_experiment.py") });
+const experiments = createExperiments({ dataDir, quant: aiKit.quant, probabilityQuant, memory: aiKit.memory,
   suggestWizard: aiKit.suggestWizard,
   priceOf: async (ticker) => {
     try { const q = (await workbench.quotes([ticker])).quotes?.[ticker]; if (q?.last > 0) return { price: q.last, source: "schwab" }; } catch { /* fall back to local history */ }
@@ -1003,9 +1088,9 @@ server.listen(port, host, () => {
   aiKit.actions?.attach({ baseUrl: `http://${host}:${port}` });
   // PRICES_SKIP_LAUNCH_SYNC=1 starts without the launch price sync (used for a side-by-side test server).
   if (process.env.PRICES_SKIP_LAUNCH_SYNC !== "1") syncPricesOnLaunch();
-  else refreshRegime();
-  const regimeTimer = setInterval(refreshRegime, 5 * 60_000);
-  regimeTimer.unref();
+  else refreshDailyModels();
+  const dailyModelTimer = setInterval(refreshDailyModels, 5 * 60_000);
+  dailyModelTimer.unref();
   autopilot.start();
   marketNews.start();
   strategySearch.start();

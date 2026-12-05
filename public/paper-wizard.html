@@ -35,12 +35,14 @@
   </fieldset>
   <div class="lab-fields"><label>Maximum positions<input name="positions" type="number" required min="1" max="20" value="5"></label>
   <label>Position cap (% of equity)<input name="positionCap" type="number" min="1" max="75" step="any" placeholder="Strategy default"></label></div>
+  <label>Test probability filter (%)<input name="probabilityThreshold" type="number" min="50" max="95" step="any" placeholder="Off"></label>
+  <p class="lab-caption">Compares the draft with and without the 20-session probability filter. Publishing uses the base draft.</p>
   <details><summary>Backtest dates</summary><div class="lab-fields"><label>First evaluation date<input name="start" type="date"></label><label>Last evaluation date<input name="end" type="date"></label></div></details>
   <p class="lab-caption">Bond and regime settings are available with both strategy sleeves enabled.</p>
 </form>
 <section class="lab-panel lab-results"><header><h2>Backtest results</h2><span id="lab-status" role="status" aria-live="polite"></span></header>
   <div id="lab-metrics" class="lab-metrics"></div><div class="lab-plot" id="lab-chart-wrap" hidden><canvas id="lab-chart" role="img" aria-label="Monthly backtest equity"></canvas></div>
-  <div id="lab-placement"></div><button type="button" id="lab-evidence" hidden>Download evidence JSON</button><div id="lab-runs"></div>
+  <div id="lab-probability"></div><div id="lab-placement"></div><button type="button" id="lab-evidence" hidden>Download evidence JSON</button><div id="lab-runs"></div>
 </section>
 </div>
 <section class="lab-panel" id="autonomous-research">

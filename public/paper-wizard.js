@@ -85,7 +85,8 @@ function design(validate = true) {
     params.include_bond_sleeve = fields.bonds.checked;
     params.regime_model = fields.regime.checked ? "hmm" : "fixed";
   } else if (strategy) Object.assign(params, trend.checked ? momentum : meanrev);
-  return { name: fields.name.value, equity: Number(fields.equity.value), tickers: fields.tickers.value, strategy, params, allocationMode: fields.allocationMode.value, start: fields.start.value, end: fields.end.value,
+  const probabilityThreshold = fields.probabilityThreshold.value ? Number(fields.probabilityThreshold.value) / 100 : null;
+  return { probabilityThreshold, name: fields.name.value, equity: Number(fields.equity.value), tickers: fields.tickers.value, strategy, params, allocationMode: fields.allocationMode.value, start: fields.start.value, end: fields.end.value,
     allocations: Object.fromEntries(universe().map((ticker) => [ticker, (weightValues[ticker] || 0) / 100])) };
 }
 
@@ -94,6 +95,7 @@ function restore(run) {
   const m = (key) => params[`tsmom.${key}`] ?? params[key];
   const r = (key) => params[`meanrev.${key}`] ?? params[key];
   const values = { name, equity, tickers: tickers.join(", "), trend: strategy !== "meanrev", reversal: strategy !== "tsmom",
+    probabilityThreshold: run.design.probabilityThreshold == null ? "" : run.design.probabilityThreshold * 100,
     reserve: Number(((1 - params.gross_cap) * 100).toFixed(8)), positions: params.max_positions, allocationMode: run.design.allocationMode || "model", start: run.design.start || "", end: run.design.end || "",
     weightValues: Object.fromEntries(Object.entries(run.design.allocations ?? {}).map(([ticker, value]) => [ticker, value * 100])),
     bonds: params.include_bond_sleeve === true, regime: params.regime_model === "hmm",
@@ -114,6 +116,12 @@ function redraw() {
   const metric = (title, value) => { const box = el("div"); box.className = "lab-metric"; box.append(el("small", title), el("b", value)); return box; };
   $("lab-metrics").replaceChildren(...(summary ? [metric("Net return", percent(summary.totalReturn)), metric("Sharpe", decimal(summary.sharpe)),
     metric("Max drawdown", percent(summary.maxDrawdown)), metric("SPY benchmark", percent(summary.benchmarkSPY?.totalReturn))] : [el("p", "Run a backtest to see how your design performed.")]));
+  const comparedProbability = summary?.probabilityComparison;
+  $("lab-probability").textContent = comparedProbability?.error || (comparedProbability ?
+    "Probability comparison " + comparedProbability.start + " to " + comparedProbability.end +
+    ". Base return " + percent(comparedProbability.baseline.totalReturn) + " · Filtered return " + percent(comparedProbability.filtered.totalReturn) +
+    " · Threshold " + percent(comparedProbability.threshold) + " · " + comparedProbability.coveredSignals + "/" + comparedProbability.totalSignals +
+    " eligible position-days had a forecast. Missing forecasts stayed in cash for the filtered run." : "");
   $("lab-placement").textContent = summary ? `${summary.evaluationStart ?? ""} through ${summary.end} · Pre-holdout sample. ${selected.placement ? `Sharpe rank ${selected.placement.rank} of ${selected.placement.total} in the matched sample.` : "Ranking requires a published run with matching dates, capital, inputs and execution."}` : "";
   $("lab-evidence").hidden = !selected?.evidenceManifest;
   const checked = runs.filter((run) => compared.has(run.id));

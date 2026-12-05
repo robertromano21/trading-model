@@ -15,6 +15,7 @@ export const LAB_FIELDS = Object.freeze({
   exitZ: "Mean-reversion exit z-score (-1 to 2, above entryZ)",
   hold: "Mean-reversion maximum holding sessions (1–60)",
   atr: "Mean-reversion stop in ATR multiples (0.5–8)",
+  probabilityThreshold: "Test a 20-session positive-return probability filter in a paired backtest, percent from 50 to 95",
   reserve: "Cash reserve in percent (25–95)",
   positions: "Maximum number of positions (1–20)",
   positionCap: "Maximum percent of equity per position (1–75)",
@@ -29,7 +30,7 @@ const text = (value) => String(value ?? "").trim();
 const ranges = {
   fast: [5, 300, true], slow: [10, 400, true], momentumVol: [1, 50], lookback: [5, 125, true],
   entryZ: [-5, -0.5], exitZ: [-1, 2], hold: [1, 60, true], atr: [0.5, 8], reserve: [25, 95],
-  positions: [1, 20, true], positionCap: [1, 75], volWindow: [20, 200, true], regimePercentile: [5, 95],
+  probabilityThreshold: [50, 95], positions: [1, 20, true], positionCap: [1, 75], volWindow: [20, 200, true], regimePercentile: [5, 95],
 };
 const choices = {
   trend: ["true", "false"], reversal: ["true", "false"], bonds: ["true", "false"], regime: ["true", "false"],

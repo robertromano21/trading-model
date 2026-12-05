@@ -110,6 +110,33 @@ async function renderChart() {
   }
 }
 
+let probabilityView, probabilityFetchedAt = 0;
+async function renderProbabilities(model) {
+  if (!probabilityView || Date.now() - probabilityFetchedAt > 60_000) {
+    probabilityFetchedAt = Date.now();
+    probabilityView = Promise.all(["", "?asset=spot"].map((query) =>
+      fetch("/api/research/probabilities" + query).then((r) => r.ok ? r.json() : null).catch(() => null)));
+  }
+  const [listed, spot] = await probabilityView;
+  const caption = $("model-probability-date"), list = $("model-probabilities");
+  const holdings = model.positions || [];
+  const spotFamily = ["crypto", "intraday"].includes(model.family);
+  const spotSymbols = new Set([model.settings?.coins, model.settings?.coin,
+    ...holdings.filter((position) => spotFamily || position.assetType === "CRYPTO").map((position) => position.ticker)]
+    .flat().filter((value) => typeof value === "string").map((value) => value.toUpperCase()));
+  const symbols = new Set([model.settings?.tickers, model.settings?.symbols, [...spotSymbols],
+    ...holdings.map((position) => position.ticker)].flat().filter((value) => typeof value === "string")
+    .map((value) => value.toUpperCase()).slice(0, 60));
+  caption.textContent = "Estimated chance of a positive 20-session return. Spot crypto uses UTC calendar days.";
+  list.replaceChildren(...[...symbols].flatMap((symbol) => {
+    const isSpot = spotFamily || spotSymbols.has(symbol), snapshot = isSpot ? spot : listed;
+    const entry = snapshot?.tickers?.[symbol], value = entry?.ret_20_0p0;
+    return [el("dt", symbol + (isSpot ? " · Spot" : "")), el("dd", Number.isFinite(value) ?
+      pct(value) + " · " + entry.date + (entry.coverage === "expanded_universe" ? " · expanded coverage" : "") : "No forecast")];
+  }));
+  if (!symbols.size) list.append(el("dd", "No current positions or configured symbols to show."));
+}
+
 function render(model, firstLoad) {
   $("model-name").textContent = model.name;
   document.title = `${model.name} · Trading Model`;
@@ -181,6 +208,7 @@ function render(model, firstLoad) {
   }
   $("model-evidence").replaceChildren(...model.evidence.flatMap(({ label, value }) => [el("dt", label),
     el("dd", typeof value === "number" ? num(value) : String(value))]));
+  void renderProbabilities(model);
   $("model-config").textContent = JSON.stringify(model.settings ?? {}, null, 2);
   if (model.accounting) {
     const a = model.accounting;

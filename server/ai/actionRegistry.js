@@ -217,6 +217,7 @@ export const INTERNAL = Object.freeze({
   "POST /api/ai/actions/cancel": "cancel chip", "GET /api/ai/actions/jobs": "analyst job list",
   "POST /api/ai/brief": "selected ticker or strategy review",
   "GET /api/ai/formulas": "formula library display", "GET /api/ai/tools/log/:id": "tool execution log display",
+  "GET /api/market-news": "read-only dashboard news feed",
   "GET /api/chart-references": "chart-link resolution", "GET /api/macro/series/:id": "macro chart data",
   "GET /api/crypto/intraday": "published intraday paper status", "GET /api/crypto/quote/:coin": "crypto chart mark",
   "GET /api/paper/models": "paper leaderboard", "GET /api/paper/models/:family/:id": "paper model page",
