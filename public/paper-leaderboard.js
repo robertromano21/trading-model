@@ -26,7 +26,8 @@ const metrics = [
 const percent = new Intl.NumberFormat("en-US", { style: "percent", maximumFractionDigits: 2, minimumFractionDigits: 2 });
 const money = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 0 });
 let sort = "dailyReturn", descending = true;
-let generated = null, offset = 0, loading = null, changing = false;
+let generated = null, offset = 0, loading = null, searchTimer = null;
+let searchStatus = null, statusLoading = null, changing = false;
 const el = (name, text) => { const n = document.createElement(name); if (text != null) n.textContent = text; return n; };
 
 function cell(row, text, sub) {
@@ -93,8 +94,8 @@ function show() {
 }
 
 function showSearchStatus() {
-  if (!generated) return;
-  const { enabled, forcedOff, pool, campaign, counts, total, waiting, lastComplete, lastFailure, paper } = generated;
+  if (!searchStatus) return;
+  const { enabled, forcedOff, pool, campaign, counts, total, waiting, lastComplete, lastFailure, paper } = searchStatus;
   toggle.disabled = !!forcedOff || changing;
   toggle.textContent = enabled ? "Pause search" : "Resume search";
   const done = (counts.complete ?? 0) + (counts.failed ?? 0);
@@ -134,11 +135,13 @@ function showSearchStatus() {
 }
 
 async function loadGenerated(force = false) {
-  if (loading && !force) return;
+  if ((loading || searchTimer) && !force) return;
+  clearTimeout(searchTimer);
+  searchTimer = null;
   loading?.abort();
   const ctrl = loading = new AbortController();
   const params = new URLSearchParams({
-    scope: "all", sort, direction: descending ? "desc" : "asc", offset, query: search.value,
+    view: "rankings", scope: "all", sort, direction: descending ? "desc" : "asc", offset, query: search.value,
     family: dynamicFilter?.checked ? "dynamic" : "", minCagr: dynamicFilter?.checked ? "" : growth.value,
     holdings: holdings.filter((box) => box.checked).map((box) => box.value).join(","), archived: archive?.checked ? "1" : "0", limit: 30,
   });
@@ -149,13 +152,31 @@ async function loadGenerated(force = false) {
     if (ctrl.signal.aborted) return;
     const tableChanged = JSON.stringify(generated?.models) !== JSON.stringify(data.models) ||
       generated?.offset !== data.offset || generated?.found !== data.found || generated?.returnSession !== data.returnSession ||
-      generated?.dynamicOnly !== data.dynamicOnly;
+      generated?.dynamicOnly !== data.dynamicOnly || note.dataset.unavailable === "true";
     generated = data;
-    showSearchStatus();
+    delete note.dataset.unavailable;
     if (force || tableChanged) show();
   } catch (error) {
-    if (!ctrl.signal.aborted) generatedStatus.textContent = `Strategy search status unavailable. ${error.message}`;
+    if (!ctrl.signal.aborted) {
+      note.dataset.unavailable = "true";
+      note.textContent = `Rankings unavailable. ${error.message}`;
+    }
   } finally { if (loading === ctrl) loading = null; }
+}
+
+async function loadSearchStatus() {
+  if (statusLoading || changing) return;
+  const ctrl = statusLoading = new AbortController();
+  try {
+    const response = await fetch("/api/paper/generated?view=status", { signal: ctrl.signal, cache: "no-store" });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const status = await response.json();
+    if (ctrl.signal.aborted) return;
+    searchStatus = status;
+    showSearchStatus();
+  } catch (error) {
+    if (!ctrl.signal.aborted) generatedStatus.textContent = `Strategy search status unavailable. ${error.message}`;
+  } finally { if (statusLoading === ctrl) statusLoading = null; }
 }
 
 if (dynamicToggle && dynamicStatus) {
@@ -203,7 +224,11 @@ if (board) {
     offset = 0;
     void loadGenerated(true);
   };
-  search.addEventListener("input", applyFilters);
+  search.addEventListener("input", () => {
+    clearTimeout(searchTimer);
+    loading?.abort();
+    searchTimer = setTimeout(applyFilters, 300);
+  });
   archive?.addEventListener("change", applyFilters);
   dynamicFilter?.addEventListener("change", () => {
     growth.disabled = dynamicFilter.checked;
@@ -216,19 +241,31 @@ if (board) {
     }
     applyFilters();
   });
-  previous.addEventListener("click", () => { offset = Math.max(0, offset - generated.limit); void loadGenerated(true); });
-  next.addEventListener("click", () => { offset += generated.limit; void loadGenerated(true); });
+  previous.addEventListener("click", () => {
+    if (searchTimer) return applyFilters();
+    offset = Math.max(0, offset - generated.limit);
+    void loadGenerated(true);
+  });
+  next.addEventListener("click", () => {
+    if (searchTimer) return applyFilters();
+    offset += generated.limit;
+    void loadGenerated(true);
+  });
   toggle.addEventListener("click", async () => {
+    if (!searchStatus || changing) return;
     changing = true;
     toggle.disabled = true;
+    statusLoading?.abort();
     try {
-      const result = await fetch("/api/paper/generated/settings", { method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ enabled: !generated.enabled }) });
+      const result = await fetch("/api/paper/generated/settings?view=status", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: !searchStatus.enabled }) });
       if (!result.ok) throw new Error(`HTTP ${result.status}`);
-      await loadGenerated(true);
+      searchStatus = await result.json();
+      showSearchStatus();
     } catch (error) { generatedStatus.textContent = `Could not change the strategy search. ${error.message}`; }
-    finally { changing = false; toggle.disabled = !generated || generated.forcedOff; }
+    finally { changing = false; toggle.disabled = !searchStatus || searchStatus.forcedOff; }
   });
-  void loadGenerated();
+  void loadGenerated().then(loadSearchStatus);
   setInterval(() => { if (!document.hidden) void loadGenerated(); }, 5000);
+  setInterval(() => { if (!document.hidden) void loadSearchStatus(); }, 30000);
 }

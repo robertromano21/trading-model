@@ -2,7 +2,8 @@ import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { basename, join, resolve } from "node:path";
+import { createPrivateDashboard } from "./private-dashboard.js";
+import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import express from "express";
@@ -40,7 +41,12 @@ import { createQuantRunner } from "./ai/quant.js";
 import { createAutonomousResearch } from "./autonomous-research.js";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const localEnv = join(root, ".env.local");
+
+if (existsSync(join(root, ".trading-model-host")) &&
+    (process.env.COMPUTERNAME?.toUpperCase() !== "MSI" || process.env.TRADING_SHARED_HOST !== "1")) {
+  throw new Error("This shared checkout runs on MSI. Start it with start-host.ps1 on MSI.");
+}
+const localEnv = resolve(process.env.TRADING_ENV_FILE || join(root, ".env.local"));
 if (existsSync(localEnv)) process.loadEnvFile(localEnv);
 const serverVersion = createHash("sha256").update(readFileSync(fileURLToPath(import.meta.url))).digest("hex");
 const publicDir = join(root, "public");
@@ -112,12 +118,15 @@ let backtestRegistry;
 let activeBacktest = false;
 let syncingDividends = false;
 
+const privateAccess = createPrivateDashboard({ settingsPath: process.env.PRICES_PRIVATE_ACCESS_FILE, localAuthorities: allowedHosts });
+
 function localHost(request) {
-  return allowedHosts.has(request.headers.host);
+  return Boolean(privateAccess.origin(request));
 }
 
 function sameOrigin(request) {
-  return request.headers.origin === `http://${request.headers.host}`;
+  const origin = privateAccess.origin(request);
+  return Boolean(origin) && request.headers.origin === origin;
 }
 
 function parseDate(value) {
@@ -413,13 +422,14 @@ function syncPricesOnLaunch(response) {
 app.disable("x-powered-by");
 app.use(logKit.requestIds);
 app.use((request, response, next) => {
-  if (!localHost(request)) {
-    response.status(403).json({ error: "Use the local dashboard address." });
+  const access = privateAccess.origin(request);
+  if (!access || !privateAccess.permits(request, access)) {
+    response.status(403).json({ error: "Dashboard access denied." });
     return;
   }
   response.set({
     "Content-Security-Policy": "default-src 'self'; connect-src 'self' ws://localhost:" + port +
-      " ws://127.0.0.1:" + port + "; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+      " ws://127.0.0.1:" + port + (access.startsWith("https://") ? access.replace("https://", " wss://") : "") + "; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
     "X-Content-Type-Options": "nosniff",
   });
   if (request.path.startsWith("/api/")) {
@@ -433,7 +443,9 @@ app.use((request, response, next) => {
   next();
 });
 
-app.get("/api/health", (_request, response) => response.json({ service: "prices-dashboard", serverVersion }));
+app.get("/api/health", (request, response) => response.json({ service: "prices-dashboard", serverVersion,
+  ...(privateAccess.origin(request)?.startsWith("http://") ? { projectDir: resolve(root) } : {}),
+}));
 app.get("/api/status", (_request, response) => response.json({
   job,
   dataDir,
@@ -709,7 +721,11 @@ function strategies() {
 }
 
 app.get("/api/strategies", async (_request, response) => {
-  response.json(await strategies());
+  const registry = await strategies();
+  const saved = experiments.backtestDesigns().map(({ id, name, tickers, start, end, maxEnd, equity }) => ({
+    id, name, parameters: {}, native: true, savedDesign: { tickers, start, end, maxEnd, equity },
+  }));
+  response.json({ ...registry, strategies: [...registry.strategies, ...saved] });
 });
 
 app.get("/api/universe", async (_request, response) => {
@@ -749,7 +765,7 @@ paperPromotion.mount(app);
 // Manual, user-confirmed Schwab orders only (ticket -> preview -> Confirm); OFF by default. See server/live-trading.js.
 createLiveTrading({ root, dataDir, log: serverLog }).mount(app);
 // Ticker charts, real-time Schwab quotes (market data only), data health and allow-listed research jobs. See server/workbench.js.
-const workbench = createWorkbench({ root, dataDir, python, requestId: logKit.currentRequestId,
+const workbench = createWorkbench({ root, dataDir, python, envFile: localEnv, requestId: logKit.currentRequestId,
   log: (level, message, meta) => serverLog.log(level, message, { source: "workbench", ...meta }) });
 workbench.mount(app);
 const dynamicPaper = createDynamicPaper({ dataDir, loadSession: createSessionClock(python),
@@ -769,9 +785,9 @@ app.post("/api/paper/dynamic/settings", (request, response) => {
   response.json(dynamicPaper.configure(request.body.enabled));
 });
 // Our macro nowcasts (raw data only) + FRED key status/save/test. Refresh is spawned detached.
-createNowcastRoutes({ root, dataDir, python, log: (level, message, meta) => serverLog.log(level, message, { source: "nowcast", ...meta }) }).mount(app);
+createNowcastRoutes({ root, dataDir, python, envFile: localEnv, log: (level, message, meta) => serverLog.log(level, message, { source: "nowcast", ...meta }) }).mount(app);
 // Massive API key status/save/test (Data keys card). Saved to .env.local; never sent back to the browser.
-createMassiveKeyRoutes({ root, log: (level, message, meta) => serverLog.log(level, message, { source: "keys", ...meta }),
+createMassiveKeyRoutes({ root, envFile: localEnv, log: (level, message, meta) => serverLog.log(level, message, { source: "keys", ...meta }),
   onChange: () => { hasApiKey = Boolean(process.env.MASSIVE_API_KEY?.trim()); } }).mount(app);
 // Options chains / payoff analytics and the options PAPER book (market data + local files only). See server/options.js.
 createOptions({ root, dataDir, python, log: (level, message, meta) => serverLog.log(level, message, { source: "options", ...meta }) }).mount(app);
@@ -823,14 +839,34 @@ app.post("/api/adx-summary/forward-returns", async (request, response) => {
 });
 
 app.post("/api/backtest", async (request, response) => {
-  const { strategy, mode, tickers, startDate, endDate, includeDividends = false, params = {}, costs = {} } = request.body ?? {};
+  const { strategy: selectedStrategy, startDate, endDate, testStartDate = null, adxFilters, exitLimits,
+    params = {} } = request.body ?? {};
+  const design = typeof selectedStrategy === "string" && selectedStrategy.startsWith("lab:")
+    ? experiments.backtestDesigns().find(({ id }) => id === selectedStrategy) : undefined;
+  if (typeof selectedStrategy === "string" && selectedStrategy.startsWith("lab:") && !design) {
+    return response.status(400).json({ error: "This Strategy Lab design is no longer available." });
+  }
+  if (design && endDate > design.maxEnd) {
+    return response.status(400).json({ error: `Choose an end date on or before ${design.maxEnd} for this Strategy Lab design.` });
+  }
+  const strategy = design?.strategy ?? selectedStrategy;
+  const mode = design ? "portfolio" : request.body?.mode;
+  const tickers = design?.tickers ?? request.body?.tickers;
+  const includeDividends = design ? true : request.body?.includeDividends ?? false;
+  const costs = design ? { initialCapital: design.equity } : request.body?.costs ?? {};
   const first = parseDate(startDate);
   const last = parseDate(endDate);
-  if (!["single", "portfolio"].includes(mode) || !Array.isArray(tickers) ||
-      (mode === "single" && tickers.length !== 1) || new Set(tickers).size !== tickers.length ||
+  const split = parseDate(testStartDate);
+  if (!["single", "portfolio", "sp500"].includes(mode) || !Array.isArray(tickers) ||
+      (mode === "single" && tickers.length !== 1) || (mode === "sp500" && tickers.length) || new Set(tickers).size !== tickers.length ||
       tickers.some((ticker) => typeof ticker !== "string" || !/^[A-Z0-9][A-Z0-9.-]{0,63}$/.test(ticker)) ||
-      first === null || last === null || first >= last || typeof includeDividends !== "boolean") {
+      first === null || last === null || first >= last ||
+      (testStartDate !== null && (split === null || split <= first || split >= last)) || typeof includeDividends !== "boolean") {
     response.status(400).json({ error: "Choose valid tickers, dates, and dividend settings." });
+    return;
+  }
+  if (strategy === "adx_summary" && (mode !== "sp500" || split === null || !Array.isArray(adxFilters?.columns))) {
+    response.status(400).json({ error: "Choose a test start date and use the ADX Summary filters on the S&P 500." });
     return;
   }
   const registry = await strategies();
@@ -846,16 +882,21 @@ app.post("/api/backtest", async (request, response) => {
   activeBacktest = true;
   const id = randomUUID();
   const start = Date.now();
-  const options = { strategy, mode, tickers, startDate, endDate, includeDividends, params, costs };
-  serverLog.info("Backtest started", { jobId: id, strategy, mode, tickerCount: tickers.length, startDate, endDate, includeDividends });
+  const options = { strategy, mode, tickers, startDate, endDate, testStartDate, includeDividends, params, costs, adxFilters, exitLimits };
+  if (design) options.nativeDesign = { name: design.name, params: design.params, allocations: design.allocations };
+  serverLog.info("Backtest started", { jobId: id, strategy, mode, tickerCount: tickers.length, startDate, endDate, testStartDate, includeDividends });
   try {
     const result = await runEngine({ script: "backtester.py", options, id });
     if (result?.status === "failed") {
       serverLog.warn("Backtest failed", { jobId: id, durationMs: Date.now() - start, error: result.message });
       response.status(result.errorType === "validation" ? 400 : 500).json({ error: result.message });
-    } else if (result?.status === "complete" && result.runId && Array.isArray(result.trades) && Array.isArray(result.equityCurve)) {
+    } else if (result?.status === "complete" && result.runId) {
+      const periods = split === null ? [result] : [result.training, result.test];
+      if (!periods.every((period) => Array.isArray(period?.trades) && Array.isArray(period.equityCurve ?? period.returnCurve))) {
+        throw new Error("Python returned an unexpected backtest period.");
+      }
       serverLog.info("Backtest finished", { jobId: id, runId: result.runId, durationMs: Date.now() - start,
-        symbols: result.symbolCount, trades: result.trades.length });
+        symbols: periods.map(({ symbolCount }) => symbolCount), trades: periods.map(({ trades }) => trades.length) });
       response.json(result);
     } else {
       throw new Error("Python returned an unexpected backtest result.");
@@ -950,13 +991,30 @@ app.post("/api/browser-logs", (request, response) => {
 
 // AI analyst (server/ai): Q&A, command prompt, red/green flags and the paper-trader advisory file. Advisory only.
 const aiKit = mountAi(app, { root, dataDir, python, paperModels, log: (level, message, meta) => serverLog.log(level, message, meta) });
+const frozenPaperRunners = new Map();
+const frozenPaperRuntimes = resolve(process.env.TRADING_FROZEN_RUNTIME_FILE || join(root, ".runtime", "generated-paper-runtimes.json"));
+if (existsSync(frozenPaperRuntimes)) {
+  try {
+    const runtimes = JSON.parse(readFileSync(frozenPaperRuntimes, "utf8"));
+    for (const [implementation, executable] of Object.entries(runtimes)) {
+      if (!/^[a-f0-9]{64}$/.test(implementation) || typeof executable !== "string" || !executable.trim()) {
+        throw new Error("Expected a frozen implementation hash and a Python executable path.");
+      }
+      frozenPaperRunners.set(implementation, createQuantRunner({ root, dataDir, executable: resolve(dirname(dirname(frozenPaperRuntimes)), executable) }));
+    }
+  } catch (error) {
+    frozenPaperRunners.clear();
+    serverLog.warn("Could not configure frozen paper Python runtimes", { error: error.message });
+  }
+}
 const strategySearch = createStrategySearch({ dataDir, quant: aiKit.quant, lastEntryReplay: true, workers: 12,
+  paperQuant: { run: (op, args, options) => (frozenPaperRunners.get(args.expected_implementation) ?? aiKit.quant).run(op, args, options) },
   workload: () => {
     if (activeBacktest) return { limit: 0, reason: "Waiting for the manual backtest" };
     if (job?.status === "running" && !job.startup) return { limit: 0, reason: `Waiting for ${jobLabels[job.kind] || "the data job"}` };
     const task = autopilot.activeTask();
     if (task === "swing") return { limit: 2, paper: false, reason: "Swing paper is running" };
-    const reasons = { daytrade_watch: "stock intraday watch", crypto_intraday: "crypto intraday update",
+    const reasons = { daytrade_watch: "stock intraday watch", crypto_intraday: "crypto intraday update", crypto_daily: "crypto daily catch-up",
       daytrade_close: "day-trader close", schwab_daily: "Schwab daily backfill", feed: "decision feed" };
     return task ? { limit: 0, reason: `Waiting for ${reasons[task] ?? "Autopilot"}` } : {};
   },
@@ -971,9 +1029,30 @@ app.get("/api/paper/models/:family/:id/prior-ledger.json", (request, response) =
   if (!original) return response.status(404).json({ error: "This strategy has no prior paper ledger." });
   response.attachment(`paper-${family}-${id}-prior-ledger.json`).json(original);
 });
+let leaderboardSummaries;
 app.get("/api/paper/generated", (request, response) => {
-  const others = request.query.scope === "all" ? paperModelSummaries() : null;
-  response.json(strategySearch.list(request.query, others));
+  const start = performance.now();
+  if (request.query.view === "status") {
+    const status = strategySearch.status();
+    response.set("Server-Timing", `status;dur=${(performance.now() - start).toFixed(1)}`).json(status);
+    return;
+  }
+  const timings = [];
+  let others = null;
+  if (request.query.scope === "all") {
+    const cached = start < (leaderboardSummaries?.expires ?? 0);
+    if (!cached) {
+      const models = paperModelSummaries();
+      leaderboardSummaries = { models, expires: performance.now() + 5000 };
+    }
+    others = leaderboardSummaries.models;
+    timings.push(`summaries;dur=${(performance.now() - start).toFixed(1)};desc="${cached ? "cache hit" : "cache miss"}"`);
+  }
+  const beforeRows = performance.now();
+  const includeStatus = request.query.view !== "rankings";
+  const result = strategySearch.list(request.query, others, { includeStatus });
+  timings.push(`${includeStatus ? "leaderboard" : "rankings"};dur=${(performance.now() - beforeRows).toFixed(1)}`);
+  response.set("Server-Timing", timings.join(", ")).json(result);
 });
 app.get("/api/paper/generated/:id/prior-ledgers.json", (request, response) => {
   const ledgers = strategySearch.priorLedgers(request.params.id);
@@ -982,7 +1061,7 @@ app.get("/api/paper/generated/:id/prior-ledgers.json", (request, response) => {
 });
 app.post("/api/paper/generated/settings", (request, response) => {
   if (typeof request.body?.enabled !== "boolean") return response.status(400).json({ error: "Choose whether to run the search." });
-  response.json(strategySearch.configure(request.body.enabled));
+  response.json(strategySearch.configure(request.body.enabled, { statusOnly: request.query.view === "status" }));
 });
 const autonomousResearch = createAutonomousResearch({ dataDir, quant: aiKit.quant, legacy: true,
   log: (level, message, meta) => serverLog.log(level, message, { source: "autonomous-research", ...meta }) });
@@ -997,7 +1076,7 @@ createAnalystScoring({ root, dataDir, python, log: (level, message, meta) => ser
 // which call these same routes over loopback after an explicit Allow in the command console. See server/experiments.js.
 const probabilityQuant = createQuantRunner({ root, python, dataDir, script: join(root, "engine", "probability_experiment.py") });
 const experiments = createExperiments({ dataDir, quant: aiKit.quant, probabilityQuant, memory: aiKit.memory,
-  suggestWizard: aiKit.suggestWizard,
+  suggestWizard: aiKit.suggestWizard, analystReplies: aiKit.replies,
   priceOf: async (ticker) => {
     try { const q = (await workbench.quotes([ticker])).quotes?.[ticker]; if (q?.last > 0) return { price: q.last, source: "schwab" }; } catch { /* fall back to local history */ }
     const bar = aiKit.prices?.bars(ticker, 1)?.[0];
@@ -1111,6 +1190,15 @@ server.listen(port, host, () => {
   autopilot.start();
   marketNews.start();
   strategySearch.start();
+  Promise.all([...frozenPaperRunners].map(async ([implementation, runner]) => {
+    const probe = createQuantRunner({ root, dataDir, executable: runner.python,
+      script: join(root, "engine", "verify_generated_paper_runtime.py") });
+    const verified = await probe.run("verify", { implementation }, { timeoutMs: 30_000, threads: 1 });
+    if (verified.ok && verified.result?.implementation === implementation) return implementation;
+    serverLog.warn("Frozen paper engine is unavailable at startup", { implementation, error: verified.error?.message });
+    return null;
+  })).then((implementations) => strategySearch.recoverFrozenPaper(implementations.filter(Boolean)))
+    .catch((error) => serverLog.warn("Could not reconcile frozen generated paper accounts at startup", { error: error.message }));
   dynamicPaper.start();
   legacyPaper.start();
   try { macroCalendar.startWatcher(); } catch (error) {

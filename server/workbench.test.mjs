@@ -101,13 +101,19 @@ test("reauthorization needs app keys and redacts them from its output", async ()
     spawnImpl: fakeSpawn(calls, { out: (args) => (args.includes("schwab_reauth.py") ? "opening https://x/auth?client_id=APPKEY1234567890&code=abcdefgh\nDONE\n" : "") }) });
   await assert.rejects(wb.startReauth(), /app key/);
   wb.saveAppKeys("APPKEY1234567890", "SECRET123456");
-  await wb.startReauth();
+  assert.equal(wb.schwabStatus().setupNeeded, false);
+  const attempts = [wb.startReauth(), wb.startReauth()];
+  assert.equal(wb.schwabStatus().authInProgress, true);
+  assert.match(wb.schwabStatus().reason, /browser callback/);
+  const [first, second] = await Promise.all(attempts);
+  assert.equal(first.job.id, second.job.id);
   await new Promise((r) => setTimeout(r, 20));
   const view = wb.reauthView();
   assert.equal(view.job.status, "complete");
+  assert.equal(view.token.authInProgress, false);
   const lines = view.job.lines.join("\n");
   assert.ok(!lines.includes("APPKEY1234567890") && !lines.includes("abcdefgh"));
-  assert.ok(calls.some((c) => c.args.includes("schwab_reauth.py")));
+  assert.equal(calls.filter((c) => c.args.includes("schwab_reauth.py")).length, 1);
 });
 
 test("log kit redacts secrets, compacts and filters streams", async () => {
@@ -167,7 +173,7 @@ test("autopilot runs only paper scripts, feeds the chat log, and a failing memor
     "dollar_study.py", "macro_service.py", "black_swan.py", "options_data.py", "options_paper.py"]);
   assert.equal(record.memory.status, "ok");
   assert.equal(record.memory.failed, 1);
-  for (const task of Object.values(TASKS)) for (const [script] of task.steps) assert.ok(["analyst_scoring.py", "paper_trader.py", "daytrader.py", "schwab_daily.py", "crypto_intraday.py"].includes(script));
+  for (const task of Object.values(TASKS)) for (const [script] of task.steps) assert.ok(["analyst_scoring.py", "paper_trader.py", "daytrader.py", "schwab_daily.py", "crypto_intraday.py", "crypto_paper.py"].includes(script));
 });
 
 test("autopilot advances autonomous research only after a successful swing run", async () => {

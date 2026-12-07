@@ -19,6 +19,7 @@ import { createCodeInterpreter } from "./code-interpreter.js";
 import { formulaReference } from "./formula-reference.js";
 import { createActions, ADJUDICATION } from "./actions.js";
 import { cleanLabChanges, LAB_FIELDS } from "../../public/strategy-lab-fields.js";
+import { createAnalystReplies } from "./replies.js";
 import { isBottomQuestion } from "./bottom-request.js";
 import { createWebSearch } from "./web-search.js";
 import { webSearchQuery } from "../../public/analyst-web.js";
@@ -29,6 +30,7 @@ const cleanTickers = (list) => [...new Set((Array.isArray(list) ? list : String(
 
 function resultFallback(result) {
   const label = result.label || "The data lookup";
+  if (result.action === "PAPER2_DRIFT") return result.answer;
   if (result.run?.ok === false) return `The ${label} check failed. ${result.run.error?.message || "The tool returned no result."}`;
   if (result.run?.tool === "CALCULATOR" && result.run.ok) {
     return `Evaluating \`${result.run.result.expression}\` gives ${result.run.result.value}.`;
@@ -82,6 +84,7 @@ async function explainResult({ models, fetchImpl, question, result, modelId }) {
 export function createAi({ root, dataDir, python, paperModels, log = () => {}, env = process.env, fetchImpl = globalThis.fetch }) {
   const models = createModelService({ root, env, settingsPath: join(dataDir, "ai_settings.json") });
   const store = openStore(dataDir);
+  const replies = createAnalystReplies(store.db, Date.now, log);
   store.saveFormulas(formulaReference, { builtIn: true });
   let prices = null;
   try { prices = openPrices(dataDir); } catch (error) { log("warn", "AI analyst: price database unavailable", { error: error.message }); }
@@ -153,7 +156,7 @@ ${fields}` },
         parameters: ADJUDICATION, temperature: 0, timeoutMs: 20000, messages: [{ role: "system", content: system }, { role: "user", content: user }] });
       return r.value;
     } });
-  return { models, store, sources, prices, advisor, memory, quant, card, tools, actions, webSearch, suggestWizard, proposeResearch,
+  return { models, store, sources, prices, advisor, memory, quant, card, tools, actions, replies, webSearch, suggestWizard, proposeResearch,
     explainResult: (question, result, modelId) => explainResult({ models, fetchImpl, question, result, modelId }) };
 }
 
@@ -303,11 +306,19 @@ export function mountAi(app, options) {
   // ----- command prompt / Q&A
   const dispatch = createCommandHandler(ai, { startFlagJob });
   app.post("/api/ai/command", async (q, r) => {
-    try { r.json(await dispatch(String(q.body?.text ?? q.body?.question ?? ""), q.body?.model || undefined, q.body?.history)); } catch (e) { fail(r, e); }
+    try {
+      const { text, question, model, history, requestId } = q.body || {};
+      await ai.replies.respond(r, requestId, () => dispatch(String(text ?? question ?? ""), model || undefined, history));
+    } catch (e) { fail(r, e); }
   });
   const brief = createBriefHandler(advisor, options.paperModels);
   app.post("/api/ai/brief", async (q, r) => {
-    try { r.json(await brief(q.body ?? {})); } catch (e) { fail(r, e); }
+    try { await ai.replies.respond(r, q.body?.requestId, () => brief(q.body ?? {})); } catch (e) { fail(r, e); }
+  });
+  app.get("/api/ai/replies/:id", (q, r) => {
+    const result = ai.replies.read(q.params.id);
+    if (result) return r.json(result);
+    return r.status(404).json({ error: "This analyst request could not be found." });
   });
   // ----- adjudicated actions: catalog, direct run, Allow / Cancel
   app.get("/api/ai/actions", (_q, r) => r.json({ ...ai.actions.catalog(), jobs: ai.actions.jobs() }));

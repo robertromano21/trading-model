@@ -9,6 +9,7 @@ import { advanceGeneratedPaper, availablePaperClose, generatedCatchupDue, genera
   openGeneratedPaper, paperLocked, paperStateLabel } from "./generated-paper.js";
 import { holdingsFilter, paperHoldingTypes } from "./paper-holdings.js";
 import { installEntryReplay, queueEntryReplays } from "./paper-entry-replay.js";
+import { isPythonStartupFailure } from "./ai/quant.js";
 
 const stage = "development";
 const testSessions = 252;
@@ -20,8 +21,32 @@ const throughputWindow = 5 * 60_000;
 const dateFormat = new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York", dateStyle: "short" });
 const busy = (error) => /database is (?:locked|busy)/i.test(error.message);
 const transient = new Set(["TIMEOUT", "BAD_OUTPUT", "SPAWN_FAILED"]);
+const runtimeRetryMs = 3000;
 const order = { backtestCagr: "t.cagr", backtestReturn: "t.total_return", walkForward: "t.sharpe", maxDrawdown: "t.drawdown",
   dailyReturn: "a.daily_return", forwardReturn: "a.forward_return", equity: "a.equity" };
+const leaderboardFields = `t.id,t.name,t.cagr,t.total_return,t.sharpe,t.drawdown,t.completed_at,
+  a.state AS paper_state,a.as_of,a.equity,a.daily_return,a.forward_return,a.inception,a.holdings_mask`;
+
+function dailyLeaderboardRows(db, where, args, session, ascending, limit, offset, filterHoldings) {
+  let rows = [];
+  if (session) {
+    const index = ascending ? "generated_daily_session_asc" : "generated_daily_session_desc";
+    const ranked = `FROM generated_accounts a INDEXED BY ${index} CROSS JOIN trials t ON t.id=a.trial
+      WHERE a.as_of=? AND a.daily_return IS NOT NULL AND ${where}`;
+    const rankedArgs = [session, ...args];
+    rows = db.prepare(`SELECT ${leaderboardFields} ${ranked}
+      ORDER BY a.daily_return ${ascending ? "ASC" : "DESC"}, a.trial LIMIT ? OFFSET ?`).all(...rankedArgs, limit, offset);
+    if (rows.length === limit) return rows;
+    // If the offset skipped every ranked row, count them to translate it into the unranked section.
+    offset = rows.length || !offset ? 0 : offset - db.prepare(`SELECT count(*) AS n ${ranked}`).get(...rankedArgs).n;
+  }
+  const from = filterHoldings ? "generated_accounts a CROSS JOIN trials t ON t.id=a.trial"
+    : "trials t CROSS JOIN generated_accounts a ON a.trial=t.id";
+  const unranked = session ? " AND (a.as_of IS NOT ? OR a.daily_return IS NULL)" : "";
+  return rows.concat(db.prepare(`SELECT ${leaderboardFields} FROM ${from} WHERE ${where}${unranked}
+    ORDER BY ${filterHoldings ? "a.trial" : "t.id"} LIMIT ? OFFSET ?`)
+    .all(...args, ...(session ? [session] : []), limit - rows.length, offset));
+}
 
 function compareLeaderboard(a, b, sort, direction) {
   const left = a[sort], right = b[sort], hasLeft = Number.isFinite(left), hasRight = Number.isFinite(right);
@@ -72,6 +97,13 @@ function searchStore(file, mode, perform, now, dataDir) {
       if (version < 5) {
         db.exec("CREATE INDEX IF NOT EXISTS generated_close ON generated_accounts(as_of); PRAGMA user_version=5");
       }
+      if (version < 6) {
+        db.exec(`CREATE INDEX IF NOT EXISTS generated_daily_session_desc ON generated_accounts(as_of,daily_return DESC,trial)
+            WHERE daily_return IS NOT NULL;
+          CREATE INDEX IF NOT EXISTS generated_daily_session_asc ON generated_accounts(as_of,daily_return ASC,trial)
+            WHERE daily_return IS NOT NULL;
+          PRAGMA user_version=6`);
+      }
       const result = perform(db);
       db.exec("COMMIT");
       return result;
@@ -87,6 +119,16 @@ const campaignIn = (db) => db.prepare("SELECT warmup, start, end, cursor, issued
 const workingIn = (db) => db.prepare(`SELECT id,name,status,deadline FROM trials WHERE status IN ('queued','running')
   ORDER BY status DESC,id LIMIT 1`).get();
 const runningIn = (db, clock) => db.prepare("SELECT count(*) AS n FROM trials WHERE status='running' AND deadline>?").get(clock).n;
+
+export function requeueRuntimeFailures(db, pythonPaths = []) {
+  const repair = db.prepare("UPDATE trials SET status='queued',token=NULL,deadline=NULL,tries=0,error=NULL,completed_at=NULL " +
+    "WHERE status='failed' AND error=?");
+  const errors = new Set(pythonPaths.filter(Boolean).map((path) => `spawn ${path} ENOENT`));
+  for (const { error } of db.prepare("SELECT DISTINCT error FROM trials WHERE status='failed'").iterate()) {
+    if (isPythonStartupFailure(error)) errors.add(error);
+  }
+  return [...errors].reduce((total, error) => total + repair.run(error).changes, 0);
+}
 
 function developmentWindow(dataDir, cutoff) {
   const path = join(dataDir, "prices.sqlite3");
@@ -145,7 +187,7 @@ function checkCoverage(dataDir, design, campaign) {
   } finally { db.close(); }
 }
 
-export function createStrategySearch({ dataDir, stateDir = dataDir, quant, env = process.env, now = Date.now, canRun = () => true,
+export function createStrategySearch({ dataDir, stateDir = dataDir, quant, paperQuant = quant, env = process.env, now = Date.now, canRun = () => true,
   lastEntryReplay = false, workers = 1, paperUpdates = true, intervalMs = 400, workload = () => ({}), log = () => {} }) {
   const requested = Number(env.TRADING_STRATEGY_WORKERS ?? workers);
   const workersLimit = Number.isInteger(requested) && requested >= 1 && requested <= 24 ? requested : workers;
@@ -164,22 +206,34 @@ export function createStrategySearch({ dataDir, stateDir = dataDir, quant, env =
   };
   let timer, pending, controller, started = false, waiting = null, availableClose = null, paperStreak = 0;
   let runtimeIssue = null, repaired = false, requeuedRuntime = 0, nextPaper = 0, serviceStart = null;
+  let runtimeVerified = false, runtimeProbe, retryRuntimeAt = 0, pumping = false;
   const tasks = new Map();
   const availability = () => {
     const { limit = workersLimit, paper = true, reason = null } = workload();
     return { limit: canRun() ? Math.min(workersLimit, limit) : 0, paper, reason };
   };
 
-  function runtimeReady() {
-    runtimeIssue = quant.checkRuntime?.() ?? null;
-    if (runtimeIssue) { repaired = false; return false; }
+  function blockRuntime(error) {
+    runtimeIssue = error;
+    runtimeVerified = false;
+    repaired = false;
+    if (quant.probeRuntime) retryRuntimeAt = now() + runtimeRetryMs;
+    return false;
+  }
+
+  async function runtimeReady() {
+    const missing = quant.checkRuntime?.();
+    if (missing) return blockRuntime(missing);
+    if (quant.probeRuntime && !runtimeVerified) {
+      if (now() < retryRuntimeAt) return false;
+      runtimeProbe ??= quant.probeRuntime().finally(() => { runtimeProbe = null; });
+      const issue = await runtimeProbe;
+      if (issue) return blockRuntime(issue);
+      runtimeVerified = true;
+    }
+    runtimeIssue = null;
     if (!repaired && existsSync(file)) {
-      const paths = [...new Set([quant.projectPython, quant.python].filter(Boolean))];
-      const recovered = paths.length ? write((db) => {
-        const repair = db.prepare(`UPDATE trials SET status='queued',token=NULL,deadline=NULL,tries=0,error=NULL,completed_at=NULL
-          WHERE status='failed' AND error=?`);
-        return paths.reduce((n, path) => n + repair.run(`spawn ${path} ENOENT`).changes, 0);
-      }) : 0;
+      const recovered = write((db) => requeueRuntimeFailures(db, [quant.projectPython, quant.python]));
       if (recovered) {
         requeuedRuntime += recovered;
         log("info", "Requeued generated backtests after Python recovery", { recovered });
@@ -192,7 +246,7 @@ export function createStrategySearch({ dataDir, stateDir = dataDir, quant, env =
   function claim(limit = availability().limit) {
     const cap = cutoff();
     const saved = read((db) => ({ enabled: enabledIn(db), campaign: campaignIn(db) }));
-    if (forcedOff || saved?.enabled === false || limit < 1 || !runtimeReady()) return null;
+    if (forcedOff || saved?.enabled === false || limit < 1 || runtimeIssue) return null;
     const window = saved?.campaign ?? developmentWindow(dataDir, cap);
     if (!existsSync(join(dataDir, "prices.sqlite3")) || !window || window.end > cap) {
       waiting = window?.end > cap ? "The sealed holdout now begins inside the saved development window."
@@ -227,6 +281,7 @@ export function createStrategySearch({ dataDir, stateDir = dataDir, quant, env =
 
   async function execute(signal, trial = null) {
     if (signal.aborted) return false;
+    if (!trial && (!await runtimeReady() || signal.aborted)) return false;
     trial ??= claim();
     if (!trial) return false;
     const { id, token, campaign, design } = trial;
@@ -244,10 +299,7 @@ export function createStrategySearch({ dataDir, stateDir = dataDir, quant, env =
       retryable = transient.has(out?.error?.code) || busy(failure);
     }
     const missingPython = out?.error?.code === "PYTHON_MISSING";
-    if (missingPython) {
-      runtimeIssue = out.error;
-      repaired = false;
-    }
+    if (missingPython) blockRuntime(out.error);
     return write((db) => {
       if (signal.aborted || missingPython || (error && retryable && trial.tries < 3)) {
         db.prepare(`UPDATE trials SET status='queued', token=NULL, deadline=NULL, error=?, tries=tries-? WHERE id=? AND token=?`)
@@ -282,9 +334,9 @@ export function createStrategySearch({ dataDir, stateDir = dataDir, quant, env =
 
   async function runCycle(signal) {
     const room = availability();
-    if (signal.aborted || !room.limit || !runtimeReady()) return false;
+    if (signal.aborted || !room.limit || !await runtimeReady() || signal.aborted) return false;
     if (existsSync(file)) availableClose = availablePaperClose(dataDir, now());
-    const advancePaper = () => paperUpdates && room.paper && advanceGeneratedPaper({ write, quant, end: availableClose, now, signal, dataDir, lastEntryReplay });
+    const advancePaper = () => paperUpdates && room.paper && advanceGeneratedPaper({ write, quant: paperQuant, end: availableClose, now, signal, dataDir, lastEntryReplay });
     if (paperStreak < 4 && await advancePaper()) { paperStreak++; return true; }
     const paperAlreadyChecked = paperStreak < 4;
     paperStreak = 0;
@@ -301,13 +353,12 @@ export function createStrategySearch({ dataDir, stateDir = dataDir, quant, env =
     const maxActive = establishedOnly ? workersLimit : Math.min(4, workersLimit);
     // Python can prepare independent books concurrently. Claims and verified ledger writes stay serialized in SQLite.
     const results = await Promise.allSettled(Array.from({ length: maxActive }, () =>
-      advanceGeneratedPaper({ write, quant, end, now, signal, dataDir, lastEntryReplay, maxActive, establishedOnly })));
+      advanceGeneratedPaper({ write, quant: paperQuant, end, now, signal, dataDir, lastEntryReplay, maxActive, establishedOnly })));
     for (const result of results) if (result.status === "rejected") reportWorkerError(result.reason);
     return results.some((result) => result.status === "fulfilled" && result.value);
   }
 
-  function pump() {
-    if (pending || !runtimeReady()) return;
+  function pumpReady() {
     const room = availability();
     if (!room.limit) return;
     if (paperUpdates && room.paper && now() >= nextPaper) {
@@ -319,7 +370,9 @@ export function createStrategySearch({ dataDir, stateDir = dataDir, quant, env =
           const catchup = read((db) => generatedCatchupDue(db, availableClose, now()));
           runOne((signal) => runPaperBatch(signal, catchup))
             .then((advanced) => {
-              if (advanced && (catchup || forcedOff || read((db) => enabledIn(db)) === false)) nextPaper = now();
+              // A long paper batch can outlast the interval. Give backtests time to claim work after it drains.
+              if (!forcedOff && read((db) => enabledIn(db))) nextPaper = now() + paperIntervalMs;
+              else if (advanced) nextPaper = now();
               schedule(0);
             }).catch(reportWorkerError);
           return;
@@ -336,27 +389,96 @@ export function createStrategySearch({ dataDir, stateDir = dataDir, quant, env =
     }
   }
 
+  async function pump() {
+    if (pending || pumping) return;
+    pumping = true;
+    try {
+      if (await runtimeReady() && started && !pending) pumpReady();
+    } finally { pumping = false; }
+  }
+
   function schedule(delay = intervalMs) {
     if (!started) return;
     clearTimeout(timer);
     timer = setTimeout(() => {
-      try { pump(); }
-      catch (error) { reportWorkerError(error); }
-      schedule(runtimeIssue ? 3000 : intervalMs);
+      void pump().catch(reportWorkerError);
+      schedule(runtimeIssue ? runtimeRetryMs : intervalMs);
     }, delay);
     timer.unref?.();
   }
 
-  function configure(enabled) {
+  function recoverFrozenPaper(implementations) {
+    if (!implementations.length || !existsSync(file)) return;
+    const recovered = write((db) => {
+      const versionPause = "The frozen engine version is unavailable. Recorded paper history is preserved.";
+      const reset = "UPDATE generated_accounts SET state=CASE WHEN as_of IS NULL THEN 'awaiting-close' ELSE 'observing' END, reason=NULL, retry_at=0";
+      let accounts = 0, runtimeRetries = 0;
+      for (const implementation of implementations) {
+        db.prepare("UPDATE generated_entry_replays SET state='pending' WHERE state='blocked' AND trial IN " +
+          "(SELECT trial FROM generated_accounts WHERE implementation=? AND state='paused' AND reason=? AND token IS NULL)")
+          .run(implementation, versionPause);
+        accounts += db.prepare(reset + " WHERE implementation=? AND state='paused' AND reason=? AND token IS NULL")
+          .run(implementation, versionPause).changes;
+        const reasons = db.prepare("SELECT DISTINCT reason FROM generated_accounts WHERE implementation=? AND state='retrying' AND token IS NULL").all(implementation);
+        for (const { reason } of reasons) {
+          if (isPythonStartupFailure(reason)) {
+            runtimeRetries += db.prepare(reset + " WHERE implementation=? AND state='retrying' AND reason=? AND token IS NULL")
+              .run(implementation, reason).changes;
+          }
+        }
+      }
+      return { accounts, runtimeRetries };
+    });
+    if (recovered.accounts || recovered.runtimeRetries) {
+      log("info", "Reopened generated paper accounts after verifying their frozen engine", recovered);
+      nextPaper = 0;
+      schedule(0);
+    }
+    return recovered;
+  }
+
+  function configure(enabled, { statusOnly = false } = {}) {
     if (typeof enabled !== "boolean") throw Object.assign(new Error("Choose whether to run the search."), { status: 400 });
     write((db) => db.prepare("UPDATE settings SET enabled=? WHERE id=1").run(Number(enabled)));
     if (!pending) schedule(0);
-    return list();
+    return statusOnly ? status() : list();
+  }
+
+  function readStatus(db, workload) {
+    const counts = Object.fromEntries(db.prepare("SELECT status,count(*) AS n FROM trials GROUP BY status").all().map((row) => [row.status, row.n]));
+    const clock = now();
+    const elapsed = serviceStart == null ? 0 : Math.min(throughputWindow, clock - serviceStart);
+    const recent = elapsed >= 60_000 ? db.prepare(`SELECT count(*) AS n FROM trials
+      WHERE status='complete' AND completed_at>? AND completed_at<=?`).get(new Date(clock - elapsed).toISOString(), new Date(clock).toISOString()).n : 0;
+    const perMinute = elapsed >= 60_000 ? recent / (elapsed / 60_000) : null;
+    const remaining = Math.max(0, searchSize - (counts.complete ?? 0) - (counts.failed ?? 0));
+    return { enabled: enabledIn(db), active: workingIn(db), campaign: campaignIn(db), counts,
+      pool: { workers: workersLimit, active: runningIn(db, clock), limit: workload.limit,
+        reason: workload.reason ?? (pending ? "Updating generated paper accounts" : null), perMinute,
+        etaMinutes: perMinute ? remaining / perMinute : null, requeuedRuntime, contention, runtimeIssue },
+      lastFailure: db.prepare("SELECT id, name, error FROM trials WHERE status='failed' ORDER BY completed_at DESC, id DESC LIMIT 1").get(),
+      lastComplete: db.prepare("SELECT id, name, cagr FROM trials WHERE status='complete' ORDER BY completed_at DESC, id DESC LIMIT 1").get(),
+      paper: { ...generatedPaperStatus(db, availableClose, clock), pendingEntries: lastEntryReplay
+        ? db.prepare("SELECT count(*) AS n FROM generated_entry_replays WHERE state='pending'").get().n : 0 } };
+  }
+
+  function defaultStatus(workload) {
+    return { enabled: true, counts: {}, forcedOff, waiting, total: searchSize,
+      pool: { workers: workersLimit, active: tasks.size, limit: workload.limit, reason: workload.reason, runtimeIssue, requeuedRuntime, contention } };
+  }
+
+  function status() {
+    const workload = availability();
+    availableClose ??= availablePaperClose(dataDir, now());
+    return { ...defaultStatus(workload), ...read((db) => {
+      db.exec("BEGIN");
+      return readStatus(db, workload);
+    }) };
   }
 
   function list({ sort, direction = "desc", query = "", minCagr = "", offset = 0, limit = 30, archived, holdings, family } = {},
-    otherModels = null) {
-    const workload = availability();
+    otherModels = null, { includeStatus = true } = {}) {
+    const workload = includeStatus ? availability() : null;
     availableClose ??= availablePaperClose(dataDir, now());
     const dynamicOnly = Boolean(otherModels && family === "dynamic");
     const returnSession = dynamicOnly ? dateFormat.format(now()) : availableClose;
@@ -382,7 +504,11 @@ export function createStrategySearch({ dataDir, stateDir = dataDir, quant, env =
     const pattern = `%${text}%`;
     const mergePage = (models, omitted = 0) => [...models, ...other].sort((a, b) => compareLeaderboard(a, b, sort, direction))
       .slice(offset - omitted, offset - omitted + limit);
+    if (dynamicOnly && !includeStatus) {
+      return { found: other.length, models: mergePage([]), returnSession, dynamicOnly, gridVersion, offset, limit };
+    }
     const page = read((db) => {
+      db.exec("BEGIN");
       const nameFilter = pattern !== "%%";
       const args = [...(nameFilter ? [pattern, pattern] : []), ...(growthFilter ? [floor] : []),
         ...(holdingsMask == null ? [] : [holdingsMask])];
@@ -392,39 +518,24 @@ export function createStrategySearch({ dataDir, stateDir = dataDir, quant, env =
       const found = db.prepare(`SELECT count(*) AS n FROM ${countFrom} WHERE ${where}`).get(...args).n;
       // Even if every other model ranks first, these generated rows precede the requested page.
       const omitted = otherModels ? Math.min(found, Math.max(0, offset - other.length)) : offset;
+      const rowLimit = otherModels ? offset - omitted + limit : limit;
       const byPaper = column.startsWith("a.");
-      const dailySort = sort === "dailyReturn";
-      const sortValue = dailySort ? "CASE WHEN a.as_of=? THEN a.daily_return END" : column;
       const from = byPaper ? "generated_accounts a CROSS JOIN trials t ON t.id=a.trial" :
         "trials t LEFT JOIN generated_accounts a ON a.trial=t.id";
-      const rows = db.prepare(`SELECT t.id,t.name,t.cagr,t.total_return,t.sharpe,t.drawdown,t.completed_at,
-        a.state AS paper_state,a.as_of,a.equity,a.daily_return,a.forward_return,a.inception,a.holdings_mask
-        FROM ${from} WHERE ${where}
-        ORDER BY ${sortValue} ${direction === "asc" ? "ASC NULLS LAST" : "DESC"}, ${byPaper ? "a.trial" : "t.id"} LIMIT ? OFFSET ?`)
-        .all(...args, ...(dailySort ? [returnSession] : []), otherModels ? offset - omitted + limit : limit, omitted);
-      const counts = Object.fromEntries(db.prepare("SELECT status,count(*) AS n FROM trials GROUP BY status").all().map((row) => [row.status, row.n]));
+      const rows = omitted >= found ? [] : sort === "dailyReturn"
+        ? dailyLeaderboardRows(db, where, args, returnSession, direction === "asc", rowLimit, omitted, holdingsMask != null)
+        : db.prepare(`SELECT ${leaderboardFields} FROM ${from} WHERE ${where}
+          ORDER BY ${column} ${direction === "asc" ? "ASC NULLS LAST" : "DESC"}, ${byPaper ? "a.trial" : "t.id"} LIMIT ? OFFSET ?`)
+          .all(...args, rowLimit, omitted);
       const models = rows.map((row) => forSession({ family: "generated", id: row.id, name: row.name, status: paperStateLabel(row.paper_state, row.as_of, row.inception),
         asOf: row.as_of ?? row.completed_at, dailyDate: row.as_of, equity: row.equity, dailyReturn: row.daily_return, forwardReturn: row.forward_return,
         backtestLabel: "Generated development backtest", backtestCagr: row.cagr, backtestReturn: row.total_return,
         walkForward: row.sharpe, maxDrawdown: row.drawdown, holdingTypes: paperHoldingTypes(row.holdings_mask) }));
-      const clock = now();
-      const elapsed = serviceStart == null ? 0 : Math.min(throughputWindow, clock - serviceStart);
-      const recent = elapsed >= 60_000 ? db.prepare(`SELECT count(*) AS n FROM trials
-        WHERE status='complete' AND completed_at>? AND completed_at<=?`).get(new Date(clock - elapsed).toISOString(), new Date(clock).toISOString()).n : 0;
-      const perMinute = elapsed >= 60_000 ? recent / (elapsed / 60_000) : null;
-      const remaining = Math.max(0, searchSize - (counts.complete ?? 0) - (counts.failed ?? 0));
-      return { enabled: enabledIn(db), active: workingIn(db), campaign: campaignIn(db), counts, found: found + other.length,
-        pool: { workers: workersLimit, active: runningIn(db, clock), limit: workload.limit, reason: workload.reason, perMinute,
-          etaMinutes: perMinute ? remaining / perMinute : null, requeuedRuntime, contention, runtimeIssue },
-        lastFailure: db.prepare("SELECT id, name, error FROM trials WHERE status='failed' ORDER BY completed_at DESC, id DESC LIMIT 1").get(),
-        lastComplete: db.prepare("SELECT id, name, cagr FROM trials WHERE status='complete' ORDER BY completed_at DESC, id DESC LIMIT 1").get(),
-        paper: { ...generatedPaperStatus(db, availableClose, now()), pendingEntries: lastEntryReplay
-          ? db.prepare("SELECT count(*) AS n FROM generated_entry_replays WHERE state='pending'").get().n : 0 },
+      return { ...(includeStatus ? readStatus(db, workload) : {}), found: found + other.length,
         models: otherModels ? mergePage(models, omitted) : models };
     });
-    return { enabled: true, found: other.length, models: page ? [] : mergePage([]), counts: {},
-      pool: { workers: workersLimit, active: tasks.size, limit: workload.limit, reason: workload.reason, runtimeIssue, requeuedRuntime, contention }, ...page,
-      forcedOff, waiting, returnSession, dynamicOnly, gridVersion, total: searchSize, offset, limit };
+    return { ...(includeStatus ? defaultStatus(workload) : {}), found: other.length, models: page ? [] : mergePage([]), ...page,
+      returnSession, dynamicOnly, gridVersion, offset, limit };
   }
 
   function result(id) {
@@ -446,7 +557,8 @@ export function createStrategySearch({ dataDir, stateDir = dataDir, quant, env =
   }
 
   return {
-    list, result, priorLedgers, configure, step: () => runOne(execute), cycle: () => runOne(runCycle),
+    list, status, result, priorLedgers, configure, step: () => runOne(execute), cycle: () => runOne(runCycle),
+    recoverFrozenPaper,
     wakePaper() { availableClose = null; nextPaper = 0; schedule(0); },
     start() { if (!started) { started = true; serviceStart = now(); schedule(0); } },
     async stop() {

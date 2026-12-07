@@ -37,7 +37,7 @@ export function upsertEnvValue(file, name, value) {
   renameSync(`${file}.tmp`, file);
 }
 
-export function createNowcastRoutes({ root, dataDir, python = "python", log = () => {}, env = process.env,
+export function createNowcastRoutes({ root, dataDir, envFile = join(root, ".env.local"), python = "python", log = () => {}, env = process.env,
   spawnImpl = spawn, fetchImpl = globalThis.fetch, now = () => Date.now(), setIntervalImpl = setInterval } = {}) {
   const outDir = join(dataDir, "Research", "macro");
   const latestPath = join(outDir, "nowcast_latest.json");
@@ -129,7 +129,7 @@ export function createNowcastRoutes({ root, dataDir, python = "python", log = ()
       if (!FRED_KEY_RE.test(key)) return response.status(400).json({ error: "A FRED API key is 32 letters and digits (fredaccount.stlouisfed.org → API Keys)." });
       const test = await testFred(key);
       if (!test.ok && request.body?.force !== true) return response.status(400).json({ error: test.message, ...fredStatus() });
-      upsertEnvValue(join(root, ".env.local"), "FRED_API_KEY", key);
+      upsertEnvValue(envFile, "FRED_API_KEY", key);
       env.FRED_API_KEY = key;
       log("info", "FRED API key saved to .env.local", { field: "FRED_API_KEY", tested: test.ok });
       return response.json({ ...fredStatus(), tested: test.ok, message: test.message });

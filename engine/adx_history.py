@@ -15,9 +15,9 @@ import pandas as pd
 
 from adx_indicators.adx import adx_state, market_regime, moving_average_deviations, moving_average_status, worksheet_adx
 from fetch_and_model import DATABASE
+from papertrade import HOLD_SESSIONS as HORIZON, holding_calendar
 from price_history import complete_market_dates, open_history
 
-HORIZON = 5
 DETAIL_LIMIT = 50
 MEMBERSHIP = Path(__file__).resolve().parents[1] / "public" / "sp500.json"
 CATEGORIES = {"sp500", "adxState", "maStatus", "marketRegime"}
@@ -30,9 +30,31 @@ MA50_FIELDS = {"ma50", "priorMa50", "pct50", "priorPct50", "pct50Change", "maPos
                "gapChange", "maStatus", "marketRegime", "minPct50", "maxPct50"}
 MA20_FIELDS = {"ma20Gap", "ma20ZScore", "ma20GapPercentile"}
 FIELDS = CATEGORIES | TEXT | ADX_FIELDS | MA50_FIELDS | MA20_FIELDS | {"close", "priorClose"}
+STATIC_FIELDS = {"ticker", "sp500"}
 OPERATORS = {"lt": operator.lt, "lte": operator.le, "gt": operator.gt,
              "gte": operator.ge, "eq": operator.eq, "contains": operator.contains}
 ADX_STATES = ("Sharp Deterioration", "Deteriorating", "Stable", "Improving", "Accelerating")
+
+
+def index_ticker(ticker):
+    return re.sub(r"[ /-]", ".", ticker.strip().upper())
+
+
+def membership_snapshot():
+    snapshot = json.loads(MEMBERSHIP.read_text(encoding="utf-8"))
+    return {index_ticker(ticker) for ticker in snapshot["tickers"]}, snapshot["asOf"]
+
+
+def matches_symbol(ticker, member, rules):
+    values = {"ticker": ticker, "sp500": "Yes" if member else "No"}
+    return all(matches(np.asarray([values[field]]))[0] for field, _, matches in rules)
+
+
+def matching_bars(metrics, rules):
+    matched = np.ones(len(metrics["close"]), dtype=bool)
+    for field, _, matches in rules:
+        matched &= matches(metrics[field])
+    return matched
 
 
 def filter_matcher(field, rule):
@@ -179,7 +201,7 @@ def indicator_history(days, prices, fields):
 
 
 def forward_matches(days, close, sessions, matched):
-    starts = np.flatnonzero(matched)
+    starts = np.flatnonzero(matched & np.isin(days, sessions))
     targets = np.searchsorted(sessions, days[starts]) + HORIZON
     ready = targets < len(sessions)
     starts = starts[ready]
@@ -222,11 +244,10 @@ def condition_returns(days, metrics, sessions, scenarios):
 def replay(connection, through, rules, membership, tickers, *, breakdown=False):
     if through not in complete_market_dates(connection):
         raise ValueError("Choose a saved market date for the return analysis.")
-    sessions = np.array([row[0] for row in connection.execute(
-        "SELECT DISTINCT date FROM daily_prices WHERE date <= ? ORDER BY date", (through,))])
-    static = {"ticker", "sp500"}
-    dynamic_rules = [rule for rule in rules if rule[0] not in static]
-    static_rules = [rule for rule in rules if rule[0] in static]
+    first = connection.execute("SELECT MIN(date) FROM daily_prices WHERE date <= ?", (through,)).fetchone()[0]
+    sessions = np.array([day for day in holding_calendar(date.fromisoformat(first), date.fromisoformat(through)) if day <= through])
+    dynamic_rules = [rule for rule in rules if rule[0] not in STATIC_FIELDS]
+    static_rules = [rule for rule in rules if rule[0] in STATIC_FIELDS]
     scenarios = condition_scenarios(dynamic_rules) if breakdown else []
     fields = {field for field, _, _ in dynamic_rules}
     fields.update(field for scenario in scenarios for field, _, _ in scenario)
@@ -235,9 +256,7 @@ def replay(connection, through, rules, membership, tickers, *, breakdown=False):
     ticker_returns = {ticker: {"observations": 0, "mean": None} for ticker in tickers}
     pending = missing = 0
     for ticker in ticker_returns:
-        member = "Yes" if re.sub(r"[ /-]", ".", ticker.upper()) in membership else "No"
-        values = {"ticker": ticker, "sp500": member}
-        if not all(matches(np.asarray([values[field]]))[0] for field, _, matches in static_rules):
+        if not matches_symbol(ticker, index_ticker(ticker) in membership, static_rules):
             continue
         bars = connection.execute(
             "SELECT date, high, low, close FROM daily_prices WHERE ticker = ? AND date <= ? ORDER BY date",
@@ -252,9 +271,7 @@ def replay(connection, through, rules, membership, tickers, *, breakdown=False):
                 if item["observations"]:
                     total[0] += item["observations"]
                     total[1] += item["mean"] * item["observations"]
-        matched = np.ones(len(bars), dtype=bool)
-        for field, _, matches in dynamic_rules:
-            matched &= matches(metrics[field])
+        matched = matching_bars(metrics, dynamic_rules)
         starts, exits, returns, awaiting, unpriced = forward_matches(days, metrics["close"], sessions, matched)
         pending += awaiting
         missing += unpriced
@@ -274,7 +291,7 @@ def replay(connection, through, rules, membership, tickers, *, breakdown=False):
         for scenario, (count, total) in zip(scenarios, condition_totals)
     ] if any(count for count, _ in condition_totals) else []
     return {
-        "status": "complete", "firstDate": str(sessions[0]), "through": through,
+        "status": "complete", "firstDate": first, "through": through,
         "observations": len(returns), "tickers": len(samples), "pending": pending, "missing": missing,
         "mean": float(returns.mean()) if len(returns) else None,
         "median": float(np.median(returns)) if len(returns) else None,
@@ -300,9 +317,7 @@ def main(request):
         raise ValueError("Choose one filtered stock for the condition breakdown.")
     membership, as_of = set(), None
     if any(field == "sp500" for field, _, _ in rules):
-        snapshot = json.loads(MEMBERSHIP.read_text(encoding="utf-8"))
-        membership = set(snapshot["tickers"])
-        as_of = snapshot["asOf"]
+        membership, as_of = membership_snapshot()
     if not DATABASE.is_file():
         raise ValueError("Import SQLite price history first.")
     with open_history(DATABASE) as connection:

@@ -120,6 +120,10 @@ export function readBacktestRun(id) {
   });
 }
 
+function backtestSummary({ equityCurve, returnCurve, trades, openPositions, ...summary }) {
+  return summary;
+}
+
 export function listBacktestRuns() {
   return transaction("backtestRuns", "readonly", (store, result) => {
     const runs = [];
@@ -128,7 +132,11 @@ export function listBacktestRuns() {
     request.onsuccess = () => {
       const cursor = request.result;
       if (!cursor) return;
-      const { equityCurve, trades, ...summary } = cursor.value;
+      const summary = backtestSummary(cursor.value);
+      if (summary.training) {
+        summary.training = backtestSummary(summary.training);
+        summary.test = backtestSummary(summary.test);
+      }
       runs.push(summary);
       cursor.continue();
     };

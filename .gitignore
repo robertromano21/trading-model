@@ -64,3 +64,22 @@ trial_registry.jsonl
 *token.json
 **/models/
 *.onnx
+
+# Machine-local host launchers, access configuration, and generated state
+/start-host.ps1
+/start-host-at-boot.ps1
+/start-tailscale-at-logon.ps1
+/private-access.json
+/.schwab-auth-*/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.lnk
+
+# MSI shared host state (OneDrive only)
+/.msi-host/
+/.trading-model-host

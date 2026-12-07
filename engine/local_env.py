@@ -16,7 +16,7 @@ def intraday_db_path(data_dir):
 
 def load_local_env(path=None):
     """Copy KEY=VALUE pairs from .env.local into os.environ without overriding existing values."""
-    env_file = Path(path) if path else PROJECT_ROOT / ".env.local"
+    env_file = Path(path or os.environ.get("TRADING_ENV_FILE") or PROJECT_ROOT / ".env.local")
     if not env_file.is_file():
         return
     for raw in env_file.read_text(encoding="utf-8-sig").splitlines():

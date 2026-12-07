@@ -152,7 +152,7 @@ def flat_base_signal(ratio, contracting):
     return None
 
 
-def analyze(ticker, history, dates, cutoffs, options):
+def analyze(ticker, history, dates, cutoffs, options, *, replay=None, start_day=0, end_day=None):
     fast_window = options["fastEma"]
     ema20, fast = Smooth(20, 2 / 21), Smooth(fast_window, 2 / (fast_window + 1))
     positive, negative = 0.0, 0.0
@@ -164,9 +164,10 @@ def analyze(ticker, history, dates, cutoffs, options):
     positions = {}
     previous_baseline_gap = previous_fast_gap = previous_bandwidth = None
     highs, lows, closes, volumes = history.highs, history.lows, history.closes, history.volumes
-    last_index = len(closes) - 1
+    last_index = (len(closes) if end_day is None else bisect_left(history.days, end_day)) - 1
 
-    for index, close in enumerate(closes):
+    for index in range(last_index + 1):
+        close = closes[index]
         latest = index == last_index
         day = history.days[index]
         high, low, volume = highs[index], lows[index], volumes[index]
@@ -251,7 +252,7 @@ def analyze(ticker, history, dates, cutoffs, options):
                 state = position.display("exit" if reason else "open", day, dates, price, reason)
                 if reason:
                     del positions[strategy]
-            elif side and atr > 0:
+            elif day >= start_day and side and atr > 0:
                 expiry = {"breakout": options["trendDays"], "crossover": None}.get(strategy)
                 if strategy == "pullback":
                     expiry = ceil(1.5 * tau60)
@@ -266,6 +267,8 @@ def analyze(ticker, history, dates, cutoffs, options):
                     position = Position(side, close, day, stop, risk, close, expiry)
                     positions[strategy] = position
                     state = position.display("entry", day, dates, close)
+            if replay is not None and state["state"] in ("entry", "open", "exit"):
+                replay(strategy, day, close, state)
             if latest:
                 states[strategy] = state
 
@@ -312,7 +315,7 @@ def market_breadth(rows, histories, dates, complete_dates):
     return {"averages": averages, **movement}
 
 
-def scan(session_bars, options, logger, complete_dates=None):
+def model_inputs(session_bars, complete_dates):
     dates, cutoffs = [], []
     histories = {}
     latest_tickers = []
@@ -335,6 +338,11 @@ def scan(session_bars, options, logger, complete_dates=None):
         is_complete = complete_dates is None or date in complete_dates
         cutoffs.append(percentile(natr_values, 0.2) if is_complete else None)
 
+    return dates, cutoffs, histories, latest_tickers
+
+
+def scan(session_bars, options, logger, complete_dates=None):
+    dates, cutoffs, histories, latest_tickers = model_inputs(session_bars, complete_dates)
     if not dates or dates[-1] != options["date"]:
         raise ValueError(f"No market prices found for {options['date']}. Import that date before running the model.")
     logger.info("Model: calculating %s symbols across %s sessions", len(latest_tickers), len(dates))

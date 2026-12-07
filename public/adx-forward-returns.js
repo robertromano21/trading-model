@@ -34,7 +34,7 @@ export function createAdxForwardReturns(api, readRequest, number, percent, rende
       `${number.format(tickerReturns.size)} filtered stocks · ${number.format(result.tickers)} with returns`,
       result.membershipAsOf && `S&P 500 list dated ${result.membershipAsOf}`,
     ].filter(Boolean).join(" · ");
-    node("adx-forward-skipped").textContent = `${number.format(result.pending)} without five later sessions by the cutoff · ${number.format(result.missing)} with missing prices`;
+    node("adx-forward-skipped").textContent = `${number.format(result.pending)} without seven later sessions by the cutoff · ${number.format(result.missing)} with missing prices`;
     node("adx-forward-rows").replaceChildren(...result.recent.map(match => {
       const row = document.createElement("tr");
       for (const value of [match.ticker, match.date, match.exitDate, formatReturn(match.return)]) {
@@ -76,7 +76,7 @@ export function createAdxForwardReturns(api, readRequest, number, percent, rende
   async function openBreakdown(ticker) {
     const request = readRequest();
     if (running || lastRequest !== JSON.stringify(request) || !tickerReturns?.has(ticker)) return;
-    node("adx-condition-title").textContent = `${ticker} 5-day returns by condition`;
+    node("adx-condition-title").textContent = `${ticker} 7-session returns by condition`;
     conditionTable.hidden = true;
     conditionStatus.textContent = "";
     dialog.showModal();

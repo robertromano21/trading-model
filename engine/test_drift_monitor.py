@@ -249,8 +249,13 @@ def test_daytrade_fill_rate_series_aligns_with_calendar():
     trades = pd.DataFrame({"session_date": ["2026-03-17", "2026-03-19", "2026-03-19"], "symbol": ["A", "B", "C"]})
     series = dm.daytrade_fill_series(trades, {"fullPeriodDefaults": {"first": "2026-03-17", "last": "2026-03-20"}})
     assert pd.Timestamp("2026-03-18") in series.index
-    # 3/17: 1 fill, 3/18: 0, 3/19: 2, 3/20: 0 — rolling mean exists
-    assert series.notna().any()
+    # Four booked dates are insufficient for a 20-session comparison.
+    assert series.notna().sum() == 0
+
+
+def test_bootstrap_compounds_each_return_once():
+    stats = dm._block_bootstrap(np.full(30, 0.001), 20, n_boot=10)
+    assert abs(stats["roll20_return"]["p50"] - (1.001 ** 20 - 1.0)) < 1e-12
 
 
 def test_missing_walkforward_does_not_crash(tmp_path):

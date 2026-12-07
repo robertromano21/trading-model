@@ -231,6 +231,7 @@ async function refreshMarketDates() {
   serverDates = saved;
   setDates(followedLatest ? "" : sessionSelect.value);
   const latest = saved[0];
+  if (!adxSummarySection.hidden) void openAdxSummary(latest);
   if (latest && (!startDate.value || (startDate.value === previousLatest && !endDate.value))) {
     startDate.value = latest;
     endDate.min = latest;
@@ -360,14 +361,20 @@ function showSection() {
   }
   if (current === logSection) void refreshLogs();
   if (current === historySection) void refreshHistory();
-  if (current === adxSummarySection) void openAdxSummary();
+  if (current === adxSummarySection) {
+    void openAdxSummary(serverDates[0]);
+  }
   if (current === papertradeSection) void papertrade.refresh();
   if (current === backtestSection) void openBacktester();
 }
 
-const openBacktester = createBacktester(api);
 const papertrade = createPapertrade(api);
-const openAdxSummary = createAdxSummary(api, papertrade);
+const { open: openAdxSummary, readFilterSettings } = createAdxSummary(api, papertrade);
+const { open: openBacktester, selectAdxStrategy } = createBacktester(api, readFilterSettings);
+byId("adx-open-backtest").addEventListener("click", () => {
+  selectAdxStrategy();
+  location.hash = "#backtest";
+});
 window.addEventListener("hashchange", showSection);
 showSection();
 
@@ -905,7 +912,8 @@ modelForm.addEventListener("submit", async (event) => {
 });
 
 function connect() {
-  socket = new WebSocket(`ws://${location.host}/live`);
+  const protocol = location.protocol === "https:" ? "wss:" : "ws:";
+  socket = new WebSocket(`${protocol}//${location.host}/live`);
   socket.addEventListener("open", () => {
     connection.textContent = "Local server online";
     connection.dataset.state = "online";

@@ -35,7 +35,7 @@ export function dayBefore(date) {
 const etNow = (now) => new Date(now).toLocaleString("sv-SE", { timeZone: "America/New_York" });
 
 export function createExperiments({ dataDir, quant = null, probabilityQuant = null, priceOf = async () => null, memory = null, log = () => {},
-  suggestWizard = null,
+  suggestWizard = null, analystReplies = null,
   env = process.env, now = () => Date.now() } = {}) {
   const dir = join(dataDir, "Research", "experiments");
   const file = join(dir, "accounts.json");
@@ -145,6 +145,21 @@ export function createExperiments({ dataDir, quant = null, probabilityQuant = nu
   }
 
   const readRuns = () => { try { return JSON.parse(readFileSync(wizardFile, "utf8")); } catch { return []; } };
+  function backtestDesigns() {
+    const maxEnd = dayBefore(holdoutStartOf(dataDir));
+    const designs = new Map();
+    for (const { id, design } of readRuns()) designs.set(id, design);
+    for (const account of load().accounts) {
+      const { publishedRun, name, strategy, params, tickers, allocations, equity0, baseline } = account;
+      if (publishedRun && !designs.has(publishedRun)) {
+        designs.set(publishedRun, { name, strategy, params, tickers, allocations, equity: equity0,
+          start: baseline?.evaluationStart, end: baseline?.end });
+      }
+    }
+    return [...designs].map(([id, design]) => ({ ...design, id: `lab:${id}`, maxEnd,
+      name: design.name || `Strategy Lab ${design.strategy}`, params: engineParams(design.strategy, design.params) }));
+  }
+
   const writeRuns = (runs) => { mkdirSync(dir, { recursive: true }); writeFileSync(wizardFile + ".tmp", JSON.stringify(runs)); renameSync(wizardFile + ".tmp", wizardFile); };
   const rank = (baseline, equity, ignore) => {
     if (!Number.isFinite(baseline.sharpe) || !baseline.provenance?.dataVersion || !baseline.provenance.implementationSha256) return null;
@@ -403,27 +418,33 @@ export function createExperiments({ dataDir, quant = null, probabilityQuant = nu
       .map((run) => ({ ...run, evidenceManifest: wizardEvidence(run) })) })));
     app.post("/api/experiments/wizard/backtest", (q, r) => send(r, () => wizardBacktest(q.body)));
     app.post("/api/experiments/wizard/publish", (q, r) => send(r, () => publishRun(q.body?.runId)));
-    app.post("/api/experiments/wizard/analyst", (q, r) => send(r, () => {
-      const question = typeof q.body?.question === "string" ? q.body.question.trim().slice(0, 2500) : "";
-      if (!question) throw err(400, "Enter an idea to test.");
-      if (!suggestWizard) throw err(503, "Analyst unavailable.");
-      const draft = q.body.design ?? {};
-      if (JSON.stringify(draft).length > 12000) throw err(400, "The strategy draft is too large.");
-      let design;
-      try { design = wizardDesign(draft); }
-      catch (error) {
-        if (error.status !== 400) throw error;
-        design = { draft, validationIssue: error.message };
-      }
-      const runs = readRuns();
-      const evidenceOf = ({ design, baseline: { monthlyEquity, ...metrics } }) => ({ design, metrics });
-      const selected = runs.find(({ id }) => id === q.body.runId);
-      const holdoutEnd = dayBefore(holdoutStartOf(dataDir));
-      const cutoff = design.end && design.end < holdoutEnd ? design.end : holdoutEnd;
-      return suggestWizard({ question, design, cutoff, history: q.body.history,
-        modelId: typeof q.body.model === "string" ? q.body.model : undefined,
-        recent: runs.slice(0, 3).map(evidenceOf), selectedRun: selected && evidenceOf(selected) });
-    }));
+    app.post("/api/experiments/wizard/analyst", (q, r) => {
+      const suggest = () => {
+        const question = typeof q.body?.question === "string" ? q.body.question.trim().slice(0, 2500) : "";
+        if (!question) throw err(400, "Enter an idea to test.");
+        if (!suggestWizard) throw err(503, "Analyst unavailable.");
+        const draft = q.body.design ?? {};
+        if (JSON.stringify(draft).length > 12000) throw err(400, "The strategy draft is too large.");
+        let design;
+        try { design = wizardDesign(draft); }
+        catch (error) {
+          if (error.status !== 400) throw error;
+          design = { draft, validationIssue: error.message };
+        }
+        const runs = readRuns();
+        const evidenceOf = ({ design, baseline: { monthlyEquity, ...metrics } }) => ({ design, metrics });
+        const selected = runs.find(({ id }) => id === q.body.runId);
+        const holdoutEnd = dayBefore(holdoutStartOf(dataDir));
+        const cutoff = design.end && design.end < holdoutEnd ? design.end : holdoutEnd;
+        return suggestWizard({ question, design, cutoff, history: q.body.history,
+          modelId: typeof q.body.model === "string" ? q.body.model : undefined,
+          recent: runs.slice(0, 3).map(evidenceOf), selectedRun: selected && evidenceOf(selected) });
+      };
+      if (q.body?.requestId == null || !analystReplies) return send(r, suggest);
+      return analystReplies.respond(r, q.body.requestId, async () => ({
+        ...await suggest(), kind: "strategy-lab", draft: JSON.stringify(q.body.design ?? {}),
+      })).catch((e) => r.status(e.status || 500).json({ error: e.message }));
+    });
     app.post("/api/experiments", (q, r) => send(r, () => create(q.body, originOf(q))));
     app.post("/api/experiments/holdout-look", (q, r) => send(r, () => holdoutLook(q.body, originOf(q))));
     app.post("/api/experiments/:id/order", (q, r) => send(r, () => order(idOf(q), q.body, originOf(q))));
@@ -433,6 +454,6 @@ export function createExperiments({ dataDir, quant = null, probabilityQuant = nu
     return api;
   }
   const recordTrial = (entry) => trial(entry);
-  const api = { mount, list, create, order, advance, advancePublished, retire, remove, holdoutLook, trials, trialCount, recordTrial, cap };
+  const api = { mount, list, create, order, advance, advancePublished, retire, remove, holdoutLook, trials, trialCount, recordTrial, backtestDesigns, cap };
   return api;
 }

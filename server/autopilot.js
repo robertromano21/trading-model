@@ -30,6 +30,7 @@ function chatValue(value) {
 export const TASKS = {
   swing: { label: "Swing paper run (fills at the open, stops, exits, new orders)", steps: [["analyst_scoring.py", ["run"]], ["paper_trader.py", ["run"]]] },
   daytrade_watch: { label: "Stock intraday watch (Schwab bars, paper signals, swing targets)", steps: [["daytrader.py", ["watch"]]] },
+  crypto_daily: { label: "Daily crypto paper catch-up (UTC closes)", steps: [["crypto_paper.py", ["run", "--fetch"]]] },
   crypto_intraday: { label: "Crypto intraday paper run (BTC and ETH)", steps: [["crypto_intraday.py", []]] },
   daytrade_close: { label: "Day-trader paper run after the close (books today's session)", steps: [["daytrader.py", ["run", "--fetch"]]] },
   feed: { label: "Refresh the decision chat log", steps: [] },
@@ -51,6 +52,7 @@ export function createAutopilot({ root, dataDir, python = "python", port = 3003,
   const chatPath = join(dataDir, "chat_log.sqlite3");
   const forcedOff = String(env.TRADING_AUTOPILOT ?? "").toLowerCase() === "off";
   const state = { running: null, stockWatch: null, cryptoIntraday: null, last: {}, timer: null };
+  const cryptoDailyEnabled = () => String(env.TRADING_CRYPTO_PAPER ?? "").toLowerCase() !== "off";
   const cryptoEnabled = () => !["TRADING_CRYPTO_PAPER", "TRADING_CRYPTO_INTRADAY"]
     .some((key) => String(env[key] ?? "").toLowerCase() === "off");
 
@@ -192,7 +194,7 @@ export function createAutopilot({ root, dataDir, python = "python", port = 3003,
         }
       }
       // Crypto PAPER shadow accounts (engine/crypto_paper.py, ids 200-219; no orders). Never fails the paper run.
-      if (name === "swing" && String(env.TRADING_CRYPTO_PAPER ?? "").toLowerCase() !== "off") {
+      if (name === "swing" && cryptoDailyDue()) {
         const c = await runStep("crypto_paper.py", ["run", "--fetch"]);
         try { record.crypto = JSON.parse(c.out.slice(c.out.lastIndexOf("{"))); }
         catch { record.crypto = { error: (c.err || c.out || "").trim().slice(-300), code: c.code }; }
@@ -244,6 +246,16 @@ export function createAutopilot({ root, dataDir, python = "python", port = 3003,
   const didToday = (name, clock) => Boolean(state.last[name]?.startedAt) &&
     easternClock(Date.parse(state.last[name].startedAt)).date === clock.date;
   const elapsed = (name) => now() - (Date.parse(state.last[name]?.startedAt ?? "") || 0);
+  function cryptoDailyDue() {
+    if (!cryptoDailyEnabled() || elapsed("crypto_daily") < 30 * 60_000) return false;
+    const close = new Date(now() - 86_400_000).toISOString().slice(0, 10);
+    try {
+      const status = JSON.parse(readFileSync(join(dataDir, "Research", "crypto", "paper", "crypto_paper_status.json"), "utf8"));
+      return !status.dataEnd || status.dataEnd < close;
+    } catch { return true; }
+  }
+  const handledToday = (name, clock) => didToday(name, clock) &&
+    (state.last[name]?.ok !== false || elapsed(name) < 30 * 60_000);
   function stockDue(clock) {
     const last = state.last.daytrade_watch;
     return clock.weekday && clock.minute >= 9 * 60 + 35 && clock.minute < 16 * 60 &&
@@ -255,23 +267,24 @@ export function createAutopilot({ root, dataDir, python = "python", port = 3003,
     const watch = state.last.daytrade_watch;
     const todayWatch = watch?.session === clock.date ? watch : null;
     const close = todayWatch?.closeMinute ?? 16 * 60;
-    if (!todayWatch?.holiday && m >= close + 10 && !didToday("daytrade_close", clock)) return "daytrade_close";
+    if (!todayWatch?.holiday && m >= close + 10 && !handledToday("daytrade_close", clock)) return "daytrade_close";
     if (m >= 21 * 60 + 5 && !state.syncedOn?.startsWith(clock.date) && syncPrices) {
       state.syncedOn = clock.date;
       try { syncPrices(); log("info", "Autopilot started the evening price sync"); } catch (e) { log("warn", "Price sync failed", { error: e.message }); }
       return null;
     }
     const swing = state.last.swing;
-    const eveningSwing = didToday("swing", clock) && (swing.reason !== "launch catch-up" ||
+    const eveningSwing = handledToday("swing", clock) && (swing.reason !== "launch catch-up" ||
       easternClock(Date.parse(swing.startedAt)).minute >= 21 * 60 + 30);
     if (m >= 21 * 60 + 30 && !eveningSwing) return "swing";
-    if (m >= 22 * 60 + 15 && !didToday("schwab_daily", clock)) return "schwab_daily";
+    if (m >= 22 * 60 + 15 && !handledToday("schwab_daily", clock)) return "schwab_daily";
     if (includeWatch && stockDue(clock)) return "daytrade_watch";
     return null;
   }
   function nextTimes(clock) {
     return { swingCatchUpOnLaunch: "3 minutes after launch if a completed close needs processing", priceSync: "21:05 ET weekdays", swing: "21:30 ET weekdays",
       schwabDaily: "22:15 ET weekdays (incremental, 20-minute budget)", daytradeWatch: "every 5 min during NYSE sessions",
+      cryptoDaily: cryptoDailyEnabled() ? "catch up completed UTC closes" : "disabled",
       cryptoIntraday: cryptoEnabled() ? "every 5 min, 24/7" : "disabled", daytradeClose: "10 min after NYSE close", now: `${clock.date} ${String(Math.floor(clock.minute / 60)).padStart(2, "0")}:${String(clock.minute % 60).padStart(2, "0")} ET` };
   }
   async function tick() {
@@ -280,7 +293,7 @@ export function createAutopilot({ root, dataDir, python = "python", port = 3003,
     const tasks = [];
     if (!busy("crypto_intraday") && cryptoEnabled() && elapsed("crypto_intraday") >= 5 * 60_000) tasks.push("crypto_intraday");
     if (!busy("daytrade_watch") && stockDue(clock)) tasks.push("daytrade_watch");
-    const name = !state.running && due(clock, false);
+    const name = !state.running && (due(clock, false) ?? (cryptoDailyDue() ? "crypto_daily" : null));
     if (name && !busy(name)) tasks.push(name);
     await Promise.all(tasks.map((task) => runTask(task).catch((e) => log("warn", "Autopilot task error", { error: e.message }))));
     if (!state.running && String(env.TRADING_BLACKSWAN ?? "").toLowerCase() !== "off") {

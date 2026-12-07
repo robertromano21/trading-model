@@ -4,8 +4,8 @@
 
 Run by the dashboard's "Click here to reauthorize" button (or by hand). It needs schwab-py, so it must run with a
 Python that has it installed (the dashboard probes SCHWAB_AUTH_PYTHON, the repo .venv, then the "py -3" launcher).
-The existing token file is moved aside first so a fresh browser login always happens; it is restored if the login
-fails. A browser window opens: log in to Schwab and approve, then accept the 127.0.0.1 certificate warning if shown.
+The new token is written to a temporary path so a fresh browser login always happens and the existing token can
+still be used until the new login completes. A browser window opens for sign-in and approval on the host PC.
 App key and secret come from SCHWAB_APP_KEY / SCHWAB_APP_SECRET (environment or .env.local) and are never printed.
 After login only a market-data quote (SPY) is requested to verify the token; no account or order endpoints.
 
@@ -14,10 +14,12 @@ After login only a market-data quote (SPY) is requested to verify the token; no 
 
 import argparse
 import os
+import shutil
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from local_env import PROJECT_ROOT, load_local_env
 
@@ -48,29 +50,32 @@ def main(argv=None):
         return 4
     callback = os.environ.get("SCHWAB_CALLBACK_URL", "https://127.0.0.1:8182")
     token_path = Path(os.environ.get("SCHWAB_TOKEN_PATH") or PROJECT_ROOT / "schwab_token.json")
-    backup = None
-    if token_path.is_file():
-        backup = token_path.with_name(f"{token_path.name}.bak-{datetime.now():%Y%m%d-%H%M%S}")
-        token_path.rename(backup)
-        say(f"Moved the old token aside ({backup.name}).")
     say("Opening the Schwab login in your browser. Log in, approve the app, then accept the 127.0.0.1 "
         "certificate warning if the browser shows one.")
     started = time.time()
     try:
-        client = auth.easy_client(key, secret, callback, str(token_path), interactive=False,
-                                  callback_timeout=args.timeout)
-    except Exception as error:   # restore the previous token so nothing is lost
-        say(f"ERROR: login did not complete: {type(error).__name__}: {error}")
-        if backup and backup.is_file() and not token_path.is_file():
-            backup.rename(token_path)
-            say("Restored the previous token file.")
+        with TemporaryDirectory(prefix=".schwab-auth-", dir=token_path.parent) as staging:
+            candidate = Path(staging) / token_path.name
+            client = auth.easy_client(key, secret, callback, str(candidate), interactive=False,
+                                      callback_timeout=args.timeout)
+            if not candidate.is_file():
+                raise RuntimeError("Schwab did not return a token file.")
+            try:
+                response = client.get_quote("SPY")
+                say(f"Market-data verification returned HTTP {response.status_code}.")
+            except Exception as error:
+                say(f"WARNING: authorization completed but the test quote failed ({type(error).__name__}).")
+            if token_path.is_file():
+                backup = token_path.with_name(f"{token_path.name}.bak-{datetime.now():%Y%m%d-%H%M%S-%f}")
+                shutil.copy2(token_path, backup)
+            candidate.replace(token_path)
+    except Exception as error:
+        if "timeout" in type(error).__name__.lower():
+            say("ERROR: Schwab did not return to the local callback before the attempt timed out.")
+        else:
+            say(f"ERROR: Schwab authorization did not complete ({type(error).__name__}).")
         return 1
     say(f"New token saved to {token_path.name} after {time.time() - started:.0f}s.")
-    try:
-        response = client.get_quote("SPY")
-        say(f"Verified with a market-data quote request: HTTP {response.status_code}.")
-    except Exception as error:
-        say(f"WARNING: token saved but the test quote failed: {error}")
     say("DONE")
     return 0
 

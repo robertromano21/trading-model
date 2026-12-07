@@ -22,7 +22,7 @@ const compare = {
 export function describeAdxCondition(field, label, rule) {
   if (rule.values) return `${label} = ${rule.values.map(value => value ?? "(Blanks)").join(" or ")}`;
   const unit = points.has(field) ? " pp" : fractions.has(field) ? "%" : "";
-  const description = rule.conditions.map(({ op, value }) => `${relation[op]} ${value}${unit}`).join(` ${rule.join} `);
+  const description = rule.conditions.map(({ op, value }) => `${relation[op]} ${field === "close" ? "$" : ""}${value}${unit}`).join(` ${rule.join} `);
   return `${label} ${rule.conditions.length > 1 ? `(${description})` : description}`;
 }
 
@@ -99,7 +99,7 @@ function categoryEditor(body, field, rows, saved, apply) {
 function conditionEditor(body, field, saved) {
   const type = field === "ticker" ? "text" : dates.has(field) ? "date" : "number";
   const conditions = type === "number" ? numericConditions : type === "date" ? dateConditions : textConditions;
-  const unit = points.has(field) ? " (pp)" : fractions.has(field) ? " (%)" : "";
+  const unit = points.has(field) ? " (pp)" : fractions.has(field) ? " (%)" : field === "close" ? " (USD)" : "";
 
   function conditionRow(index) {
     const previous = saved?.conditions[index - 1];

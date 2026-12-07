@@ -1,4 +1,4 @@
-import { createAdxColumnFilters } from "./adx-column-filters.js";
+import { createAdxColumnFilters, describeAdxCondition } from "./adx-column-filters.js";
 import { createAdxFilterPresets } from "./adx-filter-presets.js";
 import { createAdxForwardReturns } from "./adx-forward-returns.js";
 
@@ -8,17 +8,16 @@ const price = new Intl.NumberFormat(undefined, { maximumFractionDigits: 4, minim
 const percent = new Intl.NumberFormat(undefined, { style: "percent", maximumFractionDigits: 2 });
 const ordinal = new Intl.PluralRules("en", { type: "ordinal" });
 const ordinalSuffix = { one: "st", two: "nd", few: "rd", other: "th" };
-const forwardReturnField = "avg5DayReturn";
+const forwardReturnField = "avg7SessionReturn";
 const papertradeField = "paperTrade";
 const columns = [
-  ["ticker", "Ticker"], [papertradeField, "Paper trade"], ["sp500", "S&P 500"],
+  ["ticker", "Ticker"], [papertradeField, "Paper trade"], ["sp500", "S&P 500"], ["close", "Stock price", price],
   ["adx", "Current ADX", indicator], ["priorAdx", "ADX 5D Ago", indicator],
   ["adxChange", "ADX Change", indicator], ["adxState", "ADX State"],
   ["ma20ZScore", "20-day MA Z-score", indicator], ["ma20Gap", "20-day MA Position", describePosition],
   ["ma20GapPercentile", "20-day MA Percentile", describePercentile],
-  [forwardReturnField, "Avg. 5-day Return", percent],
+  [forwardReturnField, "Avg. 7-session Return", percent],
   ["maPosition", "50-day MA Position", describePosition], ["gapChange", "50-day MA Gap (5D)", describeGap],
-  ["close", "Last Close", price],
   ["ma50", "Current 50 MA", price], ["pct50", "% vs. 50 MA", percent], ["priorClose", "Close 5D Ago", price],
   ["priorMa50", "50 MA 5D Ago", price], ["priorPct50", "% vs. 50 MA 5D Ago", percent],
   ["pct50Change", "Change vs. 50 MA (pp)", (value) => indicator.format(value * 100)],
@@ -32,7 +31,16 @@ const compactFields = new Set([
   forwardReturnField, "maPosition", "gapChange", "close",
 ]);
 const compactColumns = columns.filter(([field]) => compactFields.has(field));
+const columnLabels = new Map(columns.map(([field, label]) => [field, label]));
 const pageSize = 50;
+
+export function describeAdxFilters({ ticker = "", exactTicker, adxState, maStatus, columns }) {
+  const descriptions = [];
+  if (ticker.trim()) descriptions.push(`Ticker ${exactTicker ? "=" : "contains"} ${ticker.trim().toUpperCase()}`);
+  if (adxState) descriptions.push(`ADX state = ${adxState === "missing" ? "Needs history" : adxState}`);
+  if (maStatus) descriptions.push(`50 MA status = ${maStatus}`);
+  return [...descriptions, ...columns.map(([field, rule]) => describeAdxCondition(field, columnLabels.get(field) ?? field, rule))];
+}
 
 function describePosition(distance) {
   if (distance === 0) return "At average";
@@ -107,7 +115,7 @@ export function createAdxSummary(api, papertrade) {
     filters: readFilterSettings(),
     tickers: filteredTickers,
     reportVersion: version,
-  } : null, number, percent, render, new Map(columns.map(([field, label]) => [field, label])));
+  } : null, number, percent, render, columnLabels);
 
   const headings = columns.map(([field, label]) => {
     const header = document.createElement("th");
@@ -123,10 +131,12 @@ export function createAdxSummary(api, papertrade) {
     button.type = "button";
     button.className = "adx-sort-button";
     button.textContent = label;
-    if (field === "ma20GapPercentile") {
+    if (field === "close") {
+      button.title = "Saved closing price in USD.";
+    } else if (field === "ma20GapPercentile") {
       button.title = "Ranks the signed gap against earlier gaps on the same side of the 20-day average.";
     } else if (field === forwardReturnField) {
-      button.title = "Average five-session close-to-close return. Click a match count to see returns by condition.";
+      button.title = "Average seven-session close-to-close return. Click a match count to see returns by condition.";
     }
     button.addEventListener("click", () => {
       direction = sortBy === field ? -direction : 1;
@@ -391,5 +401,9 @@ export function createAdxSummary(api, papertrade) {
   node("adx-previous").addEventListener("click", () => { page--; render(); });
   node("adx-next").addEventListener("click", () => { page++; render(); });
   papertrade.onChange(render);
-  return () => latest ? undefined : loadDates();
+  async function open(latestSavedDate) {
+    if (latestSavedDate && loadingDates) await loadingDates;
+    if (!latest || (latestSavedDate && latestSavedDate > latest)) await loadDates();
+  }
+  return { open, readFilterSettings };
 }

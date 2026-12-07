@@ -44,6 +44,7 @@
     volume: 0.85,
     rate: 1,
     clock: "2x",
+    voiceChip: "10582",
     popups: true,          // visual alerts master
     speakCats: Object.fromEntries(CAT_IDS.map((c) => [c, true])),
     popCats: Object.fromEntries(CAT_IDS.map((c) => [c, true])),
@@ -64,6 +65,7 @@
     if (!["verbose", "light"].includes(s.analystNarration)) s.analystNarration = "verbose";
     if (!["sid", "browser"].includes(s.engine)) s.engine = "sid";
     if (!["1x", "2x", "4x"].includes(s.clock)) s.clock = "2x";
+    if (!["8580", "10582"].includes(s.voiceChip)) s.voiceChip = "10582";
     s.masterMute = s.masterMute === true;
     s.popups = s.popups !== false;
     delete s.speakTypes; delete s.popTypes; // superseded by per-category switches
@@ -526,21 +528,19 @@
     return chunks;
   }
 
-  function fetchScore(text) {
-    const key = settings.clock + "|" + settings.gender + "|" + settings.rate + "|" + text;
-    if (prefetchCache.has(key)) return prefetchCache.get(key);
-    const p = fetch("/voice/line.sidvoice", {
+  function voiceRequest(text) {
+    return {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        speaker: speakerName(),
-        text,
-        profile: analystProfile(),
-        clock: settings.clock,
-        chip: "10582",
-        timbre: "soft",
-      }),
-    }).then(async (r) => {
+      body: JSON.stringify({ speaker: speakerName(), text, profile: analystProfile(), clock: settings.clock,
+        chip: settings.voiceChip, timbre: settings.voiceChip === "10582" ? "soft" : "original" }),
+    };
+  }
+
+  function fetchScore(text) {
+    const key = settings.voiceChip + "|" + settings.clock + "|" + settings.gender + "|" + settings.rate + "|" + text;
+    if (prefetchCache.has(key)) return prefetchCache.get(key);
+    const p = fetch("/voice/line.sidvoice", voiceRequest(text)).then(async (r) => {
       if (!r.ok) {
         const detail = await r.json().catch(() => null);
         throw new Error("voice " + r.status + (detail && detail.error ? ": " + detail.error : ""));
@@ -562,11 +562,7 @@
 
   async function playWavFallback(text, setStop) {
     const ctx = unlockAudio();
-    const r = await fetch("/api/alerts/speak.wav", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text, gender: settings.gender, clock: settings.clock, rate: 4.6 * settings.rate }),
-    });
+    const r = await fetch("/voice/line.wav", voiceRequest(text));
     if (!r.ok) throw new Error("wav " + r.status);
     const buf = await r.arrayBuffer();
     if (ctx) {
@@ -829,6 +825,13 @@
     toggleSettings() { unlockAudio(); togglePanel(); },
     setMasterMute(muted) { settings.masterMute = !!muted; if (!muted) settings.voiceMode = "speech"; if (muted) stopSpeaking(); saveSettings(); renderPanel(); },
     setAnalystNarration(mode) { if (mode === "verbose" || mode === "light") { settings.analystNarration = mode; saveSettings(); } },
+    loadSidPlayer: ensureVoice,
+    setVoiceChip(chip) {
+      if (!["8580", "10582"].includes(chip) || chip === settings.voiceChip) return;
+      settings.voiceChip = chip;
+      prefetchCache.clear();
+      saveSettings();
+    },
     voiceOn,
     audioLocked,
     stop: stopSpeaking,

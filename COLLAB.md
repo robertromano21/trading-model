@@ -6,9 +6,9 @@ Open the mapped drive or `\\<host>\Trading-Model` with **File → Open Folder** 
 
 - Before starting a shared-folder session, agree who owns the files and who will run Git commands. Coordinate pulls, branch changes, merges, and commits because they affect the shared checkout.
 - Work on different source files or use separate clones when both people need to edit the same files. Tell each other when a change is ready to integrate or when a local server needs a restart.
-- Run the dashboard and scheduled paper jobs from each person's **local clone**. Put its data, dependencies, logs, models, and credentials on that machine's local disk. An ignored file created inside the share is still visible on the share.
-- Use one owner per data directory. Keep SQLite databases, their WAL and SHM files, and writable paper state off the network share. If transferring a permitted data snapshot, stop its writers first or use SQLite's online backup API. Exchange derived reports or snapshots only when the data license permits it.
-- Configure Massive and FRED in each local copy. The settings page can write `.env.local` beside the source. Keep Schwab credentials and tokens and analyst keys local as well. Review staged files before committing.
+- MSI runs the shared dashboard from the OneDrive checkout. Both collaborators use that host through its private Tailscale dashboard. Keep MSI as the sole writer of its paper database. An ignored file created inside OneDrive is still synchronized.
+- Use one owner per data directory. MSI is the only writer of the live state under `.msi-host/`. Use the Tailscale dashboard on the other PC. If transferring a permitted data snapshot, stop its writers first or use SQLite's online backup API. Exchange derived reports or snapshots only when the data license permits it.
+- Configure Massive and FRED in each local copy. The settings page can write `.env.local` beside the source. The MSI host reads its Schwab credentials, token, and analyst keys from the ignored `.msi-host/` directory. Review staged files before committing.
 
 ## Local files
 
@@ -22,7 +22,7 @@ Open the mapped drive or `\\<host>\Trading-Model` with **File → Open Folder** 
 | `logs/`, `models/` | Local runtime logs and optional model downloads |
 | `ADX worksheet 2.0.xlsm` | Optional workbook for manual Excel updates. Use your own local copy when running an update. |
 
-`PRICES_DATA_DIR` can point to another local data folder. `ADX_WORKBOOK_PATH` overrides the workbook path. Settings and other runtime files can still be written beside the code, so use a local clone even if the data path is overridden.
+On MSI, the scheduled task and desktop shortcut invoke the machine-local launchers in the OneDrive checkout. The live data, credentials, logs, and Python runtimes are under `.msi-host/`, inside the same OneDrive project. This directory and its ownership marker are ignored by Git. The older `Massive/` copy is retained for comparing the two histories. Keep the OneDrive source and launcher files available offline. Shared edits are served from that checkout. Restart the **Trading Model Host** task to reload Node.js code. The other PC uses the private dashboard in its browser.
 
 ## Commands from a local clone
 

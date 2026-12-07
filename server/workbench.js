@@ -78,7 +78,7 @@ export function easternClock(now = Date.now()) {
     regular: weekday && minute >= 570 && minute < 960, extended: weekday && minute >= 420 && minute < 1200 };
 }
 
-export function createWorkbench({ root, dataDir, python = "python", log = () => {}, fetchImpl = globalThis.fetch,
+export function createWorkbench({ root, dataDir, envFile = join(root, ".env.local"), python = "python", log = () => {}, fetchImpl = globalThis.fetch,
   now = () => Date.now(), env = process.env, spawnImpl = spawn, sqlite = null, requestId = () => undefined, onJobDone = null,
   pidAlive = pidIsAlive, setIntervalImpl = setInterval, clearIntervalImpl = clearInterval } = {}) {
   const engineDir = join(root, "engine");
@@ -141,9 +141,12 @@ export function createWorkbench({ root, dataDir, python = "python", log = () => 
   function schwabStatus() {
     const config = { appKeySet: Boolean(env.SCHWAB_APP_KEY?.trim()), appSecretSet: Boolean(env.SCHWAB_APP_SECRET?.trim()),
       callbackUrl: env.SCHWAB_CALLBACK_URL?.trim() || "https://127.0.0.1:8182", envFile: ".env.local" };
+    const setupNeeded = !config.appKeySet || !config.appSecretSet;
+    const authInProgress = Boolean(reauthStarting || reauth?.status === "running");
     const data = readToken();
-    if (!data) return { tokenFile: false, usable: false, setupNeeded: true, config,
-      reason: config.appKeySet && config.appSecretSet ? "Schwab is not authorized yet (no schwab_token.json)." : "Schwab is not set up yet." };
+    if (!data) return { tokenFile: false, usable: false, setupNeeded, authInProgress, config,
+      reason: authInProgress ? "Waiting for the Schwab browser callback." : setupNeeded
+        ? "Schwab is not set up yet." : "Schwab is not authorized yet." };
     const token = data.token ?? {};
     const accessMs = (token.expires_at ?? 0) * 1000;
     const refreshMs = data.creation_timestamp ? (data.creation_timestamp + 7 * 86400) * 1000 : null;
@@ -152,7 +155,7 @@ export function createWorkbench({ root, dataDir, python = "python", log = () => 
     const usable = accessValid || (refreshValid && canRefresh());
     const reason = usable ? null : !refreshValid ? "The Schwab refresh token has expired (7-day limit): sign in again with schwab-py."
       : "The access token expired and SCHWAB_APP_KEY / SCHWAB_APP_SECRET are not set, so it cannot be refreshed.";
-    return { tokenFile: true, usable, reason, config, setupNeeded: !config.appKeySet || !config.appSecretSet, accessTokenValid: accessValid, accessTokenExpires: fmt(accessMs),
+    return { tokenFile: true, usable, reason, config, setupNeeded, authInProgress, accessTokenValid: accessValid, accessTokenExpires: fmt(accessMs),
       refreshTokenExpiresAbout: fmt(refreshMs), refreshTokenValid: refreshValid, canRefresh: canRefresh(),
       lastError: schwabError, requestsLastMinute: requestBudget.used(), limitPerMinute: SCHWAB_PER_MINUTE };
   }
@@ -470,6 +473,7 @@ export function createWorkbench({ root, dataDir, python = "python", log = () => 
 
   // ------------------------------------------------------------------ Schwab re-authorization (runs engine/schwab_reauth.py)
   let reauth = null;
+  let reauthStarting = null;
   let authPython = null;
   const redact = (text) => {
     let out = String(text);
@@ -505,6 +509,10 @@ export function createWorkbench({ root, dataDir, python = "python", log = () => 
   }
   async function startReauth() {
     if (reauth?.status === "running") return reauthView();
+    reauthStarting ??= launchReauth().finally(() => { reauthStarting = null; });
+    return reauthStarting;
+  }
+  async function launchReauth() {
     if (!env.SCHWAB_APP_KEY?.trim() || !env.SCHWAB_APP_SECRET?.trim()) {
       throw Object.assign(new Error("Enter the Schwab app key and secret first (saved to .env.local)."), { status: 409 });
     }
@@ -564,7 +572,7 @@ export function createWorkbench({ root, dataDir, python = "python", log = () => 
       updates.SCHWAB_CALLBACK_URL = callback.replace(/\/$/, "");
     }
     if (!Object.keys(updates).length) throw Object.assign(new Error("Nothing to save."), { status: 400 });
-    const file = join(root, ".env.local");
+    const file = envFile;
     const lines = existsSync(file) ? readFileSync(file, "utf8").split(/\r?\n/) : [];
     const names = Object.keys(updates);
     const kept = lines.filter((l) => !names.some((n) => new RegExp(`^\\s*(export\\s+)?${n}\\s*=`).test(l)));

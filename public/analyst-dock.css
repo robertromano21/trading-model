@@ -201,6 +201,34 @@
 #tm-console .tmc-status { flex: 1; font: 7px/1.6 var(--tmc-pixel); color: #aaa; }
 #tm-console[data-busy="1"] .tmc-send { opacity: .5; }
 
+/* ---- audio panel ---- */
+#tm-console .tmc-audio {
+  position: absolute; inset: auto 0 calc(100% + 7px); max-height: min(345px, calc(100dvh - 115px));
+  overflow: auto; padding: 10px 12px; border: 1px solid var(--tmc-border); border-radius: 6px;
+  background: #111; color: #eee; box-shadow: 0 3px 12px #000a; font: 12px/1.35 var(--tmc-plain);
+}
+#tm-console .tmc-audio[hidden], #tm-console .tmc-audio [hidden] { display: none; }
+#tm-console .tmc-audio h2 { margin: 0 0 7px; font: 12px/1.4 var(--tmc-plain); font-weight: bold; color: var(--tmc-gold); }
+#tm-console .tmc-track, #tm-console .tmc-transport, #tm-console .tmc-audio-settings,
+#tm-console .tmc-audio-import, #tm-console .tmc-audio-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 8px; }
+#tm-console .tmc-track { justify-content: space-between; margin-bottom: 8px; overflow-wrap: anywhere; }
+#tm-console .tmc-track span, #tm-console .tmc-transport span { color: #b6b6b6; font-size: 11px; }
+#tm-console .tmc-audio button, #tm-console .tmc-audio select, #tm-console .tmc-audio input[type="number"] {
+  padding: 3px 6px; border: 1px solid #626262; border-radius: 2px; background: #1e1e1e;
+  color: #f2f2f2; font: 11px/1.4 var(--tmc-plain); color-scheme: dark;
+}
+#tm-console .tmc-audio button:disabled { opacity: .55; cursor: default; }
+#tm-console .tmc-audio label { display: inline-flex; align-items: center; gap: 4px; }
+#tm-console .tmc-audio input[type="range"] { accent-color: var(--tmc-gold); }
+#tm-console .tmc-audio [data-position] { display: block; width: 100%; margin: 6px 0; }
+#tm-console .tmc-audio [data-volume] { width: 65px; }
+#tm-console .tmc-audio [data-duration] { width: 58px; }
+#tm-console .tmc-audio-actions, #tm-console .tmc-audio-import { margin-top: 8px; }
+#tm-console .tmc-audio [role="status"] { margin: 7px 0 0; color: #ead29d; }
+#tm-console .tmc-audio [role="status"]:empty { display: none; }
+#tm-console .tmc-btns .tmc-audio-toggle { background: #161616; color: var(--tmc-gold); border-color: #555; }
+#tm-console .tmc-btns .tmc-audio-toggle[aria-expanded="true"] { background: var(--tmc-gold); color: #141414; }
+
 /* ---- collapsed tab ---- */
 #tm-console .tmc-tab {
   display: none;

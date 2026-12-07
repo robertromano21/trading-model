@@ -26,6 +26,7 @@
       <a href="#history" id="history-tab">History</a>
       <a href="#adx-summary" id="adx-summary-tab">ADX Summary</a>
       <a href="#model" id="model-tab">Model</a>
+      <a href="#backtest" id="backtest-tab">Backtester</a>
       <a href="/paper-wizard.html">Strategy lab</a>
     </nav>
 
@@ -200,7 +201,9 @@
       <div class="page-heading">
         <h1 id="adx-summary-title">ADX Summary</h1>
         <p>The workbook’s ADX and 50-day moving-average rules for every ticker in a saved market session.</p>
-        <p><a href="#adx-positions">View ADX test positions</a></p>
+        <div class="adx-summary-actions">
+          <p><a href="#adx-positions">View ADX test positions</a></p>
+        </div>
       </div>
       <section class="card" aria-label="ADX market summary">
         <div class="filters adx-filters">
@@ -228,13 +231,14 @@
           </select></div>
           <button id="adx-apply-preset" type="button" disabled>Apply preset</button>
           <button id="adx-save-preset" type="button">Save preset</button>
-          <button id="adx-run-forward" type="button" disabled>Run 5-day return analysis</button>
+          <button id="adx-run-forward" type="button" disabled>Run 7-session return analysis</button>
+          <button id="adx-open-backtest" type="button">Backtest these filters</button>
           <p id="adx-preset-status" role="status"></p>
         </div>
         <p class="adx-status adx-forward-status" id="adx-papertrade-status" role="status"></p>
         <p class="adx-status adx-forward-status" id="adx-forward-status" role="status"></p>
         <section class="adx-forward-results" id="adx-forward-results" aria-labelledby="adx-forward-title" hidden>
-          <h2 id="adx-forward-title">5-day historical returns</h2>
+          <h2 id="adx-forward-title">7-session historical returns</h2>
           <p id="adx-forward-stale" class="warn" hidden>The filtered table changed. Run the analysis again to update these results.</p>
           <p id="adx-forward-coverage"></p>
           <dl class="adx-forward-metrics">
@@ -256,13 +260,13 @@
         </section>
         <dialog class="adx-preset-dialog adx-condition-dialog" id="adx-condition-dialog" aria-labelledby="adx-condition-title">
           <div class="adx-condition-heading">
-            <h2 id="adx-condition-title">5-day returns by condition</h2>
+            <h2 id="adx-condition-title">7-session returns by condition</h2>
             <button id="adx-condition-close" type="button" autofocus>Close</button>
           </div>
           <p id="adx-condition-status" role="status"></p>
           <div class="table-scroll" id="adx-condition-table" hidden>
             <table>
-              <thead><tr><th>Condition</th><th>Avg. 5-day return</th><th>Matches</th></tr></thead>
+              <thead><tr><th>Condition</th><th>Avg. 7-session return</th><th>Matches</th></tr></thead>
               <tbody id="adx-condition-rows"></tbody>
             </table>
           </div>
@@ -457,9 +461,9 @@
           <form id="bt-form" class="model-form">
             <div>
               <label for="bt-mode">Universe</label>
-              <select id="bt-mode"><option value="single">Single ticker</option><option value="portfolio">Portfolio</option></select>
+              <select id="bt-mode"><option value="single">Single ticker</option><option value="portfolio">Portfolio</option><option value="sp500">S&amp;P 500</option></select>
             </div>
-            <label class="check" id="bt-all-field" hidden><input type="checkbox" id="bt-all"> Use every saved ticker</label>
+            <label class="check" id="bt-all-field" hidden><input type="checkbox" id="bt-all"> <span id="bt-all-label">Use every saved ticker</span></label>
             <div id="bt-picker">
               <label for="bt-search">Find ticker</label>
               <input type="search" id="bt-search" placeholder="Filter saved symbols" autocomplete="off">
@@ -478,6 +482,11 @@
               <div><label for="bt-end">End date</label><input id="bt-end" type="date" required></div>
             </div>
             <div>
+              <label for="bt-test-start">Test start date</label>
+              <input id="bt-test-start" type="date" aria-describedby="bt-split-help">
+              <p class="field-detail" id="bt-split-help">Training ends before the test starts. Leave blank for a single period.</p>
+            </div>
+            <div>
               <label for="bt-strategy">Strategy</label>
               <select id="bt-strategy" required disabled aria-describedby="bt-strategy-status">
                 <option value="">Loading strategies…</option>
@@ -485,13 +494,27 @@
               <p class="field-detail" id="bt-strategy-status" role="status"></p>
               <button type="button" id="bt-retry" hidden>Retry loading</button>
             </div>
+            <div id="bt-adx-filters" hidden>
+              <p>Entry rules from ADX Summary</p>
+              <ul class="bt-adx-rules" id="bt-adx-rules"></ul>
+              <p class="field-detail">Each qualifying close starts a $10 position. One position can be open per ticker.</p>
+            </div>
             <div id="bt-parameters" class="bt-field-grid"></div>
-            <details class="bt-details">
-              <summary>Capital, costs, and stop loss</summary>
+            <div id="bt-adx-limits" hidden>
+              <div class="bt-field-grid">
+                <div><label for="bt-adx-take-profit">Take profit (%)</label>
+                  <input id="bt-adx-take-profit" type="number" min="0" max="100000" step="any" value="0" required></div>
+                <div><label for="bt-adx-stop-loss">Stop loss (%)</label>
+                  <input id="bt-adx-stop-loss" type="number" min="0" max="100" step="any" value="0" required></div>
+              </div>
+              <p class="field-detail">Limits are checked at the close and fill at the following session’s open. Use 0 to turn a limit off.</p>
+            </div>
+            <details class="bt-details" id="bt-portfolio-costs">
+              <summary id="bt-costs-title">Capital, costs, and stop loss</summary>
               <div id="bt-costs" class="bt-field-grid"></div>
-              <p class="field-detail">A stop loss of 0% leaves the stop off.</p>
+              <p class="field-detail" id="bt-costs-help">A stop loss of 0% leaves the stop off.</p>
             </details>
-            <div class="bt-dividends">
+            <div class="bt-dividends" id="bt-portfolio-dividends">
               <label class="check"><input type="checkbox" id="bt-dividends"> Include cash dividends</label>
               <p class="field-detail" id="bt-dividend-status"></p>
               <button type="button" id="bt-sync" hidden>Sync dividends</button>
@@ -509,23 +532,40 @@
           <div class="card-heading">
             <h2 id="bt-result-title">Backtest results</h2>
             <p id="bt-result-summary">Run a strategy or open a saved run.</p>
+            <p id="bt-result-filters" hidden></p>
           </div>
           <div id="bt-result" hidden>
+            <div id="bt-split-result" hidden>
+              <div class="table-scroll"><table id="bt-split-table" aria-label="Training and test comparison"></table></div>
+              <div class="bt-period-picker">
+                <label for="bt-period">Detailed results</label>
+                <select id="bt-period"><option value="training">Training</option><option value="test">Test</option></select>
+              </div>
+            </div>
             <dl class="metrics bt-metrics" id="bt-metrics"></dl>
             <div class="bt-chart-wrap"><canvas id="bt-equity" role="img" aria-label="Strategy equity and buy-and-hold benchmark"></canvas></div>
             <p class="field-detail bt-chart-status" id="bt-chart-status" hidden></p>
             <ul id="bt-warnings" class="bt-warnings" hidden></ul>
             <details class="bt-details bt-result-method">
               <summary>Execution assumptions</summary>
-              <p>Long-only. Signals at the close fill on the next available open. Slots are sized from prior equity and cash. Stop gaps fill at the open. Open positions are marked at the last saved close.</p>
-              <p>Fees and slippage apply to both sides. Included cash dividends are credited on the ex-date and held as cash until used. Buy-and-hold starts at the first available open without trading costs. Sharpe uses daily returns and a zero risk-free rate.</p>
+              <div id="bt-portfolio-method">
+                <p>Long-only. Signals at the close fill on the next available open. Slots are sized from prior equity and cash. Stop gaps fill at the open. Open positions are marked at the last saved close.</p>
+                <p>Fees and slippage apply to both sides. Included cash dividends are credited on the ex-date and held as cash until used. Buy-and-hold starts at the first available open without trading costs. Sharpe uses daily returns and a zero risk-free rate.</p>
+              </div>
+              <div id="bt-adx-method" hidden>
+                <p>Entries use saved closes. A limit hit or the end of the holding period triggers an exit at the following session’s open. Positions with a missing exit open remain pending.</p>
+                <p>Return on entry value is total marked profit or loss divided by dollars committed across all entries. SPY buy-and-hold is the close-to-close price change for the period.</p>
+              </div>
+              <p id="bt-native-method" hidden>Trading Model portfolio rules size positions in whole shares and fill at the next open using the Schwab stock cost model. The benchmark is SPY.</p>
+              <p id="bt-scanner-method" hidden>Uses the default Dashboard Model settings and that strategy’s close or protective-stop fills. Each long or short starts with $10 of exposure. Returns use total entry value.</p>
+              <p id="bt-split-method" hidden>Each period starts with no positions. Earlier prices warm up indicators.</p>
             </details>
-            <div class="card-heading"><h3>Closed trades</h3><p id="bt-trade-summary"></p></div>
+            <div class="card-heading"><h3>Positions taken</h3><p id="bt-trade-summary"></p></div>
             <div class="table-scroll">
               <table>
                 <thead><tr><th scope="col">Ticker</th><th scope="col">Entry date</th><th scope="col">Entry fill</th>
-                  <th scope="col">Exit date</th><th scope="col">Exit fill</th><th scope="col">Net P&amp;L</th>
-                  <th scope="col">Return</th><th scope="col">Exit reason</th></tr></thead>
+                  <th scope="col">Shares</th><th scope="col">Scheduled exit</th><th scope="col">Exit signal</th><th scope="col">Exit or mark date</th><th scope="col">Exit or mark price</th>
+                  <th scope="col">P&amp;L</th><th scope="col">Return</th><th scope="col">Status</th></tr></thead>
                 <tbody id="bt-trades"></tbody>
               </table>
             </div>
@@ -550,8 +590,8 @@
           <p class="empty" id="bt-saved-empty">No backtests saved.</p>
         </div>
         <div id="bt-comparison" hidden>
-          <div class="card-heading"><h3>Run comparison</h3><p>Equity change from each run's starting capital.</p></div>
-          <div class="bt-chart-wrap"><canvas id="bt-overlay" role="img" aria-label="Equity change for selected backtests"></canvas></div>
+          <div class="card-heading"><h3>Run comparison</h3><p>Returns for the selected runs.</p></div>
+          <div class="bt-chart-wrap"><canvas id="bt-overlay" role="img" aria-label="Returns for selected backtests"></canvas></div>
           <div class="table-scroll"><table id="bt-compare-table"></table></div>
         </div>
       </section>

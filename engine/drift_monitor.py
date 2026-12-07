@@ -32,6 +32,7 @@ import numpy as np
 import pandas as pd
 
 from fetch_and_model import DATA_DIR, PROJECT_ROOT
+from risk import _nyse_sessions
 
 RESEARCH = DATA_DIR / "Research"
 # The real paper account trades plain TSMOM since 2026-11-25, so its expected ranges come from the TSMOM walk-forward.
@@ -123,10 +124,10 @@ def _block_bootstrap(values, window, n_boot=BOOTSTRAP, seed=RNG_SEED):
         sample = np.concatenate([x[s:s + block] for s in starts])[:n]
         if len(sample) < window:
             continue
-        roll = pd.Series(sample)
-        compounded = (1 + roll).rolling(window).apply(lambda v: float(np.prod(1 + v) - 1), raw=True)
-        vol = roll.rolling(window).std(ddof=1) * math.sqrt(252)
-        stats.append((float(compounded.iloc[-1]), float(vol.iloc[-1])))
+        window_returns = sample[-window:]
+        compounded = np.prod(1 + window_returns) - 1
+        vol = np.std(window_returns, ddof=1) * math.sqrt(252)
+        stats.append((float(compounded), float(vol)))
     if not stats:
         return None
     ret, vol = zip(*stats)
@@ -219,9 +220,10 @@ def daytrade_fill_series(trades, summary=None):
             first = min(first, pd.Timestamp(fp))
         if lp:
             last = max(last, pd.Timestamp(lp))
-    calendar = pd.bdate_range(first, last)
+    calendar = _nyse_sessions(first.date().isoformat(), (last + pd.Timedelta(days=1)).date().isoformat())
+    calendar = calendar[calendar <= last]
     daily = counts.reindex(calendar, fill_value=0).astype(float)
-    return daily.rolling(20, min_periods=1).mean()
+    return daily.rolling(20, min_periods=20).mean()
 
 
 def build_expected(paths):
@@ -462,16 +464,23 @@ def load_realized(paths, account="default", source="paper", asof=None, decisions
                                         (dt_account,)))
             if not daily.empty:
                 daily["session_date"] = _as_dates(daily["session_date"]).dt.normalize()
-                daily = daily.set_index("session_date")
+                daily = daily.set_index("session_date").loc[:asof_ts]
                 # 20-day mean fills per session, including days with zero trades (matches the walk-forward series).
                 count = daily["trades"].astype(float)
-                fill_rate_s = count.rolling(20, min_periods=1).mean()
-                metrics["daytrade_fill_rate"] = _clean(float(fill_rate_s.iloc[-1])) if len(fill_rate_s) else None
+                fill_rate_s = count.rolling(20, min_periods=20).mean()
+                metrics["daytrade_fill_rate"] = _clean(fill_rate_s.get(asof_ts))
+                if len(count) < 20:
+                    notes.append(f"The day trader recorded {int(count.sum())} fills in {len(count)} booked sessions. "
+                                 "The fill-rate drift comparison requires 20 sessions.")
+                elif asof_ts not in fill_rate_s.index:
+                    notes.append("The day trader has yet to book the swing account's latest session.")
             else:
                 metrics["daytrade_fill_rate"] = None
                 notes.append("No day-trading sessions booked yet.")
         elif _has(db, "dt_trades"):
             trades = pd.DataFrame(_table(db, "SELECT session_date FROM dt_trades WHERE account=?", (dt_account,)))
+            if not trades.empty:
+                trades = trades[_as_dates(trades["session_date"]).dt.normalize() <= asof_ts]
             fill_rate_s = daytrade_fill_series(trades, None) if not trades.empty else pd.Series(dtype=float)
             metrics["daytrade_fill_rate"] = _clean(float(fill_rate_s.dropna().iloc[-1])) if len(fill_rate_s.dropna()) else None
         else:
@@ -698,7 +707,9 @@ def build_report(expected, realized, state, update_cusum_state=True):
         band = (expected.get("bands") or {}).get(name)
         value = (realized.get("metrics") or {}).get(name)
         flag = classify(value, band)
-        if update_cusum_state and value is not None:
+        if flag is None:
+            slot = {}
+        elif update_cusum_state:
             slot = update_cusum(cusum_state, name, value, band)
         else:
             slot = cusum_state.get(name) or {}
@@ -723,7 +734,7 @@ def build_report(expected, realized, state, update_cusum_state=True):
             "seqAlarm": bool(slot.get("seqAlarm")),
             "cusumN": slot.get("n"),
         }
-    status = overall_status(flags, cusum_state)
+    status = overall_status(flags, {name: slot for name, slot in cusum_state.items() if flags.get(name) is not None})
     if not realized.get("sessions"):
         status = "awaiting"
     breaches = breaches_sev or breaches_warn
@@ -736,6 +747,9 @@ def build_report(expected, realized, state, update_cusum_state=True):
         "sequential mean test so the monitor learns whether live behavior still matches the backtest. "
         "It does not auto-retune the strategy or shrink positions on its own."
     )
+    notes = list(expected.get("notes") or []) + list(realized.get("notes") or [])
+    if 0 < sessions < 20:
+        notes.append(f"The paper record has {sessions} sessions. Early portfolio changes can dominate the persistence tests.")
     report = {
         "generatedAt": _now(),
         "status": status,
@@ -748,7 +762,7 @@ def build_report(expected, realized, state, update_cusum_state=True):
         "metrics": metrics,
         "breaches": breaches,
         "persistent": persistent,
-        "notes": list(expected.get("notes") or []) + list(realized.get("notes") or []),
+        "notes": notes,
         "learning": {
             "paperSessions": sessions,
             "metricsCompared": len(compared),
@@ -785,6 +799,9 @@ def run(account="default", asof=None, source="paper", paths=None, emit_fn=None, 
     decisions = _read_csv(paths["wf_decisions"])
     realized = load_realized(paths, account=account, source=source, asof=asof, decisions=decisions)
     state = load_state(paths["state"])
+    if state.get("daytradeFillWindow") != 20:
+        state.setdefault("cusum", {}).pop("daytrade_fill_rate", None)
+        state["daytradeFillWindow"] = 20
     same_day = bool(realized.get("asof") and state.get("lastAsOf") == realized.get("asof"))
     report, state = build_report(expected, realized, state, update_cusum_state=not same_day)
     state["lastAsOf"] = realized.get("asof")

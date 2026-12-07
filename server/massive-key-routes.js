@@ -6,7 +6,7 @@ import { upsertEnvValue } from "./nowcast-routes.js";
 
 export const MASSIVE_KEY_RE = /^[A-Za-z0-9_\-]{16,80}$/;
 
-export function createMassiveKeyRoutes({ root, env = process.env, fetchImpl = globalThis.fetch, log = () => {}, onChange = () => {} } = {}) {
+export function createMassiveKeyRoutes({ root, envFile = join(root, ".env.local"), env = process.env, fetchImpl = globalThis.fetch, log = () => {}, onChange = () => {} } = {}) {
   const status = () => ({ set: Boolean(env.MASSIVE_API_KEY?.trim()), envFile: ".env.local" });
 
   async function test(candidate) {
@@ -31,7 +31,7 @@ export function createMassiveKeyRoutes({ root, env = process.env, fetchImpl = gl
       if (!MASSIVE_KEY_RE.test(key)) return response.status(400).json({ error: "Paste the API key from your Massive dashboard (letters, digits, - or _).", ...status() });
       const result = await test(key);
       if (!result.ok && request.body?.force !== true) return response.status(400).json({ error: result.message, ...status() });
-      upsertEnvValue(join(root, ".env.local"), "MASSIVE_API_KEY", key);
+      upsertEnvValue(envFile, "MASSIVE_API_KEY", key);
       env.MASSIVE_API_KEY = key;
       try { onChange(true); } catch { /* status refresh only */ }
       log("info", "Massive API key saved to .env.local", { field: "MASSIVE_API_KEY", tested: result.ok });

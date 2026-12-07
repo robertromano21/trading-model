@@ -154,6 +154,7 @@ export function fallbackAdjudicate(text) {
   }
   if ((m = l.match(/\b(retire|delete|close)\s+(?:experiment\s+)?account\s+(\d{4})\b/))) return out(m[1] === "delete" ? "EXPERIMENT_DELETE" : "EXPERIMENT_RETIRE", { id: m[2] });
   if (/\b(list|show)\b.*\bexperiment/.test(l)) return out("EXPERIMENT_LIST");
+  if (/\b(?:backtest drift|drift warning|paper drift)\b/.test(l)) return out("PAPER2_DRIFT");
   if ((m = l.match(/\bbacktest\s+(tsmom|momentum|trend|meanrev|mean[- ]reversion|combined)\b/))) {
     const family = /mean/.test(m[1]) ? "MEANREV" : m[1] === "combined" ? "COMBINED" : "TSMOM";
     const args = { family };
@@ -316,7 +317,8 @@ export function createActions({ fetchImpl = globalThis.fetch, tools = null, llm 
       const result = spec.route ? await callRoute(spec.route, v.args) : await runMath(id, v.args);
       learnLog({ action: id, args: v.args, output: { summary: brief(result).slice(0, 2000) } });
       if (MATH_ACTIONS[id] && !result?.holdoutLook) remember({ kind: "EVENT", text: `User-requested ${spec.label} (${JSON.stringify(v.args)}): ${brief(result).slice(0, 900)}` });
-      return { ok: true, kind: "action", action: id, label: spec.label, args: v.args, ...present(result) };
+      return { ok: true, kind: "action", action: id, label: spec.label, args: v.args,
+        ...(id === "PAPER2_DRIFT" ? presentDrift(result) : present(result)) };
     } catch (e) {
       learnLog({ action: id, args: v.args, ok: false, error: e.message });
       return { ok: false, kind: "error", action: id, code: e.code || "FAILED", text: `${spec.label} failed: ${e.message}` };
@@ -439,4 +441,29 @@ export function present(result) {
   }
   const note = result?.holdoutNote ? `\n\n_${result.holdoutNote}_` : "";
   return { answer: (lines.length ? lines.map((l) => "- " + l).join("\n") : "Done.") + note, table };
+}
+
+function presentDrift(report) {
+  const metrics = report.metrics ?? {};
+  const labels = (keys) => (keys ?? []).map((key) => metrics[key]?.label || key).join(", ") || "none";
+  const expected = report.expected;
+  const format = (key, value) => {
+    if (!Number.isFinite(value)) return "Awaiting observations";
+    if (key === "position_count") return String(value);
+    if (key === "slippage_bps") return `${value.toFixed(1)} bps`;
+    if (key === "daytrade_fill_rate") return `${value.toFixed(2)} fills/session`;
+    return `${(value * 100).toFixed(2)}%`;
+  };
+  const rows = Object.entries(metrics).map(([key, m]) => [
+    m.label ?? key, format(key, m.value),
+    m.band ? `${format(key, m.band.p5)} to ${format(key, m.band.p95)}` : "Unavailable",
+    [m.flag, (m.cusumAlarm || m.seqAlarm) && "persistent"].filter(Boolean).join(", ") || "Unscored",
+  ]);
+  return { answer: [
+    `The ${report.source || "paper"} account ${report.account || "default"} has drift status ${report.status || "awaiting"}${report.asof ? ` as of ${report.asof}` : ""}. It has ${report.paperSessions ?? 0} paper sessions.`,
+    expected?.start && expected.end ? `Walk-forward reference ${expected.start} to ${expected.end} (${expected.sessions} out-of-sample sessions).` : "",
+    `Outside the point-in-time bands: ${labels(report.breaches)}.`,
+    `Persistent alerts: ${labels(report.persistent)}.`,
+    ...(report.notes ?? []).filter((note) => typeof note === "string"),
+  ].filter(Boolean).join("\n\n"), table: { columns: ["Metric", "Observed", "Backtest 5–95% band", "Flag"], rows } };
 }

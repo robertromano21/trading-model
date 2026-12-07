@@ -2,6 +2,7 @@
 
 import json
 import logging
+import math
 import sqlite3
 import sys
 from bisect import bisect_right
@@ -13,12 +14,40 @@ from fetch_and_model import DATABASE
 from price_history import open_history
 
 HOLD_SESSIONS = 7
+MAX_HOLD_SESSIONS = 2520
+
+
+def parse_exit_limits(limits):
+    if limits is None:
+        limits = {}
+    if not isinstance(limits, dict):
+        raise ValueError("Enter valid take-profit and stop-loss percentages.")
+    profit, loss = (limits.get(key, 0) for key in ("takeProfitPct", "stopLossPct"))
+    if (type(profit) not in (float, int) or not 0 <= profit <= 100_000 or
+            type(loss) not in (float, int) or not 0 <= loss <= 100):
+        raise ValueError("Enter a take-profit percentage from 0 to 100,000 and a stop loss from 0 to 100.")
+    return {"takeProfitPct": profit, "stopLossPct": loss}
+
+
+def exit_limit_reason(entry, close, limits):
+    change = (close - entry) / entry * 100
+    profit, loss = limits["takeProfitPct"], limits["stopLossPct"]
+    if profit and (change >= profit or math.isclose(change, profit, rel_tol=1e-12)):
+        return "Take profit"
+    if loss and (change <= -loss or math.isclose(change, -loss, rel_tol=1e-12)):
+        return "Stop loss"
+    return None
+
+
+def holding_calendar(first, last, hold_sessions=HOLD_SESSIONS):
+    padding = max(30, 2 * (hold_sessions + 1) + 14)
+    calendar = exchange_calendars.get_calendar("XNYS", start=first, end=last + timedelta(days=padding))
+    return calendar.sessions.strftime("%Y-%m-%d").tolist()
 
 
 def trade_marks(connection, trades):
     entries = [date.fromisoformat(trade["entryDate"]) for trade in trades]
-    calendar = exchange_calendars.get_calendar("XNYS", start=min(entries), end=max(entries) + timedelta(days=30))
-    sessions = calendar.sessions.strftime("%Y-%m-%d").tolist()
+    sessions = holding_calendar(min(entries), max(entries))
     positions = {day: index for index, day in enumerate(sessions)}
     latest = connection.execute("SELECT MAX(date) FROM daily_prices").fetchone()[0]
     latest_index = bisect_right(sessions, latest) - 1 if latest else -1

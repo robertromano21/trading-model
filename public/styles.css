@@ -41,6 +41,7 @@ button:disabled, select:disabled { opacity: .47; cursor: default; }
 .tabs a:hover { color: #edf4f7; }
 .tabs a[aria-current] { color: var(--mint); border-color: var(--mint); }
 .page-heading { margin: 1.75rem 0 1.4rem; }
+.adx-summary-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; margin-top: .55rem; }
 .overview-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
 .overview-card { display: flex; flex-direction: column; padding: clamp(1rem, 2vw, 1.65rem); gap: .55rem; }
 .overview-card:hover { border-color: var(--mint); background: #192832; }
@@ -147,6 +148,10 @@ tbody tr:hover { background: #192833; }
 .bt-dividends button { margin-top: .45rem; }
 #bt-retry { margin-top: .45rem; }
 .bt-metrics { margin: 0 1.2rem 1rem; grid-template-columns: repeat(auto-fit, minmax(8.25rem, 1fr)); }
+.bt-adx-rules { margin: .3rem 0; padding-left: 1.2rem; overflow-wrap: anywhere; font-size: .875rem; }
+.bt-period-picker { display: flex; align-items: center; flex-wrap: wrap; gap: .65rem; margin: .85rem 1.2rem; }
+.bt-period-picker label { margin: 0; }
+.bt-period-picker select { width: auto; }
 .bt-chart-wrap { position: relative; min-width: 0; overflow: hidden; height: clamp(15rem, 33vw, 24rem); margin: .5rem 1.2rem 1rem; }
 .bt-chart-wrap canvas { max-width: 100%; }
 .bt-chart-status, .bt-result-method { margin: 0 1.2rem 1rem; }

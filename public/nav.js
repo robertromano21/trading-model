@@ -3,7 +3,7 @@
 (() => {
   if (document.querySelector(".suite-nav")) return;
   // Bump on UI changes: injected scripts/styles get ?v=<this> so browsers fetch the new copy.
-  const V = (window.__tmAssetVersion = "202612042105");
+  const V = (window.__tmAssetVersion = "202612061630");
   const references = document.createElement("script");
   references.type = "module";
   references.src = `/chart-references.js?v=${V}`;
@@ -54,6 +54,7 @@
     ["/ticker.html", "Charts", "Per-ticker chart, indicators, AI verdict, fundamentals/news, Buy/Sell"],
     ["/paper2.html", "Paper trading", "Swing + day-trading paper accounts, risk state, live trading panel"],
     ["/paper-wizard.html", "Strategy lab", "Create, backtest, and publish a paper strategy"],
+    ["/#backtest", "Backtester", "Run historical strategy tests and compare results"],
     ["/ops.html", "Research & data", "Backtests, walk-forward, normality, run jobs, data health, Schwab"],
     ["/ai.html", "AI analyst", "Command prompt, flags, verdicts, model and API keys, paper-trader decision chat"],
     ["/ops.html#logs", "Logs", "Server, browser and engine logs with filters"],
@@ -75,7 +76,8 @@
   });
   function updateActivePage() {
     const path = location.pathname === "/index.html" ? "/" : location.pathname;
-    const here = path === "/ops.html" && location.hash === "#logs" ? "/ops.html#logs" :
+    const here = path === "/" && location.hash === "#backtest" ? "/#backtest" :
+      path === "/ops.html" && location.hash === "#logs" ? "/ops.html#logs" :
       path === "/paper-model.html" ? "/paper2.html" : path === "/indicator.html" ? "/ticker.html" : path;
     for (const link of pageLinks) {
       const active = link.getAttribute("href") === here;
@@ -232,12 +234,16 @@
   async function refresh() {
     try {
       status = await json("/api/schwab/status");
-      chip.textContent = status.setupNeeded && !status.tokenFile ? "Schwab: set up" : status.usable ? (status.accessTokenValid ? "Schwab live" : "Schwab (refreshable)") : "Schwab offline";
+      chip.textContent = status.authInProgress ? "Schwab: authorizing"
+        : status.setupNeeded && !status.tokenFile ? "Schwab: set up"
+          : status.usable ? (status.accessTokenValid ? "Schwab live" : "Schwab (refreshable)") : "Schwab offline";
       chip.className = `chip ${status.usable ? "ok" : "bad"}`;
       chip.title = `Access token expires ${status.accessTokenExpires ?? "?"}; refresh token about ${status.refreshTokenExpiresAbout ?? "?"}`;
       banner.hidden = status.usable;
-      bannerText.textContent = `Schwab data unavailable: ${status.reason ?? "token problem"} Charts and quotes fall back to the local database.`;
-      bannerButton.textContent = status.setupNeeded ? "Click here to set up Schwab" : "Click here to reauthorize";
+      bannerText.textContent = status.authInProgress ? "Schwab authorization is waiting for the browser to return to the local dashboard."
+        : `Schwab data unavailable: ${status.reason ?? "token problem"} Charts and quotes fall back to the local database.`;
+      bannerButton.textContent = status.authInProgress ? "View authorization" : status.setupNeeded
+        ? "Click here to set up Schwab" : "Click here to reauthorize";
       window.dispatchEvent(new CustomEvent("schwab-status", { detail: status }));
     } catch {
       chip.textContent = "Schwab ?";
@@ -261,7 +267,6 @@
           q(".go").disabled = false;
           const token = await refresh();
           if (job.status === "complete" && token?.usable) {
-            try { await json("/api/schwab/daily-backfill", {}); } catch { /* already running or no token yet */ }
             q(".msg").textContent = "Schwab reauthorized. Starting the 20-year daily history backfill (see Research & data)…";
             setTimeout(() => location.reload(), 1500);
           } else {
@@ -314,7 +319,11 @@
     q(".msg").textContent = "";
     q(".log").hidden = true;
     const view = await json("/api/schwab/reauth").catch(() => ({}));
-    if (view.job?.status === "running") { q(".go").disabled = true; watch(); }
+    if (view.job?.status === "running") {
+      q(".go").disabled = true;
+      q(".msg").textContent = "Waiting for the Schwab login to finish in your browser.";
+      watch();
+    }
     dialog.showModal();
   }
   q(".edit").addEventListener("click", () => { q(".keys").hidden = !q(".keys").hidden; });
@@ -330,6 +339,7 @@
       if (!current?.config?.appKeySet || !current?.config?.appSecretSet) throw new Error("Enter the app key and secret first.");
       await json("/api/schwab/reauth", {});
       q(".msg").textContent = "Waiting for the Schwab login in your browser (up to 5 minutes)…";
+      await refresh();
       watch();
     } catch (error) {
       q(".msg").textContent = error.message;

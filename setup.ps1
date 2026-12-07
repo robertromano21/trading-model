@@ -9,7 +9,7 @@ $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 $runtime = Join-Path $root '.runtime'
 $server = Join-Path $root 'server'
-$venv = Join-Path $root '.venv'
+$venv = if ($env:TRADING_PYTHON_VENV) { $env:TRADING_PYTHON_VENV } else { Join-Path $root '.venv' }
 $python = Join-Path $venv 'Scripts/python.exe'
 
 $node = (Get-Command node.exe -ErrorAction SilentlyContinue | Select-Object -First 1).Source
@@ -87,7 +87,7 @@ if (-not $PassThru) {
 if (-not $Check) { Set-Content -LiteralPath $pythonStamp -Value $pythonHash }
 
 if (-not $SkipKeyCheck) {
-    $envFile = Join-Path $root '.env.local'
+    $envFile = if ($env:TRADING_ENV_FILE) { $env:TRADING_ENV_FILE } else { Join-Path $root '.env.local' }
     & $node -e @'
 const fs = require('node:fs');
 const file = process.argv[1];

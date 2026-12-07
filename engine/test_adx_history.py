@@ -8,20 +8,21 @@ import numpy as np
 
 from adx_history import FIELDS, compile_filters, condition_returns, condition_scenarios, forward_matches, indicator_history, replay
 from adx_summary import summarize
+from papertrade import holding_calendar
 from price_history import open_history, save_session
 
 
 class ADXHistoryTests(TestCase):
     def test_breakdown_tests_each_condition_and_adx_state_on_its_own_sample(self):
-        days = np.array([f"{day:02d}" for day in range(1, 11)])
-        closes = np.array([100, 100, 100, 100, 100, 110, 120, 90, 115, 100], dtype=float)
+        days = np.array([f"{day:02d}" for day in range(1, 13)])
+        closes = np.array([100, 100, 100, 100, 100, 100, 100, 110, 120, 90, 115, 100], dtype=float)
         metrics = {
             "close": closes,
-            "adx": np.array([10, 25, 10, 10, 10, 10, 10, 10, 10, 10], dtype=float),
-            "ma20ZScore": np.array([-2, -2, -1, -1, -1, -2, -2, -2, -2, -2], dtype=float),
+            "adx": np.array([10, 25, *([10] * 10)], dtype=float),
+            "ma20ZScore": np.array([-2, -2, -1, -1, -1, *([-2] * 7)], dtype=float),
             "adxState": np.array([
                 "Sharp Deterioration", "Sharp Deterioration", "Deteriorating", "Stable", "Stable",
-                "Improving", "Improving", "Improving", "Improving", "Improving",
+                *(["Improving"] * 7),
             ]),
         }
         rules = compile_filters({"columns": [
@@ -61,16 +62,17 @@ class ADXHistoryTests(TestCase):
 
     def test_fixed_membership_missing_exit_and_cutoff_in_replay(self):
         stat = SimpleNamespace(st_size=1, st_mtime_ns=1)
-        days = [(date(2025, 1, 6) + timedelta(days=index)).isoformat() for index in (0, 1, 2, 3, 4, 7, 8, 9, 10)]
+        days = holding_calendar(date(2025, 1, 6), date(2025, 1, 24))[:10]
 
         def bar(ticker, close):
             return {"ticker": ticker, "open": close, "close": close, "high": close + 1, "low": close - 1, "volume": 100}
 
         with TemporaryDirectory() as directory, open_history(Path(directory) / "prices.sqlite3", writable=True) as db:
             for index, day in enumerate(days):
+                if index == 7:
+                    continue
                 bars = [bar("OTHER", 20 + index)]
-                if index != 5:
-                    bars.append(bar("TEST", 100 + 2 * index))
+                bars.append(bar("TEST", 100 + 2 * index))
                 save_session(db, day, bars, stat)
             rules = compile_filters({"columns": [
                 ["sp500", {"values": ["Yes"]}],
@@ -84,16 +86,16 @@ class ADXHistoryTests(TestCase):
         self.assertEqual(member_only["observations"], result["observations"])
         self.assertEqual(member_only["tickerReturns"]["OTHER"], {"observations": 0, "mean": None})
         self.assertEqual(result["recent"][0]["date"], days[1])
-        self.assertEqual(result["recent"][0]["exitDate"], days[6])
-        self.assertAlmostEqual(result["mean"], 112 / 102 - 1)
+        self.assertEqual(result["recent"][0]["exitDate"], days[8])
+        self.assertAlmostEqual(result["mean"], 116 / 102 - 1)
         self.assertEqual(result["positiveRate"], 1)
 
-    def test_returns_skip_missing_fifth_session_without_sliding_exit(self):
-        sessions = np.array(["01", "02", "03", "04", "05", "06", "07"])
-        days = sessions[[0, 1, 2, 3, 4, 6]]
+    def test_returns_skip_missing_seventh_session_without_sliding_exit(self):
+        sessions = np.array(["01", "02", "03", "04", "05", "06", "07", "08", "09"])
+        days = sessions[[0, 1, 2, 3, 4, 5, 6, 8]]
         starts, exits, returns, pending, missing = forward_matches(
-            days, np.array([100, 100, 99, 98, 97, 103]), sessions, np.ones(len(days), dtype=bool))
+            days, np.array([100, 100, 99, 98, 97, 96, 95, 103]), sessions, np.ones(len(days), dtype=bool))
         self.assertEqual(starts.tolist(), [1])
-        self.assertEqual(exits.tolist(), ["07"])
+        self.assertEqual(exits.tolist(), ["09"])
         self.assertAlmostEqual(returns[0], 0.03)
-        self.assertEqual((pending, missing), (4, 1))
+        self.assertEqual((pending, missing), (6, 1))

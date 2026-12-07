@@ -369,7 +369,8 @@ function applyQuote(q, updateChart = true) {
   const when = Number.isFinite(stamp) ? new Date(stamp).toLocaleTimeString("en-US", { timeZone: "America/New_York" }) + " ET" : "";
   $("quote-meta").textContent = `bid ${fmt(q.bid)} × ask ${fmt(q.ask)} · ${isCrypto ? "24h vol" : "vol"} ${fmt(q.volume, 0)} · ${when} · ${isCrypto ? "Coinbase" : "Schwab"}${q.delayed ? " (delayed)" : ""}`;
   if (q.description && !$("name").textContent) $("name").textContent = q.description;
-  if (!updateChart || !candles || chartTf !== tf || !data?.bars?.length || !Number.isFinite(q.last) || !Number.isFinite(stamp)) return;
+  const positivePrice = (value) => Number.isFinite(value) && value > 0;
+  if (!updateChart || !candles || chartTf !== tf || !data?.bars?.length || !positivePrice(q.last) || !Number.isFinite(stamp)) return;
   const market = q.market;
   if (!isCrypto && !(market?.regular || market?.extended)) return;
   const bars = data.bars;
@@ -381,13 +382,19 @@ function applyQuote(q, updateChart = true) {
   const time = tf === "1d" ? (isCrypto ? new Date(stamp).toISOString().slice(0, 10) : day)
     : tf === "1h" ? dayStart(day) + Number(parts.hour) * 3600 : intradayTime(day, minute);
   const lastKey = typeof last.time === "string" ? last.time : Number(last.time);
+  const lastOr = (value) => positivePrice(value) ? value : q.last;
+  const dailyStock = tf === "1d" && !isCrypto;
+  // Before the regular session, Schwab can supply a live trade with zero daily OHLC fields.
+  const open = dailyStock ? lastOr(q.open) : q.last;
   if (time === lastKey) {
-    last.high = Math.max(last.high, q.last); last.low = Math.min(last.low, q.last); last.close = q.last;
+    if (!positivePrice(last.open)) last.open = open;
+    last.high = Math.max(lastOr(last.high), last.open, q.last);
+    last.low = Math.min(lastOr(last.low), last.open, q.last);
+    last.close = q.last;
     candles.update(last);
   } else if (time > lastKey) {
-    const bar = tf === "1d" && !isCrypto
-      ? { time, open: q.open ?? q.last, high: Math.max(q.high ?? q.last, q.last), low: Math.min(q.low ?? q.last, q.last), close: q.last }
-      : { time, open: q.last, high: q.last, low: q.last, close: q.last };
+    const bar = { time, open, high: Math.max(dailyStock ? lastOr(q.high) : q.last, open, q.last),
+      low: Math.min(dailyStock ? lastOr(q.low) : q.last, open, q.last), close: q.last };
     bars.push(bar);
     candles.update(bar);
   }
@@ -429,7 +436,10 @@ function banner() {
   if (isCrypto) { el.hidden = true; return; }
   if (schwab && !schwab.usable) {
     const through = data?.last ? ` Showing local data through ${data.last}${tf !== "1d" ? " (cached Schwab bars)" : ""}.` : "";
-    el.textContent = `Live Schwab data unavailable: ${schwab.reason}${through} Use “Click here to reauthorize” above.`;
+    const authorization = window.TradingSuite?.getSchwabStatus();
+    const action = authorization?.usable === false && !authorization.authInProgress
+      ? " Use the Schwab authorization button above." : "";
+    el.textContent = `Live Schwab data unavailable: ${schwab.reason ?? "temporarily unavailable"}${through}${action}`;
     el.hidden = false;
   } else el.hidden = true;
 }

@@ -36,6 +36,10 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ((Test-Path -LiteralPath (Join-Path $PSScriptRoot '.trading-model-host')) -and
+    ($env:COMPUTERNAME -ne 'MSI' -or $env:TRADING_SHARED_HOST -ne '1')) {
+    throw 'This shared checkout runs on MSI. Use the private dashboard, or open start-host.ps1 on MSI.'
+}
 $projectRoot = $PSScriptRoot
 $python = Join-Path $projectRoot '.venv\Scripts\python.exe'
 if (-not (Test-Path $python)) { $python = 'python' }

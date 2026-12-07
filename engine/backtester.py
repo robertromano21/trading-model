@@ -9,20 +9,27 @@ import sys
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from itertools import groupby
+from pathlib import Path
 from uuid import uuid4
 
 import numpy as np
 import pandas as pd
 
+from adx_backtest import POSITION_AMOUNT, run_adx_period
+from adx_history import compile_filters, membership_snapshot
 from dividend_history import dividend_coverage, read_dividends
 from fetch_and_model import DATABASE
+from native_backtest import COST_MODEL, NATIVE_STRATEGIES, run_native_period
+from papertrade import HOLD_SESSIONS, MAX_HOLD_SESSIONS, parse_exit_limits
 from price_history import complete_market_dates, coverage, open_history
+from scanner_backtest import SCANNER_STRATEGIES, load_scanner_history, scanner_period
 
 LOGGER = logging.getLogger(__name__)
 # Sessions after the cached dividend window that may run price-only instead of failing the backtest.
 DIVIDEND_GRACE_SESSIONS = 5
+ADX_STRATEGY = "adx_summary"
 
 
 def parameter(label, default, minimum, maximum, step=1):
@@ -83,6 +90,9 @@ STRATEGIES = {
         "entryZ": parameter("Entry Z-score", 2, -5, 5, 0.1),
         "exitZ": parameter("Exit Z-score", 0, -5, 5, 0.1),
     }),
+    ADX_STRATEGY: ("ADX Summary filters", None, {
+        "holdSessions": parameter("Holding period (NYSE sessions)", HOLD_SESSIONS, 1, MAX_HOLD_SESSIONS),
+    }),
 }
 COMMON = {
     "initialCapital": parameter("Starting capital ($)", 10000, 1, 1_000_000_000, 0.01),
@@ -95,10 +105,12 @@ COMMON = {
 
 
 def registry():
-    return {"status": "complete", "strategies": [
+    strategies = [
         {"id": key, "name": name, "parameters": parameters}
         for key, (name, _strategy, parameters) in STRATEGIES.items()
-    ], "settings": COMMON}
+    ] + [{"id": key, "name": name, "parameters": {}, "native": True} for key, name in NATIVE_STRATEGIES.items()]
+    strategies += [{"id": key, "name": name, "parameters": {}, "scanner": True} for key, name in SCANNER_STRATEGIES.items()]
+    return {"status": "complete", "strategies": strategies, "settings": COMMON}
 
 
 def numbers(values, definitions):
@@ -118,37 +130,68 @@ def parse_config(config):
     if not isinstance(config, dict):
         raise ValueError("Provide a backtest configuration.")
     strategy = config.get("strategy")
-    if not isinstance(strategy, str) or strategy not in STRATEGIES:
+    if not isinstance(strategy, str) or strategy not in (STRATEGIES.keys() | NATIVE_STRATEGIES.keys() | SCANNER_STRATEGIES.keys()):
         raise ValueError("Choose an available strategy.")
-    name, _function, definition = STRATEGIES[strategy]
+    native = strategy in NATIVE_STRATEGIES
+    scanner = strategy in SCANNER_STRATEGIES
+    name, _function, definition = STRATEGIES.get(strategy, (NATIVE_STRATEGIES.get(strategy, SCANNER_STRATEGIES.get(strategy)), None, {}))
     params = numbers(config.get("params", {}), definition)
     higher_first = {"rsi_mean_reversion": ("exitRsi", "oversold"), "zscore_breakout": ("entryZ", "exitZ"),
                     "sma_crossover": ("slow", "fast")}
-    higher, lower = higher_first[strategy]
-    if params[higher] <= params[lower]:
-        raise ValueError(f"{definition[higher]['label']} must be greater than {definition[lower]['label']}.")
+    if strategy in higher_first:
+        higher, lower = higher_first[strategy]
+        if params[higher] <= params[lower]:
+            raise ValueError(f"{definition[higher]['label']} must be greater than {definition[lower]['label']}.")
     mode = config.get("mode")
     tickers = config.get("tickers")
-    if mode not in ("single", "portfolio") or not isinstance(tickers, list):
-        raise ValueError("Choose single-ticker or portfolio mode and select tickers.")
-    if (mode == "single" and len(tickers) != 1) or any(
+    if mode not in ("single", "portfolio", "sp500") or not isinstance(tickers, list):
+        raise ValueError("Choose a backtest universe.")
+    if (mode == "single" and len(tickers) != 1) or (mode == "sp500" and tickers) or any(
         not isinstance(ticker, str) or not re.fullmatch(r"[A-Z0-9][A-Z0-9.-]{0,63}", ticker) for ticker in tickers
     ) or len(set(tickers)) != len(tickers):
         raise ValueError("Choose distinct, valid tickers. Single-ticker mode requires one symbol.")
     try:
         start, end = (date.fromisoformat(config[key]) for key in ("startDate", "endDate"))
+        split = date.fromisoformat(config["testStartDate"]) if config.get("testStartDate") is not None else None
     except (KeyError, TypeError, ValueError):
-        raise ValueError("Enter valid start and end dates.") from None
+        raise ValueError("Enter valid backtest dates.") from None
     if start >= end:
         raise ValueError("The backtest end date must be after its start date.")
+    if split is not None and not start < split < end:
+        raise ValueError("Choose a test start date between the backtest start and end dates.")
+    if strategy == ADX_STRATEGY and (mode != "sp500" or split is None):
+        raise ValueError("Choose the S&P 500 and a test start date for the ADX Summary strategy.")
     dividends = config.get("includeDividends", False)
     if type(dividends) is not bool:
         raise ValueError("Dividend inclusion must be true or false.")
+    if strategy == ADX_STRATEGY:
+        if dividends:
+            raise ValueError("The ADX Summary strategy uses closing prices only.")
+        return {"strategy": strategy, "strategyName": name, "params": params, "mode": mode, "tickers": tickers,
+                "startDate": start.isoformat(), "endDate": end.isoformat(), "testStartDate": split.isoformat(),
+                "includeDividends": False, "adxFilters": config.get("adxFilters"), "positionAmount": POSITION_AMOUNT,
+                "exitLimits": parse_exit_limits(config.get("exitLimits"))}
+    if scanner:
+        if dividends:
+            raise ValueError("Dashboard Model strategies use price returns.")
+        return {"strategy": strategy, "strategyName": name, "params": params, "mode": mode, "tickers": tickers,
+                "startDate": start.isoformat(), "endDate": end.isoformat(), "includeDividends": False,
+                "scanner": True, "positionAmount": POSITION_AMOUNT,
+                **({"testStartDate": split.isoformat()} if split else {})}
     settings = numbers(config.get("costs", {}), COMMON)
+    if native:
+        design = config.get("nativeDesign") or {}
+        return {"strategy": strategy, "strategyName": design.get("name") or name,
+                "params": design.get("params", {}), "allocations": design.get("allocations"),
+                "mode": mode, "tickers": tickers, "startDate": start.isoformat(), "endDate": end.isoformat(),
+                "includeDividends": dividends, "costModel": COST_MODEL,
+                "costs": {"initialCapital": settings["initialCapital"]},
+                **({"testStartDate": split.isoformat()} if split else {})}
     slots = 1 if mode == "single" else min(settings["maxPositions"], len(tickers) or settings["maxPositions"])
     return {"strategy": strategy, "strategyName": name, "params": params, "mode": mode, "tickers": tickers,
             "startDate": start.isoformat(), "endDate": end.isoformat(), "includeDividends": dividends,
-            "costs": {**settings, "maxPositions": slots}}
+            "costs": {**settings, "maxPositions": slots},
+            **({"testStartDate": split.isoformat()} if split else {})}
 
 
 def universe(connection):
@@ -173,7 +216,19 @@ def universe(connection):
         details["dividendDates"], details["unsupportedDividends"] = distributions.get(row["ticker"], (0, 0))
         tickers.append(details)
     return {"status": "complete", "prices": coverage(connection), "dividends": cached,
-            "tickers": tickers}
+            "tickers": tickers, "marketDates": market}
+
+
+def sp500_tickers(connection, membership, through):
+    tickers = []
+    for member in sorted(membership):
+        for spelling in dict.fromkeys(member.replace(".", delimiter) for delimiter in (".", "-", "/", " ")):
+            if connection.execute(
+                "SELECT 1 FROM daily_prices WHERE ticker = ? AND date <= ? LIMIT 1", (spelling, through),
+            ).fetchone():
+                tickers.append(spelling)
+                break
+    return tickers
 
 
 def adjusted_signals(close, cash_dividends):
@@ -212,10 +267,10 @@ def load_prices(connection, config, calendar, start_index, dividend_data, benchm
     series, entries = {}, defaultdict(list)
     calendar_index = {day: index for index, day in enumerate(calendar)}
     selected = set(config["tickers"])
-    through = config["endDate"]
     strategy = STRATEGIES[config["strategy"]][1]
-    symbols = [*selected, benchmark] if selected else []
-    for ticker, rows in groupby(price_rows(connection, through, symbols), key=lambda row: row[0]):
+    use_all = not selected and config["mode"] != "sp500"
+    symbols = [] if use_all else [*selected, benchmark]
+    for ticker, rows in groupby(price_rows(connection, calendar[-1], symbols), key=lambda row: row[0]):
         bars = [(calendar_index[day], opening, low, close) for _, day, opening, low, close in rows
                 if day in calendar_index and opening > 0 and low > 0 and close > 0]
         if not bars:
@@ -226,7 +281,7 @@ def load_prices(connection, config, calendar, start_index, dividend_data, benchm
         cash = dividend_data.get(ticker, {})
         signal_close = adjusted_signals(close, np.array([cash.get(calendar[i], (0, 0))[0] for i in sessions])) if cash else close
         signal_entry, signal_exit, score = strategy(pd.Series(signal_close), config["params"])
-        if not selected or ticker in selected:
+        if use_all or ticker in selected:
             for index in np.flatnonzero(signal_entry.to_numpy()):
                 next_session = int(sessions[index]) + 1
                 if next_session <= start_index or index + 1 == len(sessions) or sessions[index + 1] != next_session:
@@ -363,17 +418,7 @@ def metrics(config, curve, trades, fees, income, positions):
     }
 
 
-def run(connection, config):
-    config = parse_config(config)
-    selected, end = config["tickers"], config["endDate"]
-    benchmark = selected[0] if config["mode"] == "single" else "SPY"
-    if config["mode"] == "single":
-        dates = [row[0] for row in connection.execute(
-            "SELECT date FROM daily_prices WHERE ticker = ? AND date <= ? ORDER BY date", (benchmark, end),
-        )]
-    else:
-        dates = [day for day in sorted(complete_market_dates(connection)) if day <= end]
-    index = bisect_left(dates, config["startDate"])
+def run_period(connection, config, dates, index, benchmark):
     if len(dates) - index < 2:
         raise ValueError("Choose a period with at least two saved trading sessions.")
     warnings = []
@@ -386,13 +431,22 @@ def run(connection, config):
         if uncovered:
             warnings.append(f"Dividend data ends {cached['lastDate']}; the last {len(uncovered)} session(s) use "
                             "price-only returns. Sync dividends to cover them.")
-        dividends = read_dividends(connection, end, benchmark if config["mode"] == "single" else None)
+        dividends = read_dividends(connection, dates[-1], benchmark if config["mode"] == "single" else None)
 
     series, entries = load_prices(connection, config, dates, index, dividends, benchmark)
-    missing = sorted(set(selected) - {ticker for ticker, data in series.items() if data.sessions[-1] >= index})
-    if missing:
-        raise ValueError("No usable prices in the test period for " + ", ".join(missing[:8]) + (", and others." if len(missing) > 8 else "."))
-    symbol_count = len(selected) if selected else sum(data.sessions[-1] >= index for data in series.values())
+    selected = set(config["tickers"])
+    available = {ticker for ticker, data in series.items() if data.sessions[-1] >= index}
+    if config["mode"] == "sp500":
+        symbol_count = len(selected & available)
+        missing_count = config["membershipCount"] - symbol_count
+        if missing_count:
+            warnings.append(f"{missing_count} of {config['membershipCount']} S&P 500 snapshot symbols have no usable prices in this period.")
+    else:
+        missing = sorted(selected - available)
+        if missing:
+            names = ", ".join(missing[:8]) + (", and others." if len(missing) > 8 else ".")
+            raise ValueError(f"No usable prices in the selected period for {names}")
+        symbol_count = len(selected or available)
     curve, trades, fees, income, positions = simulate(config, dates, index, series, entries, dividends, benchmark)
     unsupported = sum(
         amount for ticker, events in dividends.items() if ticker in series
@@ -406,13 +460,91 @@ def run(connection, config):
             warnings.append(f"{stale} open positions use the last available close because the final session has no bar.")
     if benchmark not in series or curve[-1]["benchmark"] is None:
         warnings.append(f"{benchmark} buy-and-hold prices are unavailable for the selected period.")
+    open_positions = []
+    for ticker, position in sorted(positions.items()):
+        pnl = position.units * position.mark + position.income - position.cost
+        open_positions.append({
+            "ticker": ticker, "entryDate": dates[position.entry], "entryPrice": position.price,
+            "units": position.units, "priceDate": dates[series[ticker].sessions[-1]], "markPrice": position.mark,
+            "pnl": pnl, "pnlPct": 100 * pnl / position.cost,
+        })
     return {
-        "status": "complete", "runId": f"bt_{uuid4().hex}", "createdAt": datetime.now(timezone.utc).isoformat(),
-        **config, "benchmark": benchmark, "symbolCount": int(symbol_count),
+        "symbolCount": symbol_count,
         "firstDate": curve[0]["date"], "lastDate": curve[-1]["date"],
         "metrics": metrics(config, curve, trades, fees, income, positions),
-        "equityCurve": curve, "trades": trades, "warnings": warnings,
+        "equityCurve": curve, "trades": trades, "openPositions": open_positions, "warnings": warnings,
     }
+
+
+def run(connection, config):
+    config = parse_config(config)
+    end = config["endDate"]
+    adx_rules = compile_filters(config["adxFilters"]) if config["strategy"] == ADX_STRATEGY else None
+    if config["mode"] == "sp500":
+        members, as_of = membership_snapshot()
+        config.update(tickers=sp500_tickers(connection, members, end), membershipAsOf=as_of, membershipCount=len(members))
+    if config["strategy"] in NATIVE_STRATEGIES:
+        return run_native(connection, config)
+    if config.get("scanner"):
+        return run_scanner(connection, config)
+    benchmark = config["tickers"][0] if config["mode"] == "single" else "SPY"
+    if config["mode"] == "single":
+        dates = [row[0] for row in connection.execute(
+            "SELECT date FROM daily_prices WHERE ticker = ? AND date <= ? ORDER BY date", (benchmark, end),
+        )]
+    else:
+        dates = [day for day in sorted(complete_market_dates(connection)) if day <= end]
+    index = bisect_left(dates, config["startDate"])
+    split = config.get("testStartDate")
+    result = {"status": "complete", "runId": f"bt_{uuid4().hex}", "createdAt": datetime.now(timezone.utc).isoformat(),
+              **config, "benchmark": benchmark}
+    if not split:
+        return {**result, **run_period(connection, config, dates, index, benchmark)}
+
+    split_index = bisect_left(dates, split)
+    if split_index - index < 2 or len(dates) - split_index < 2:
+        raise ValueError("Choose a split with at least two saved trading sessions in each period.")
+    if adx_rules is not None:
+        training = run_adx_period(connection, config, dates[index:split_index], adx_rules)
+        test = run_adx_period(connection, config, dates[split_index:], adx_rules)
+    else:
+        training = run_period(connection, config, dates[:split_index], index, benchmark)
+        test = run_period(connection, config, dates, split_index, benchmark)
+    return {**result, "firstDate": training["firstDate"], "lastDate": test["lastDate"], "training": training, "test": test}
+
+
+def run_native(connection, config):
+    filename = connection.execute("PRAGMA database_list").fetchone()[2]
+    if not filename:
+        raise ValueError("Trading Model strategies require a saved price database.")
+    database = Path(filename)
+    start, end, split = config["startDate"], config["endDate"], config.get("testStartDate")
+    result = {"status": "complete", "runId": f"bt_{uuid4().hex}", "createdAt": datetime.now(timezone.utc).isoformat(),
+              **config, "benchmark": "SPY"}
+    if not split:
+        return {**result, **run_native_period(database, config, start, end)}
+    training = run_native_period(database, config, start, (date.fromisoformat(split) - timedelta(days=1)).isoformat())
+    test = run_native_period(database, config, split, end)
+    return {**result, "firstDate": training["firstDate"], "lastDate": test["lastDate"], "training": training, "test": test}
+
+
+def run_scanner(connection, config):
+    history = load_scanner_history(connection, config)
+    dates = history[0]
+    start = bisect_left(dates, config["startDate"])
+    split_date = config.get("testStartDate")
+    result = {"status": "complete", "runId": f"bt_{uuid4().hex}", "createdAt": datetime.now(timezone.utc).isoformat(),
+              **config, "benchmark": "SPY"}
+    if not split_date:
+        if len(dates) - start < 2:
+            raise ValueError("Choose a period with at least two saved trading sessions.")
+        return {**result, **scanner_period(history, config, start, len(dates))}
+    split = bisect_left(dates, split_date)
+    if split - start < 2 or len(dates) - split < 2:
+        raise ValueError("Choose a split with at least two saved trading sessions in each period.")
+    training = scanner_period(history, config, start, split)
+    test = scanner_period(history, config, split, len(dates))
+    return {**result, "firstDate": training["firstDate"], "lastDate": test["lastDate"], "training": training, "test": test}
 
 
 def main(args):
@@ -420,7 +552,7 @@ def main(args):
         return registry()
     if not DATABASE.is_file():
         if args == ["--universe"]:
-            return {"status": "complete", "prices": {}, "dividends": None, "tickers": []}
+            return {"status": "complete", "prices": {}, "dividends": None, "tickers": [], "marketDates": []}
         raise ValueError("Import historical prices before running a backtest.")
     with open_history(DATABASE) as connection:
         connection.execute("BEGIN")

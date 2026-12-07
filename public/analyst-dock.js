@@ -1,5 +1,5 @@
 import { citationLinks, webSearchQuery } from "./analyst-web.js";
-import { briefAnswer } from "./analyst-brief.js";
+import { briefAnswer, echoedBriefRequest } from "./analyst-brief.js";
 
 /* Command console: centered command prompt + lower-right scrolling log on every dashboard page
  * (loaded by nav.js; styles live in /analyst-dock.css because the dashboard's Content-Security-Policy
@@ -348,9 +348,13 @@ import { briefAnswer } from "./analyst-brief.js";
       <div class="tmc-box">
         <div class="tmc-sub"><span>Ask the analyst · ↑↓ history · /help</span><button type="button" class="tmc-unlock" hidden>Click to enable voice</button></div>
         <textarea class="tmc-input" rows="1" maxlength="${MAX_INPUT}" aria-label="Command or question for the AI analyst" placeholder="Type a command"></textarea>
+        <section class="tmc-audio" id="tm-console-audio" aria-label="Music and sound settings" hidden>
+          <p role="status">Loading audio controlsâ€¦</p>
+        </section>
         <div class="tmc-btns">
           <button type="button" class="tmc-send">Command</button>
           <span class="tmc-status" aria-live="polite"></span>
+          <button type="button" class="tmc-audio-toggle" aria-controls="tm-console-audio" aria-expanded="false">Audio</button>
           <button type="button" class="tmc-logbtn" aria-controls="tm-console-log" aria-expanded="true" title="Show or hide the log">Log ▾</button>
           <button type="button" class="tmc-hide" title="Collapse the console to a tab" aria-label="Collapse console">_</button>
         </div>
@@ -362,6 +366,20 @@ import { briefAnswer } from "./analyst-brief.js";
     const log = q(".tmc-log"), input = q(".tmc-input"), status = q(".tmc-status"), jump = q(".tmc-jump"), voiceBtn = q(".tmc-voice"),
       unlockBtn = q(".tmc-unlock"), tab = q(".tmc-tab"), logBtn = q(".tmc-logbtn");
     const panel = q(".tmc-logwrap"), zoomSelect = q(".tmc-zoom"), narrationSelect = q(".tmc-narration");
+    const audioToggle = q(".tmc-audio-toggle"), audio = q(".tmc-audio");
+    audioToggle.addEventListener("click", () => {
+      audio.hidden = !audio.hidden;
+      audioToggle.setAttribute("aria-expanded", String(!audio.hidden));
+    });
+    audio.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape") return;
+      event.stopPropagation();
+      audioToggle.click();
+      audioToggle.focus();
+    });
+    void import("/voice/audio-panel.js").then(({ mountAudioPanel }) => mountAudioPanel(audio)).catch(() => {
+      audio.querySelector("[role=status]").textContent = "Audio controls could not load. Refresh to try again.";
+    });
     const page = document.documentElement;
     const chatSelect = q(".tmc-chat-select"), newChat = q(".tmc-new-chat"), chatWarning = q(".tmc-chat-warning");
     input.value = chat.draft || "";
@@ -607,10 +625,14 @@ import { briefAnswer } from "./analyst-brief.js";
 
     // ---- analyst requests ----
     async function api(path, body) {
-      const r = await fetch("/api/ai/" + path, body === undefined ? { cache: "no-store" } :
-        { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      const payload = JSON.stringify(body);
+      const r = await fetch("/api/ai/" + path, body === undefined
+        ? { cache: "no-store", ...(path.startsWith("replies/") && { signal: AbortSignal.timeout(10_000) }) }
+        :
+        { method: "POST", headers: { "Content-Type": "application/json" }, body: payload,
+          ...(body.requestId && { signal: AbortSignal.timeout(10_000), keepalive: new Blob([payload]).size < 60_000 }) });
       const v = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(v.error || "Request failed (" + r.status + ")");
+      if (!r.ok) throw Object.assign(new Error(v.error || "Request failed (" + r.status + ")"), { status: r.status });
       return v;
     }
     async function pollJob(id) {
@@ -691,6 +713,7 @@ import { briefAnswer } from "./analyst-brief.js";
     }
 
     let busy = false, histAt = -1, strategyLab = null;
+    const trackedReplies = new Set();
     function setBusy(value) {
       busy = value;
       chatSelect.disabled = newChat.disabled = value;
@@ -721,48 +744,101 @@ import { briefAnswer } from "./analyst-brief.js";
       chat.entries = readChat(chat.id)?.entries ?? chat.entries;
       const history = conversation();
       setBusy(true); histAt = -1; remember(text);
-      if (labQuestion) {
-        if (!["all", "analyst"].includes(state.filter)) setFilter("analyst");
-        setMode("full", false);
-      }
-      const id = "p:" + crypto.randomUUID();
+      if (!["all", "analyst"].includes(state.filter)) setFilter("analyst");
+      setMode("full", false);
+      const requestId = crypto.randomUUID(), chatId = chat.id;
+      const pending = { type: "pending", id: "p:" + requestId, requestId, text, strategyLab: Boolean(labQuestion), ts: new Date().toISOString() };
       add({ type: "user", text, ts: new Date().toISOString() });
-      add({ type: "pending", id, text, strategyLab: Boolean(labQuestion), ts: new Date().toISOString() });
+      add(pending);
       chat.draft = ""; input.value = ""; autosize(); save();
-      if (state.mode === "tab") setMode("prompt");
+      try {
+        await resolvePending(chatId, pending, () => labQuestion
+          ? strategyLab.ask(labQuestion, history, model, requestId)
+          : chat.subject && !webLookup && !text.startsWith("/")
+            ? api("brief", { ...chat.subject, question: text, history, requestId })
+            : api("command", { text, history, model, requestId }));
+      } finally { setBusy(false); }
+    }
+
+    async function waitForReply(pending, initial) {
+      let receipt = initial;
+      const deadline = Date.now() + 10 * 60_000;
+      while (true) {
+        if (receipt?.status === "complete") return receipt.reply;
+        if (receipt?.status === "failed") throw new Error(receipt.error || "The analyst request failed.");
+        try { receipt = await api("replies/" + encodeURIComponent(pending.requestId)); }
+        catch (error) {
+          if (error.status === 404 && Date.now() - Date.parse(pending.ts) > 15_000) throw error;
+          if (error.status && error.status >= 400 && error.status < 500 && error.status !== 404) throw error;
+          receipt = null;
+        }
+        if (receipt?.status === "complete" || receipt?.status === "failed") continue;
+        if (Date.now() >= deadline) break;
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+      }
+      throw new Error("The analyst reply is still unavailable. You can ask again.");
+    }
+
+    async function resolvePending(chatId, pending, submit) {
+      if (trackedReplies.has(pending.requestId)) return;
+      trackedReplies.add(pending.requestId);
       let entry;
       try {
-        let v = labQuestion ? await strategyLab.ask(labQuestion, history, model)
-          : chat.subject && !webLookup && !text.startsWith("/")
-          ? briefAnswer(await api("brief", { ...chat.subject, question: text, history }))
-          : await api("command", { text, history, model });
+        let receipt;
+        if (submit) {
+          try { receipt = await submit(); }
+          catch (error) {
+            // A disconnect can happen after the server has accepted the request.
+            if (error.status && error.status < 500) throw error;
+          }
+        }
+        let v = briefAnswer(await waitForReply(pending, receipt));
         if (v.kind === "job" && v.job?.id) v = await pollJob(v.job.id);
         entry = { type: "analyst", v: compact(v), ts: new Date().toISOString() };
-        if (entry.v.kind === "confirm") confirmShownAt = Date.now();
+      } catch (e) {
+        entry = { type: "err", text: e.message || String(e), retry: pending.text, ts: new Date().toISOString() };
+      } finally {
+        trackedReplies.delete(pending.requestId);
+      }
+      const current = chat.id === chatId;
+      const saved = readChat(chatId) ?? (current ? chat : null);
+      const at = saved?.entries.findIndex((m) => m.id === pending.id && (m.type === "pending" || echoedBriefRequest(m))) ?? -1;
+      if (at < 0) return;
+      const recoveredEcho = saved.entries[at].type === "analyst";
+      saved.entries.splice(at, 1, { ...entry, id: pending.id });
+      saved.updatedAt = entry.ts;
+      if (!current) {
+        if (!writeLocal(CHAT_PREFIX + chatId, saved)) chatStorage.set(chatId, saved);
+        renderChats();
+        return;
+      }
+      chat.entries = saved.entries;
+      chat.updatedAt = entry.ts;
+      if (entry.v?.kind === "confirm") confirmShownAt = Date.now();
+      save(); renderAll();
+      if (state.mode !== "full") tab.dataset.unread = "1";
+      if (!recoveredEcho && !document.hidden && entry.v) {
         const voice = window.TradingVoiceSummary;
         const sum = entry.v.kind === "choice" ? entry.v.prompt
           : entry.v.kind === "confirm" ? `Allow ${entry.v.summary.title}? Press Enter to allow or Escape to cancel.`
           : voice?.narrateReply?.(entry.v, narrationSelect.value) ?? voice?.summarizeReply?.(entry.v);
-        if (sum && window.TradingAlerts && window.TradingAlerts.say) {
-          window.TradingAlerts.say(sum, { category: "analyst", title: "AI analyst", pop: false, narrate: true });
-        }
-      } catch (e) {
-        entry = { type: "err", text: e.message || String(e), retry: text, ts: new Date().toISOString() };
-      } finally {
-        setBusy(false);
+        if (sum) window.TradingAlerts?.say?.(sum, { category: "analyst", title: "AI analyst", pop: false, narrate: true });
       }
-      chat.entries = readChat(chat.id)?.entries ?? chat.entries;
-      const at = chat.entries.findIndex((m) => m.id === id);
-      if (at >= 0) chat.entries.splice(at, 1, entry); else chat.entries.push(entry);
-      chat.updatedAt = entry.ts;
-      save(); renderAll();
-      if (state.mode !== "full") tab.dataset.unread = "1";
     }
 
-    // A request interrupted by navigating away leaves a "pending" entry: offer to ask again.
     function recoverPending() {
-      chat.entries = chat.entries.map((m) => m.type === "pending" && Date.now() - Date.parse(m.ts) > 3 * 60 * 1000
-        ? { type: "err", text: "That answer was interrupted (the page changed).", retry: m.text, ts: m.ts } : m);
+      chat.entries = chat.entries.map((m) => {
+        if (m.type !== "pending") {
+          const echoedRequest = echoedBriefRequest(m);
+          if (echoedRequest) void resolvePending(chat.id, echoedRequest);
+          return m;
+        }
+        if (m.requestId) {
+          void resolvePending(chat.id, m);
+          return m;
+        }
+        return { type: "err", text: "This older request did not save a recoverable reply.", retry: m.text, ts: m.ts };
+      });
     }
 
     function autosize() { input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight + 2, 120) + "px"; }
@@ -838,6 +914,7 @@ import { briefAnswer } from "./analyst-brief.js";
       if (!busy && e.key === CHAT_PREFIX + chat.id) {
         const saved = readChat(chat.id);
         if (saved) chat = document.activeElement === input ? { ...saved, draft: chat.draft } : saved;
+        recoverPending();
         input.value = chat.draft || "";
         autosize();
         renderAll();
@@ -890,6 +967,7 @@ import { briefAnswer } from "./analyst-brief.js";
     autosize();
     setMode(state.mode, false);
     applyLayout(true);
+    requestAnimationFrame(() => scrollEnd(true));
     function briefChat({ key, title, target }) {
       const id = "brief-" + key;
       const next = chat.id === id ? chat : readChat(id) || freshChat(id);

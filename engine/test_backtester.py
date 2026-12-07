@@ -3,10 +3,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
+from unittest.mock import patch
 
 import numpy as np
 
 from backtester import Series, adjusted_signals, parse_config, run, simulate, universe
+from papertrade import holding_calendar
 from price_history import open_history, save_session
 
 
@@ -23,6 +25,80 @@ def config(dates, **overrides):
 
 
 class BacktesterTests(TestCase):
+    def test_scanner_replays_the_model_stop_without_carrying_the_position_into_test(self):
+        dates = day_list(207)
+        stat = SimpleNamespace(st_size=1, st_mtime_ns=1)
+        options = config(dates, strategy="model_breakout", tickers=["TEST"], testStartDate=dates[202], params={})
+        with TemporaryDirectory() as directory, open_history(Path(directory) / "prices.sqlite3", writable=True) as db:
+            for index, day in enumerate(dates):
+                close = 130 if index == 200 else 100 + index * 0.2
+                save_session(db, day, [{"ticker": "TEST", "open": close, "close": close, "high": close + 0.5,
+                                        "low": close - 0.5, "volume": 300 if index == 199 else 100}], stat)
+            result = run(db, options)
+        trade, = result["training"]["trades"]
+        self.assertEqual((trade["entryDate"], trade["exitDate"], trade["exitPrice"], trade["reason"]),
+                         (dates[199], dates[200], 130, "Protective stop"))
+        self.assertAlmostEqual(trade["pnlPct"], 100 * (130 / (100 + 199 * 0.2) - 1))
+        self.assertEqual(result["test"]["trades"], [])
+        self.assertEqual(result["test"]["metrics"]["totalInvested"], 0)
+
+    def test_adx_split_uses_same_filters_and_seven_session_exits_without_carryover(self):
+        dates = holding_calendar(date(2025, 1, 2), date(2025, 2, 20))[:29]
+        stat = SimpleNamespace(st_size=1, st_mtime_ns=1)
+
+        def bar(ticker, price):
+            return {"ticker": ticker, "open": price, "close": price, "low": price, "high": price, "volume": 100}
+
+        options = config(dates, mode="sp500", tickers=[], strategy="adx_summary", testStartDate=dates[16], params={},
+                         costs={"initialCapital": 1000, "commissionPct": 0, "slippageBps": 0, "maxPositions": 2},
+                         adxFilters={"columns": [
+                             ["close", {"join": "and", "conditions": [{"op": "lte", "value": "8"}]}],
+                             ["priorClose", {"join": "and", "conditions": [{"op": "eq", "value": "10"}]}],
+                         ]})
+        with (TemporaryDirectory() as directory,
+              open_history(Path(directory) / "prices.sqlite3", writable=True) as db,
+              patch("backtester.membership_snapshot", return_value=({"AAA", "LATE"}, "2025-01-29"))):
+            for index, day in enumerate(dates):
+                price = 8 if index in (5, 6, 14, 15, 16) else 12 if index == 12 else 10
+                bars = [bar("AAA", price), bar("OTHER", price), bar("SPY", price)]
+                if index in (8, 13, 18, 24):
+                    bars[0].update(open=11, high=max(11, price))
+                if index >= 16:
+                    bars.append(bar("LATE", 20))
+                save_session(db, day, bars, stat)
+            result = run(db, options)
+            with_limits = run(db, {**options, "exitLimits": {"takeProfitPct": 3, "stopLossPct": 3}})
+            short_hold = run(db, {**options, "params": {"holdSessions": 3}})
+            long_hold = run(db, {**options, "params": {"holdSessions": 45}})
+
+        training, test = result["training"], result["test"]
+        self.assertEqual((training["lastDate"], test["firstDate"]), (dates[15], dates[16]))
+        self.assertEqual((training["symbolCount"], test["symbolCount"]), (1, 2))
+        self.assertEqual(training["metrics"]["openPositions"], 1)
+        open_position, = training["openPositions"]
+        self.assertEqual((open_position["ticker"], open_position["entryDate"], open_position["priceDate"], open_position["markPrice"]),
+                         ("AAA", dates[14], dates[15], 8))
+        self.assertEqual(test["openPositions"], [])
+        self.assertEqual(test["returnCurve"][0]["pnl"], 0)
+        for period, entry, exit in [(training, 5, 13), (test, 16, 24)]:
+            trade, = period["trades"]
+            self.assertEqual((trade["ticker"], trade["entryDate"], trade["exitDate"], trade["reason"]),
+                             ("AAA", dates[entry], dates[exit], "Holding period"))
+            self.assertEqual((trade["exitSignalDate"], trade["exitPrice"]), (dates[exit - 1], 11))
+        for period, entry, exit in [("training", 5, 8), ("test", 16, 18)]:
+            trade, = with_limits[period]["trades"]
+            self.assertEqual((trade["ticker"], trade["entryDate"], trade["exitDate"], trade["reason"]),
+                             ("AAA", dates[entry], dates[exit], "Take profit"))
+            self.assertEqual((trade["exitSignalDate"], trade["exitPrice"]), (dates[exit - 1], 11))
+        for period, entry in [("training", 5), ("test", 16)]:
+            trade, = short_hold[period]["trades"]
+            self.assertEqual((trade["entryDate"], trade["exitSignalDate"], trade["exitDate"]),
+                             (dates[entry], dates[entry + 3], dates[entry + 4]))
+            self.assertEqual(long_hold[period]["trades"], [])
+            open_trade, = long_hold[period]["openPositions"]
+            calendar = holding_calendar(date.fromisoformat(dates[entry]), date.fromisoformat(dates[-1]), 45)
+            self.assertEqual(open_trade["scheduledExitDate"], calendar[46])
+
     def test_entries_and_exits_use_the_next_open_with_costs(self):
         dates = day_list(8)
         prices = [12, 11, 10, 13, 14, 12, 11, 18]

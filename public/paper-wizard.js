@@ -21,9 +21,11 @@ let weightValues = {}, weightSymbols = "";
 const universe = () => [...new Set(fields.tickers.value.toUpperCase().split(/[\s,]+/).filter((ticker) => /^[A-Z][A-Z0-9.-]{0,11}$/.test(ticker)))];
 
 async function api(path, body) {
-  const response = await fetch(`${base}/${path}`, body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {});
+  const payload = JSON.stringify(body);
+  const response = await fetch(`${base}/${path}`, body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: payload,
+    ...(body.requestId && { signal: AbortSignal.timeout(10_000), keepalive: new Blob([payload]).size < 60_000 }) } : {});
   const result = await response.json();
-  if (!response.ok) throw Error(result.error || `HTTP ${response.status}`);
+  if (!response.ok) throw Object.assign(Error(result.error || `HTTP ${response.status}`), { status: response.status });
   return result;
 }
 
@@ -203,10 +205,11 @@ publish.addEventListener("click", async () => {
 function attachAnalyst() {
   const chat = window.TradingAnalystChat;
   chat.attachStrategyLab({
-    async ask(question, history, model) {
+    async ask(question, history, model, requestId) {
       const currentDesign = design(false);
       const draft = JSON.stringify(currentDesign);
-      const result = await api("analyst", { question, design: currentDesign, history, model, runId: selected?.id });
+      const result = await api("analyst", { question, design: currentDesign, history, model, runId: selected?.id, requestId });
+      if (result.status === "pending" || result.status === "complete" || result.status === "failed") return result;
       return { ...result, kind: "strategy-lab", changes: cleanLabChanges(result.changes), draft };
     },
     async apply(changes, draft) {

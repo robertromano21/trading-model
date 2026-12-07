@@ -1,8 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { DatabaseSync } from "node:sqlite";
 import { createPaperModels } from "./paper-models.js";
 import { searchAssets, searchDesign, searchNeighbors, searchSize } from "./strategy-search-grid.js";
@@ -170,6 +172,71 @@ test("missing Python blocks claims, repairs only matching failures, and returns 
   assert.equal(service.list().lastFailure.error, "unrelated ENOENT");
 });
 
+const missingVenvConfig = "failed to locate pyvenv.cfg: The system cannot find the file specified.";
+
+test("startup requeues only recognized Windows virtualenv failures", async () => {
+  const dataDir = fixture();
+  const path = "C:\\Users\\other\\Project\\.runtime\\python-3.13.9\\tools\\python.exe";
+  const errors = [
+    "did not find executable at '" + path + "': The system cannot find the path specified.",
+    missingVenvConfig,
+    "did not find executable at 'C:\\MarketData\\other.exe': The system cannot find the path specified.",
+    "no output",
+  ];
+  const before = createStrategySearch({ dataDir, now, env: {}, quant: { run: async () => ({ ok: false, error: { message: errors.shift() } }) } });
+  for (let i = errors.length; i > 0; i--) await before.step();
+  const healthy = { dataDir, now, env: {}, quant: { run: async (_op, args) => replay(args, .15) } };
+  const after = createStrategySearch(healthy);
+  assert.equal(await after.step(), true);
+  assert.equal(after.list().pool.requeuedRuntime, 2);
+  assert.deepEqual(after.list().counts, { complete: 1, queued: 1, failed: 2 });
+  const restarted = createStrategySearch(healthy);
+  assert.equal(await restarted.step(), true);
+  assert.equal(restarted.list().pool.requeuedRuntime, 0);
+});
+
+test("parallel workers wait for the real Python probe before claiming rows", async () => {
+  const dataDir = fixture();
+  let clock = now(), healthy = false, probes = 0, trials = 0;
+  const quant = {
+    probeRuntime: async () => { probes++; return healthy ? null : { code: "PYTHON_MISSING", message: missingVenvConfig }; },
+    run: async (_op, args) => { trials++; return replay(args, .15); },
+  };
+  const pool = createStrategySearch({ dataDir, now: () => clock, workers: 3, paperUpdates: false, env: {}, quant });
+  assert.deepEqual(await Promise.all([pool.step(), pool.step(), pool.step()]), [false, false, false]);
+  assert.equal(probes, 1);
+  assert.equal(trials, 0);
+  assert.equal(pool.list().pool.runtimeIssue.message, missingVenvConfig);
+  assert.deepEqual(pool.list().counts, {});
+  healthy = true;
+  clock += 3001;
+  assert.equal(await pool.step(), true);
+  assert.equal(pool.list().pool.runtimeIssue, null);
+});
+
+test("startup only reopens paper accounts paused for verified frozen engines", async () => {
+  const dataDir = fixture();
+  const worker = createStrategySearch({ dataDir, now, env: {}, lastEntryReplay: true,
+    quant: { run: async (_op, args) => replay(args, .15) } });
+  for (let i = 0; i < 3; i++) await worker.step();
+  const db = new DatabaseSync(join(dataDir, "Research", "experiments", "strategy-search-v1.sqlite3"));
+  const pause = db.prepare("UPDATE generated_accounts SET implementation=?, state='paused', reason=? WHERE trial=?");
+  const missing = "The frozen engine version is unavailable. Recorded paper history is preserved.";
+  pause.run("verified", missing, 1);
+  pause.run("unavailable", missing, 2);
+  pause.run("verified", "An existing fill could not be reconciled.", 3);
+  db.exec("UPDATE generated_entry_replays SET state='blocked'");
+  assert.deepEqual(worker.recoverFrozenPaper(["verified"]), { accounts: 1, runtimeRetries: 0 });
+  assert.equal(worker.result(1).paper.state, "awaiting-close");
+  assert.equal(worker.result(1).paper.equity, 10000);
+  assert.deepEqual(db.prepare("SELECT state FROM generated_entry_replays ORDER BY trial").all().map((row) => row.state),
+    ["pending", "blocked", "blocked"]);
+  assert.equal(worker.result(2).paper.state, "paused");
+  assert.equal(worker.result(3).paper.state, "paused");
+  assert.deepEqual(worker.recoverFrozenPaper(["verified"]), { accounts: 0, runtimeRetries: 0 });
+  db.close();
+});
+
 test("the pool reports blocking work and honors the temporary swing limit before returning to full capacity", async () => {
   const dataDir = fixture();
   const runs = [];
@@ -212,6 +279,13 @@ test("the Python runner distinguishes a missing executable from another spawn fa
   } });
   assert.equal(failedSpawn.checkRuntime(), null);
   assert.equal((await failedSpawn.run("backtest")).error.code, "SPAWN_FAILED");
+  const brokenLauncher = createQuantRunner({ root, python, spawnImpl: () => {
+    const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+    queueMicrotask(() => { child.stderr.end(missingVenvConfig + "\r\n"); child.emit("close", 1); });
+    return child;
+  } });
+  assert.deepEqual((await brokenLauncher.run("backtest")).error, { code: "PYTHON_MISSING", message: missingVenvConfig });
+  assert.deepEqual(await brokenLauncher.probeRuntime(), { code: "PYTHON_MISSING", message: missingVenvConfig });
 });
 
 test("growth leaders branch into neighbors while sequential coverage continues, and every result has evidence", async () => {
@@ -300,7 +374,46 @@ test("All models ranks by daily return across families and pages through every c
   assert.equal(page(0, { holdings: "cash" }).found, 26);
 });
 
-test("a new imported close wakes paper catch-up and updates marked ledgers before generating more trials", async () => {
+test("indexed daily returns preserve ties, stale returns, filters, and offsets across the unranked boundary", async () => {
+  const dataDir = fixture();
+  addClose(dataDir, "2026-11-27");
+  const worker = createStrategySearch({ dataDir, now, env: {}, quant: { run: async (_op, args) => replay(args, .15) } });
+  for (let i = 0; i < 12; i++) assert.equal(await worker.step(), true);
+  const db = new DatabaseSync(join(dataDir, "Research", "experiments", "strategy-search-v1.sqlite3"));
+  try {
+    const bonds = paperHoldingsMask([{ ticker: "TLT", shares: 3 }]);
+    db.prepare(`UPDATE generated_accounts SET as_of='2026-11-27', holdings_mask=?,
+      daily_return=CASE trial WHEN 3 THEN -.03 WHEN 4 THEN 0 WHEN 5 THEN .02 WHEN 7 THEN .02 END
+      WHERE trial BETWEEN 3 AND 8`).run(bonds);
+    db.exec(`UPDATE generated_accounts SET as_of='2026-11-26',daily_return=.5 WHERE trial=1;
+      UPDATE trials SET cagr=.05 WHERE id=4;
+      UPDATE trials SET name='Daily filter marker' WHERE id=7`);
+
+    for (const direction of ["asc", "desc"]) {
+      const expected = direction === "asc" ? [3, 4, 5, 7] : [5, 7, 4, 3];
+      const rank = (offset, limit, filters = {}) =>
+        worker.list({ sort: "dailyReturn", direction, offset, limit, ...filters }, null, { includeStatus: false });
+      const full = [...expected, 1, 2, 6, 8, 9, 10, 11, 12];
+      for (const offset of [0, 2, 3, 4, 5, 8, 12, 15]) {
+        assert.deepEqual(rank(offset, 3).models.map((row) => row.id), full.slice(offset, offset + 3));
+      }
+      const filtered = rank(2, 4, { holdings: "bonds", minCagr: ".10" });
+      assert.equal(filtered.found, 5);
+      assert.deepEqual(filtered.models.map((row) => row.id), direction === "asc" ? [7, 6, 8] : [3, 6, 8]);
+      assert.deepEqual(rank(0, 4, { query: "marker" }).models.map((row) => row.id), [7]);
+      const unranked = rank(4, 1);
+      assert.equal(unranked.models[0].lastDailyReturn, .5);
+      assert.equal(unranked.models[0].dailyReturn, null);
+      assert.equal(Object.hasOwn(unranked, "counts"), false);
+    }
+    assert.deepEqual(worker.status().counts, { complete: 12 });
+    assert.equal(worker.status().returnSession, undefined);
+    assert.equal(worker.configure(false, { statusOnly: true }).enabled, false);
+    assert.equal(worker.status().models, undefined);
+  } finally { db.close(); }
+});
+
+test("a new imported close wakes paper catch-up, then a slow paper batch yields with accounts still due", async () => {
   const dataDir = fixture();
   const designDir = join(dataDir, "Research", "swarm");
   mkdirSync(designDir, { recursive: true });
@@ -326,8 +439,9 @@ test("a new imported close wakes paper catch-up and updates marked ledgers befor
   await worker.step();
   await worker.cycle();
   await worker.cycle();
-  assert.equal(worker.list().paper.current, 2);
   await worker.step();
+  await worker.cycle();
+  assert.equal(worker.list().paper.current, 3);
   addClose(dataDir, "2026-11-30");
   clock = Date.parse("2026-12-01T02:30:00Z");
   live = true;
@@ -340,15 +454,16 @@ test("a new imported close wakes paper catch-up and updates marked ledgers befor
     permitted = true;
     await until(() => finishes.length === 2);
     assert.equal(worker.list().paper.activeCount, 2);
-    assert.equal(worker.list().paper.establishedDue, 2);
+    assert.equal(worker.list().paper.establishedDue, 3);
     assert.equal(worker.list().returnSession, "2026-11-30");
     assert.equal(development, 0);
     finishes[0]();
     await until(() => worker.list().paper.current === 1);
     assert.equal(development, 0);
+    clock += 16_000;
     finishes[1]();
     await until(() => development > 0);
-    assert.equal(worker.list().paper.establishedDue, 0);
+    assert.equal(worker.list().paper.establishedDue, 1);
     assert.equal(worker.result(1).paper.asOf, "2026-11-30");
     assert.equal(worker.result(2).paper.asOf, "2026-11-30");
   } finally {
