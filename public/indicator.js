@@ -1,4 +1,7 @@
-import { chartJsCsv } from "./chart-csv.js";
+import { chartCsv, chartJsCsv } from "./chart-csv.js";
+import { mountChartSearch } from "./chart-picker.js";
+import { chartSetting, comparisonLabel, DAILY_WINDOWS, dateWindow, mountComparisons, mountDateFields, saveChartSetting,
+  selectInput, seriesControls, transformSeries, UNIT_OPTIONS } from "./chart-series.js";
 
 const id = (new URLSearchParams(location.search).get("id") ?? "UNRATE").toUpperCase();
 const $ = (name) => document.getElementById(name);
@@ -18,34 +21,60 @@ const lineOptions = { maintainAspectRatio: false, responsive: true, animation: f
   scales: { x: { ticks: { maxTicksLimit: 8, color: "#9fb5c5" }, grid: { color: "#26333c" } },
     y: { ticks: { color: "#9fb5c5" }, grid: { color: "#26333c" } } } };
 let chart, data, requestPending = false, timer;
+const key = "macro." + id;
+const primary = chartSetting(key + ".units", { units: "level" });
+const dates = chartSetting(key + ".dates", {});
+const axisDate = (value) => new Date(Number(value)).toISOString().slice(0, 10);
 
 function draw() {
+  if (!data) return;
   const last = data.bars.at(-1);
   const official = data.officialRelease;
   const firstPrint = official?.comparable && /^\d{4}-\d\d-\d\d$/.test(official.observationDate) &&
     (!last || official.observationDate > last.time) ? official : null;
-  const through = firstPrint?.observationDate ?? last?.time;
-  const start = new Date(`${through}T12:00:00Z`);
-  start.setUTCFullYear(start.getUTCFullYear() - Number(range.value));
-  const cutoff = Number.isFinite(start.getTime()) ? start.toISOString().slice(0, 10) : "";
-  const bars = range.value === "0" ? data.bars : data.bars.filter((bar) => bar.time >= cutoff);
-  const labels = bars.map((bar) => bar.time);
-  const values = bars.map((bar) => bar.value);
-  const datasets = [{ label: data.source, data: values, borderColor: "#6ddac1", borderWidth: 1.75, pointRadius: 0 }];
-  if (firstPrint) {
-    labels.push(firstPrint.observationDate);
-    const point = new Array(labels.length).fill(null);
-    if (bars.length) point[point.length - 2] = bars.at(-1).value;
-    point[point.length - 1] = firstPrint.value;
-    datasets.push({ label: `${firstPrint.source} release`, data: point, borderColor: "#f2c14e", borderDash: [5, 3], pointRadius: 4 });
+  const others = comparisons.series();
+  const first = [data.bars[0]?.time, ...others.map((item) => item.bars[0]?.time)].filter(Boolean).sort()[0];
+  const through = [firstPrint?.observationDate ?? last?.time, ...others.map((item) => item.bars.at(-1)?.time)].filter(Boolean).sort().at(-1);
+  const window = through ? dateWindow(first ?? through, through, range.value, dates) : null;
+  const within = (p) => window && !window.invalid && p.time >= window.start && p.time <= window.end;
+  const present = transformSeries(data.bars, primary, window?.start).filter(within);
+  const label = primary.units && primary.units !== "level" ? UNIT_OPTIONS.find(([unit]) => unit === primary.units)?.[1] : data.unit;
+  const plots = [{ label: [data.source, label].filter(Boolean).join(" · "), points: present, color: "#6ddac1", axis: "y" }];
+  const showRelease = firstPrint && (!primary.units || primary.units === "level") && (!primary.frequency || primary.frequency === "native") &&
+    within({ time: firstPrint.observationDate });
+  if (showRelease) plots.push({ label: firstPrint.source + " release",
+    points: [...present.slice(-1), { time: firstPrint.observationDate, value: firstPrint.value }], color: "#f2c14e", axis: "y", release: true });
+  for (const [i, item] of others.entries()) {
+    plots.push({ label: comparisonLabel(item), points: transformSeries(item.bars, item, window?.start).filter(within),
+      color: item.color, axis: "comparison" + i });
   }
+  const scales = { x: { ...lineOptions.scales.x, type: "linear", min: window && !window.invalid ? Date.parse(window.start) : undefined,
+    max: window && !window.invalid ? Date.parse(window.end) : undefined, ticks: {
+      ...lineOptions.scales.x.ticks, callback: axisDate,
+    } }, y: { ...lineOptions.scales.y, title: { display: Boolean(label), text: label } } };
+  for (const plot of plots.slice(1)) {
+    if (plot.axis !== "y") scales[plot.axis] = { type: "linear", position: "right", ticks: { color: plot.color, maxTicksLimit: 7 },
+      grid: { drawOnChartArea: false } };
+  }
+  const datasets = plots.map((plot) => ({ label: plot.label, data: plot.points.map(({ time, value }) => ({ x: Date.parse(time), y: value })),
+    yAxisID: plot.axis, borderColor: plot.color, borderWidth: 1.75, pointRadius: plot.release || plot.points.length === 1 ? 3 : 0,
+    borderDash: plot.release ? [5, 3] : [] }));
+  const options = { ...lineOptions, scales, interaction: { mode: "nearest", axis: "x", intersect: false },
+    plugins: { legend: { labels: { color: "#c9d4dc" } }, tooltip: { callbacks: { title: (items) => axisDate(items[0].parsed.x) } } } };
   if (chart) {
-    chart.data = { labels, datasets };
+    chart.data = { datasets };
+    chart.options = options;
     chart.update("none");
   } else {
-    chart = new Chart(canvas, { type: "line", data: { labels, datasets }, options: lineOptions });
-    chartJsCsv(chart, id, { anchor: canvas.parentElement });
+    chart = new Chart(canvas, { type: "line", data: { datasets }, options });
   }
+  $("indicator-chart-note").textContent = window?.invalid ? "The start date must be on or before the end date."
+    : !plots.some((plot) => plot.points.length) ? "No observations for this date range and unit selection." : "";
+  chartCsv(canvas, id, () => {
+    const values = plots.map((plot) => new Map(plot.points.map(({ time, value }) => [time, value])));
+    const timeline = [...new Set(values.flatMap((line) => [...line.keys()]))].sort();
+    return [["date", ...plots.map((plot) => plot.label)], timeline.map((day) => [day, ...values.map((line) => line.get(day))])];
+  }, { anchor: canvas.parentElement, empty: !plots.some((plot) => plot.points.length) });
 }
 
 async function refresh() {
@@ -136,7 +165,18 @@ async function mountMarket([symbol, label]) {
   void tick();
 }
 
-range.addEventListener("change", () => { if (data) draw(); });
+range.replaceChildren(...selectInput(DAILY_WINDOWS, chartSetting(key + ".range", "5y")).options);
+range.value = chartSetting(key + ".range", "5y");
+if (!range.value) range.value = "5y";
+const dateFields = mountDateFields($("indicator-date-range"), dates, () => { saveChartSetting(key + ".dates", dates); draw(); });
+dateFields.show(range.value === "custom");
+range.addEventListener("change", () => {
+  dateFields.show(range.value === "custom");
+  saveChartSetting(key + ".range", range.value);
+  draw();
+});
+$("indicator-units").append(seriesControls(primary, () => { saveChartSetting(key + ".units", primary); draw(); }));
+const comparisons = mountComparisons($("indicator-comparisons"), { key, primary: { kind: "macro", symbol: id }, onChange: draw, mountSearch: mountChartSearch });
 document.addEventListener("visibilitychange", refresh);
 void refresh();
 if (marketProxies[id]) void mountMarket(marketProxies[id]);

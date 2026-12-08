@@ -30,6 +30,7 @@ import { createMacroCalendar } from "./macro-calendar.js";
 import { attachBlackSwanRoutes } from "./black-swan-routes.js";
 import { mountMarketNews } from "./market-news.js";
 import { createNowcastRoutes } from "./nowcast-routes.js";
+import { createFredCatalogRefresh } from "./fred-catalog-refresh.js";
 import { createMassiveKeyRoutes } from "./massive-key-routes.js";
 import { installDashboardLifecycle, CRITICAL_JOB_NAMES } from "./dashboard-lifecycle.js";
 import { createExperiments } from "./experiments.js";
@@ -785,7 +786,11 @@ app.post("/api/paper/dynamic/settings", (request, response) => {
   response.json(dynamicPaper.configure(request.body.enabled));
 });
 // Our macro nowcasts (raw data only) + FRED key status/save/test. Refresh is spawned detached.
-createNowcastRoutes({ root, dataDir, python, envFile: localEnv, log: (level, message, meta) => serverLog.log(level, message, { source: "nowcast", ...meta }) }).mount(app);
+const nowcast = createNowcastRoutes({ root, dataDir, python, envFile: localEnv, canAutoRefresh: () => !fredCatalog.running(),
+  log: (level, message, meta) => serverLog.log(level, message, { source: "nowcast", ...meta }) });
+const fredCatalog = createFredCatalogRefresh({ root, dataDir, python, forecastRunning: nowcast.running,
+  log: (level, message, meta) => serverLog.log(level, message, { source: "fred-catalog", ...meta }) });
+nowcast.mount(app);
 // Massive API key status/save/test (Data keys card). Saved to .env.local; never sent back to the browser.
 createMassiveKeyRoutes({ root, envFile: localEnv, log: (level, message, meta) => serverLog.log(level, message, { source: "keys", ...meta }),
   onChange: () => { hasApiKey = Boolean(process.env.MASSIVE_API_KEY?.trim()); } }).mount(app);
@@ -1132,6 +1137,8 @@ installDashboardLifecycle(app, {
   },
   beforeClose: async () => {
     marketNews.stop();
+    fredCatalog.stop();
+    nowcast.stop();
     try { autopilot.stop(); } catch (error) { serverLog.warn("Autopilot did not stop cleanly", { error: error.message }); }
     try { await strategySearch.stop(); } catch (error) { serverLog.warn("Generated strategy search did not stop cleanly", { error: error.message }); }
     try { await dynamicPaper.stop(); } catch (error) { serverLog.warn("Dynamic paper trader did not stop cleanly", { error: error.message }); }
@@ -1189,6 +1196,7 @@ server.listen(port, host, () => {
   dailyModelTimer.unref();
   autopilot.start();
   marketNews.start();
+  fredCatalog.start();
   strategySearch.start();
   Promise.all([...frozenPaperRunners].map(async ([implementation, runner]) => {
     const probe = createQuantRunner({ root, dataDir, executable: runner.python,

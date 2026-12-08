@@ -26,6 +26,7 @@ Usage (from engine/):
 from __future__ import annotations
 
 import argparse
+import sqlite3
 import json
 import sys
 import time
@@ -69,6 +70,7 @@ SERIES = {
     "PPIACO": ("M", 20, "PPI all commodities", "inflation"),
     # labour
     "UNRATE": ("M", 10, "Unemployment rate", "labor"),
+    "UNEMPLOY": ("M", 10, "Unemployment level", "labor"),
     "PAYEMS": ("M", 10, "Nonfarm payrolls (thousands)", "labor"),
     "ICSA": ("W", 5, "Initial jobless claims, SA (week ending Sat, out Thu)", "labor"),
     "CCSA": ("W", 12, "Continuing claims, SA (one extra week behind ICSA)", "labor"),
@@ -407,6 +409,14 @@ def update_all(full=False, vintages=False, ids=None, root=None, opener=None, log
         manifest["derived"] = derived
     except Exception as exc:  # noqa: BLE001
         manifest["errors"]["derived"] = str(exc)[:200]
+    if root == FRED_LONG_DIR and (root.parent / "fred.sqlite3").exists():
+        try:
+            from contextlib import closing
+            from fred_catalog import connect, sync_local
+            with closing(connect(root.parent / "fred.sqlite3")) as db:
+                sync_local(db, root.parent)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            manifest["errors"]["chartCache"] = str(exc)[:200]
     _write_frame_json(root / "manifest.json", manifest)
     return manifest
 

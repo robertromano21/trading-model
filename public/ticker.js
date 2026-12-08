@@ -4,6 +4,9 @@ const LWC = window.LightweightCharts;
 const $ = (id) => document.getElementById(id);
 import { mountBrief } from "./analyst-brief.js";
 import { chartCsv } from "./chart-csv.js";
+import { mountChartSearch } from "./chart-picker.js";
+import { alignChartDays, chartSetting, comparisonLabel, DAILY_WINDOWS, dateWindow, INTRADAY_WINDOWS, labeled, mountComparisons,
+  mountDateFields, saveChartSetting, selectExhaustionEvents, selectInput, seriesControls, transformSeries, UNIT_OPTIONS } from "./chart-series.js";
 
 const params = new URLSearchParams(location.search);
 const symbol = (params.get("symbol") || "SPY").toUpperCase().replace(/[^A-Z0-9.\-]/g, "").slice(0, 10) || "SPY";
@@ -36,28 +39,33 @@ const PANES = [
   ["dxy", "DXY proxy (dollar index, not ICE futures)", [["dxy_proxy", "#7aa2f7"]]],
   ["exh", "Exhaustion score (daily)", [["exhaustion", "#ff8a80"], ["exhaustion_up", "#f2c14e"], ["exhaustion_down", "#6fd08c"]]],
 ];
-const RANGES = { "1d": [["63", "3 months"], ["126", "6 months"], ["252", "1 year"], ["all", "All history"]],
-  "5m": [["1", "1 session"], ["2", "2 sessions"], ["5", "5 sessions"], ["10", "10 sessions"], ["20", "20 sessions"], ["40", "40 sessions"]],
-  "1m": [["1", "1 session"], ["2", "2 sessions"], ["5", "5 sessions"], ["10", "10 sessions"], ["20", "20 sessions"]],
-  "1h": [["24", "1 day"], ["72", "3 days"], ["168", "1 week"], ["336", "2 weeks"], ["720", "30 days"], ["all", "All cached (~6 weeks)"]] };
-const CRYPTO_DAILY = [["90", "3 months"], ["180", "6 months"], ["365", "1 year"], ["730", "2 years"], ["all", "All history"]];
-const rangesFor = (t) => (isCrypto && t === "1d" ? CRYPTO_DAILY : RANGES[t]);
-const barRanges = (t) => t === "1d" || t === "1h";   // range = number of bars (client-side), not sessions to load
+const rangesFor = (t) => t === "1d" ? DAILY_WINDOWS : t === "1h" ? INTRADAY_WINDOWS.slice(3) : INTRADAY_WINDOWS;
 const TF_KEY = isCrypto ? "crypto.tf" : "tf";
-const rangeKey = (t) => `${isCrypto ? "crypto." : ""}range.${t}`;
-const defaultRange = (t) => (t === "1d" ? (isCrypto ? "365" : "252") : t === "1h" ? "168" : "5");
+const chartKey = (isCrypto ? "crypto." : "stock.") + symbol;
+const rangeKey = (t) => `${chartKey}.period.${t}`;
+const defaultRange = (t) => t === "1d" ? "1y" : "1w";
+const oldDailyRanges = { 63: "3mo", 90: "3mo", 126: "6mo", 180: "6mo", 252: "1y", 365: "1y", 730: "2y", all: "all" };
+const preferredRange = (t) => chartSetting(rangeKey(t), t === "1d"
+  ? oldDailyRanges[store(`${isCrypto ? "crypto." : ""}range.1d`, "")] ?? defaultRange(t) : defaultRange(t));
+const defaultOverlays = { sma50: true, sma200: true, trades: true, ai: true, levels: true, vwap: true };
+const defaultPanes = { volume: true, rsi: true };
+const defaultMarkers = { mode: "auto", direction: "both", labels: false, minStreak: 0 };
 
 let tf = store(TF_KEY, "1d");
 if (isCrypto ? !["1d", "1h"].includes(tf) : !["1d", "5m", "1m"].includes(tf)) tf = "1d";
-let overlays = store("overlays", { sma50: true, sma200: true, bb20: false, trades: true, ai: true, levels: true, vwap: true, exhMarks: true });
-let panes = store("panes", { volume: true, rsi: true, z: false, rs: false, atr: false, rvol: false, tsmom: false, dxy: false, exh: false });
+let overlays = chartSetting(chartKey + ".overlays", store("overlays", { ...defaultOverlays }));
+let panes = chartSetting(chartKey + ".panes", store("panes", { ...defaultPanes }));
+let markers = chartSetting(chartKey + ".markers", { ...defaultMarkers, mode: overlays.exhMarks === false ? "off" : "auto" });
+let priceSettings = chartSetting(chartKey + ".price", { units: "level" });
+const dates = chartSetting(chartKey + ".dates", {});
 const indicator = params.get("indicator");
 if (OVERLAYS.some(([key]) => key === indicator)) overlays[indicator] = true;
 if (PANES.some(([key]) => key === indicator)) panes[indicator] = true;
 if (indicator === "vwap" && !isCrypto && tf === "1d") tf = "5m";
-if (overlays.exhMarks === undefined) overlays.exhMarks = true;
-let range = store(rangeKey(tf), defaultRange(tf));
+if (indicator === "exhMarks" && markers.mode === "off") markers.mode = "auto";
+let range = preferredRange(tf);
 let data = null, chart = null, candles = null, volumeSeries = null, markerApi = null;
+let priceLineSeries, shownMarkers = [], comparisonPlots = [];
 let verdict = null, lastQuote = null, schwab = null, pollTimer = null, barTimer = null;
 let quotePending = false, loadVersion = 0, chartTf;
 const tradeClock = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", hourCycle: "h23",
@@ -70,20 +78,42 @@ function buildControls() {
   for (const b of $("tf").querySelectorAll("button")) {
     b.hidden = isCrypto ? !["1d", "1h"].includes(b.dataset.tf) : b.dataset.tf === "1h";
     b.classList.toggle("on", b.dataset.tf === tf);
-    b.onclick = () => { tf = b.dataset.tf; save(TF_KEY, tf); range = store(rangeKey(tf), defaultRange(tf)); buildRange(); buildControls(); load(); };
+    b.onclick = () => { if (tf === b.dataset.tf) return; tf = b.dataset.tf; save(TF_KEY, tf);
+      range = preferredRange(tf); comparisons.setActive(tf === "1d"); buildControls(); void load(); };
   }
   buildRange();
-  $("overlays").replaceChildren(...OVERLAYS.map(([key, label, color]) => toggle(key, label, color, overlays, "overlays")));
+  $("overlays").replaceChildren(...OVERLAYS.filter(([key]) => key !== "exhMarks").map(([key, label, color]) => toggle(key, label, color, overlays, "overlays")));
   $("panes").replaceChildren(...PANES.map(([key, label, series]) => toggle(key, label, series?.[0]?.[1] ?? "#9aa5b1", panes, "panes")));
+  const mode = selectInput([["auto", "Automatic spacing"], ["off", "Hidden"], ["all", "Every event"]], markers.mode);
+  const direction = selectInput([["both", "Both directions"], ["up", "Upside exhaustion"], ["down", "Downside exhaustion"]], markers.direction);
+  const labels = Object.assign(document.createElement("input"), { type: "checkbox", checked: markers.labels });
+  const streak = Object.assign(document.createElement("input"), { type: "number", min: 0, max: 99, value: markers.minStreak });
+  for (const input of [mode, direction, labels, streak]) input.onchange = () => {
+    markers = { mode: mode.value, direction: direction.value, labels: labels.checked, minStreak: Math.max(0, Math.min(99, Math.trunc(Number(streak.value) || 0))) };
+    saveChartSetting(chartKey + ".markers", markers);
+    render(true);
+  };
+  $("exhaustion-settings").replaceChildren(labeled("Density", mode), labeled("Signals", direction), labeled("Text labels", labels), labeled("Minimum streak (days)", streak));
+  $("price-settings").replaceChildren(tf === "1d" ? seriesControls(priceSettings, () => {
+    saveChartSetting(chartKey + ".price", priceSettings); render(true);
+  }, { grouping: false }) : document.createTextNode("Price units can be changed on Daily charts."));
 }
 function buildRange() {
-  $("range").replaceChildren(...rangesFor(tf).map(([v, l]) => Object.assign(document.createElement("option"), { value: v, textContent: l, selected: v === range })));
-  $("range").onchange = () => { range = $("range").value; save(rangeKey(tf), range); barRanges(tf) ? render() : load(); };
+  const choices = rangesFor(tf);
+  if (!choices.some(([value]) => value === range)) range = defaultRange(tf);
+  $("range").replaceChildren(...choices.map(([v, l]) => Object.assign(document.createElement("option"), { value: v, textContent: l, selected: v === range })));
+  dateFields.show(range === "custom");
+  $("range").onchange = () => {
+    range = $("range").value;
+    saveChartSetting(rangeKey(tf), range);
+    dateFields.show(range === "custom");
+    tf === "1d" || isCrypto ? render() : void load();
+  };
 }
 function toggle(key, label, color, state, name) {
   const wrap = document.createElement("label");
   const box = Object.assign(document.createElement("input"), { type: "checkbox", checked: Boolean(state[key]) });
-  box.onchange = () => { state[key] = box.checked; save(name, state); render(); };
+  box.onchange = () => { state[key] = box.checked; saveChartSetting(chartKey + "." + name, state); render(true); };
   const sw = Object.assign(document.createElement("span"), { className: "swatch" });
   sw.style.background = color;
   wrap.append(box, sw, label);
@@ -103,7 +133,8 @@ async function load(refresh = false) {
   const requestTf = tf;
   $("chart-note").textContent = "Loading…";
   try {
-    const sessions = isCrypto || requestTf === "1d" ? "" : `&sessions=${range}`;
+    const sessions = isCrypto || requestTf === "1d" ? "" :
+      `&sessions=${["all", "custom"].includes(range) ? 60 : range === "1mo" ? 30 : range === "1w" ? 8 : 3}`;
     const base = isCrypto ? "/api/crypto/chart" : "/api/chart";
     const payload = await getJson(`${base}/${encodeURIComponent(symbol)}?tf=${requestTf}${sessions}${refresh ? "&refresh=1" : ""}`);
     if (version !== loadVersion) return;
@@ -204,12 +235,33 @@ function addTechnicalSeries() {
   }
 }
 
-function render() {
-  if (!data) return;
+function render(keepView = false) {
+  if (!data || chartTf !== tf) return;
   addTechnicalSeries();
   const el = $("chart");
+  const priorView = keepView ? chart?.timeScale().getVisibleLogicalRange() : null;
   if (chart) { chart.remove(); chart = null; }
   const notes = [...(data.warnings ?? []), ...(data.notes ?? [])];
+  const bounds = data.bars?.length ? dateWindow(data.bars[0].time, data.bars.at(-1).time, range, dates) : null;
+  const days = tf === "1d" ? (data.bars ?? []).map((bar) => bar.time) : [];
+  const first = typeof bounds?.start === "string" ? bounds.start : days[0];
+  const primaryPoints = () => transformSeries(data.bars.map((bar) => ({ time: bar.time, value: bar.close })), priceSettings, first);
+  const transformed = tf === "1d" && priceSettings.units !== "level";
+  let primaryValues = transformed ? primaryPoints() : [];
+  const showTransformed = transformed && primaryValues.length > 0;
+  if (transformed && !showTransformed) notes.push("There are no values for the chosen price units and base date.");
+  comparisonPlots = comparisons.series().map((item) => ({ item,
+    points: alignChartDays(transformSeries(item.bars, item, first), days) }));
+  const legend = $("ticker-series-legend");
+  legend.replaceChildren(...comparisonPlots.map(({ item, points }) => {
+    const label = document.createElement("span");
+    const swatch = document.createElement("i");
+    swatch.style.backgroundColor = item.color;
+    label.append(swatch, comparisonLabel(item) + (points.length ? "" : " · No overlapping values"));
+    return label;
+  }));
+  legend.hidden = !comparisonPlots.length;
+  shownMarkers = [];
   chartCsv(el, `${symbol}-${tf}-chart`, () => {
     const fields = [...OVERLAYS.filter(([key]) => overlays[key]).flatMap(([, , , names]) => names),
       ...PANES.filter(([key]) => panes[key]).flatMap(([, , series]) => (series ?? []).map(([name]) => name))]
@@ -217,11 +269,19 @@ function render() {
     const byTime = fields.map((name) => new Map(data.indicators[name].map((p) => [p.time, p.value])));
     const volume = new Map((data.volume ?? []).map((p) => [p.time, p.value]));
     const mark = new Map();
-    for (const p of buildMarkers()) mark.set(p.time, [mark.get(p.time), p.text].filter(Boolean).join(" | "));
+    for (const p of shownMarkers) mark.set(p.time, [mark.get(p.time), p.label ?? p.text].filter(Boolean).join(" | "));
+    const plotted = comparisonPlots.map(({ item, points }) => ({ item, byTime: new Map(points.map((p) => [p.time, p])) }));
+    const main = showTransformed ? new Map(primaryValues.map((p) => [p.time, p.value])) : null;
     const stamp = (time) => typeof time === "number"
       ? new Date(time * 1000).toISOString().replace(/Z$/, isCrypto ? "Z" : "") : time;
-    return [[tf === "1d" ? "date" : isCrypto ? "time_utc" : "time_eastern", "open", "high", "low", "close", "volume", ...fields, "markers"],
-      data.bars.map((b) => [stamp(b.time), b.open, b.high, b.low, b.close, volume.get(b.time), ...byTime.map((s) => s.get(b.time)), mark.get(b.time)])];
+    const selection = data.bars.length ? dateWindow(data.bars[0].time, data.bars.at(-1).time, range, dates) : null;
+    const selectedBars = selection && !selection.invalid ? data.bars.filter((b) => b.time >= selection.start && b.time <= selection.end) : [];
+    return [[tf === "1d" ? "date" : isCrypto ? "time_utc" : "time_eastern", "open", "high", "low", "close", "volume", ...fields,
+      ...(main ? ["close · " + UNIT_OPTIONS.find(([key]) => key === priceSettings.units)?.[1]] : []),
+      ...plotted.flatMap(({ item }) => [comparisonLabel(item), item.symbol + " observation date"]), "markers"],
+    selectedBars.map((b) => [stamp(b.time), b.open, b.high, b.low, b.close, volume.get(b.time), ...byTime.map((s) => s.get(b.time)),
+      ...(main ? [main.get(b.time)] : []),
+      ...plotted.flatMap(({ byTime }) => [byTime.get(b.time)?.value, byTime.get(b.time)?.observation]), mark.get(b.time)])];
   }, { empty: !data.bars?.length });
   if (!data.bars?.length) { $("chart-note").textContent = notes.join(" ") || "No data."; return; }
   chart = LWC.createChart(el, {
@@ -235,24 +295,28 @@ function render() {
     crosshair: { mode: LWC.CrosshairMode.Normal },
   });
   candles = chart.addSeries(LWC.CandlestickSeries, { upColor: "#26a69a", downColor: "#ef5350", borderVisible: false,
-    wickUpColor: "#26a69a", wickDownColor: "#ef5350" }, 0);
-  candles.setData(data.bars);
+    wickUpColor: "#26a69a", wickDownColor: "#ef5350", visible: !showTransformed }, 0);
+  // Lightweight Charts converts ISO times in place. Keep source dates stable for filters, CSV and quotes.
+  candles.setData(data.bars.map((bar) => ({ ...bar })));
   const line = (pane, color, values, opts = {}) => {
     const s = chart.addSeries(LWC.LineSeries, { color, lineWidth: 1, priceLineVisible: false, lastValueVisible: false,
       crosshairMarkerVisible: false, ...opts }, pane);
-    s.setData(values ?? []);
+    s.setData((values ?? []).map((point) => ({ ...point })));
     return s;
   };
+  const priceTitle = UNIT_OPTIONS.find(([key]) => key === priceSettings.units)?.[1];
+  const series = showTransformed ? line(0, "#6ddac1", primaryValues, { title: priceTitle, lastValueVisible: true, lineWidth: 2 }) : candles;
+  priceLineSeries = showTransformed ? { update() { primaryValues = primaryPoints(); series.setData(primaryValues.map((point) => ({ ...point }))); } } : null;
   for (const [key, , color, names] of OVERLAYS) {
-    if (!overlays[key] || !names.length) continue;
+    if (showTransformed || !overlays[key] || !names.length) continue;
     names.forEach((n, i) => data.indicators[n] && line(0, color, data.indicators[n], { lineStyle: i === 1 && key.startsWith("bb") ? 2 : 0 }));
   }
   let pane = 0;
   if (panes.volume) {
     volumeSeries = chart.addSeries(LWC.HistogramSeries, { priceFormat: { type: "volume" }, priceScaleId: "vol", lastValueVisible: false, priceLineVisible: false }, 0);
-    volumeSeries.setData(data.volume.map((v) => ({ time: v.time, value: v.value, color: v.up ? "rgba(38,166,154,.45)" : "rgba(239,83,80,.45)" })));
+    volumeSeries.setData((data.volume ?? []).map((v) => ({ time: v.time, value: v.value, color: v.up ? "rgba(38,166,154,.45)" : "rgba(239,83,80,.45)" })));
     chart.priceScale("vol", 0).applyOptions({ scaleMargins: { top: 0.8, bottom: 0 } });
-    candles.priceScale().applyOptions({ scaleMargins: { top: 0.05, bottom: 0.22 } });
+    series.priceScale().applyOptions({ scaleMargins: { top: 0.05, bottom: 0.22 } });
   } else volumeSeries = null;
   for (const [key, , series] of PANES) {
     if (!series || !panes[key]) continue;
@@ -266,15 +330,53 @@ function render() {
     if (key === "tsmom") { guide(0.5); }
     if (key === "rs") { guide(100); }
   }
+  for (const { item, points } of comparisonPlots) {
+    if (!points.length) continue;
+    const inline = item.placement === "overlay";
+    line(inline ? 0 : ++pane, item.color, points.map(({ time, value }) => ({ time, value })), {
+      title: item.symbol, lineWidth: 2, lastValueVisible: !inline, crosshairMarkerVisible: true,
+      ...(inline ? { priceScaleId: `compare-${item.kind}-${item.symbol}` } : {}),
+    });
+  }
+  el.style.height = Math.max(720, 480 + 110 * pane) + "px";
   const paneList = chart.panes();
-  paneList.forEach((p, i) => p.setStretchFactor(i === 0 ? 3 : 1));
-  markerApi = LWC.createSeriesMarkers(candles, buildMarkers());
-  priceLines();
-  // visible range
-  if (barRanges(tf) && range !== "all") {
-    const n = data.bars.length;
-    chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, n - Number(range)), to: n + 3 });
-  } else chart.timeScale().fitContent();
+  paneList.forEach((p, i) => p.setStretchFactor(i === 0 ? 4 : 1));
+  markerApi = LWC.createSeriesMarkers(series, [], { autoScale: false });
+  if (!showTransformed) priceLines();
+  else notes.push("Price overlays and price levels appear in native price units.");
+  const scale = chart.timeScale();
+  const from = data.bars.findIndex((b) => b.time >= bounds.start);
+  const to = data.bars.findLastIndex((b) => b.time <= bounds.end);
+  if (priorView) scale.setVisibleLogicalRange(priorView);
+  else if (!bounds.invalid && from >= 0 && to >= from && range !== "all") {
+    scale.setVisibleLogicalRange({ from: range === "custom" ? from - .49 : from, to: to + (range === "custom" ? .49 : 3) });
+  } else {
+    scale.fitContent();
+    if (range === "custom" && (bounds.invalid || from < 0 || to < from)) notes.push(bounds.invalid
+      ? "The start date must be on or before the end date." : "No saved bars are available for those dates.");
+  }
+  const trades = buildMarkers();
+  const events = tf === "1d" ? exhaustionEvents() : [];
+  const currentChart = chart, api = markerApi;
+  let frame;
+  const updateMarkers = () => {
+    if (chart !== currentChart) return;
+    const logical = scale.getVisibleLogicalRange();
+    const visible = logical ? { from: data.bars[Math.max(0, Math.ceil(logical.from))]?.time ?? data.bars[0].time,
+      to: data.bars[Math.min(data.bars.length - 1, Math.floor(logical.to))]?.time ?? data.bars.at(-1).time } : null;
+    const selected = selectExhaustionEvents(events, markers, visible, (time) => scale.timeToCoordinate(time));
+    shownMarkers = [...trades, ...selected.map(({ time, position, color, shape, label }) => ({
+      time, position, color, shape, label, size: markers.mode === "auto" ? .65 : 1, text: markers.labels ? label : undefined,
+    }))].sort((a, b) => a.time < b.time ? -1 : a.time > b.time ? 1 : 0);
+    const available = showTransformed ? new Set(primaryValues.map((point) => point.time)) : null;
+    api.setMarkers(shownMarkers.filter(({ time }) => !available || available.has(time)).map((marker) => ({ ...marker })));
+  };
+  scale.subscribeVisibleLogicalRangeChange(() => {
+    if (markers.mode !== "auto" || !events.length) return;
+    cancelAnimationFrame(frame);
+    frame = requestAnimationFrame(updateMarkers);
+  });
+  updateMarkers();
   if (!lastQuote && data.latest?.close != null) {   // no live quote (Schwab off / closed): show the last local close
     $("last").textContent = fmt(data.latest.close);
     const back = isCrypto && tf === "1h" ? 24 : 1;   // crypto hourly: change over 24 h
@@ -326,20 +428,23 @@ function buildMarkers() {
       }
     }
   }
-  if (tf === "1d" && overlays.exhMarks) {
-    const streakUp = Object.fromEntries((data.indicators?.up_streak ?? []).map((p) => [p.time, p.value]));
-    const streakDn = Object.fromEntries((data.indicators?.down_streak ?? []).map((p) => [p.time, p.value]));
-    for (const p of data.indicators?.exhaustion_flag_up ?? []) {
-      if (p.value >= 0.5) out.push({ time: p.time, position: "aboveBar", color: "#ff8a80", shape: "arrowDown",
-        text: `exh ↑ ${Math.round(streakUp[p.time] || 0)}d` });
-    }
-    for (const p of data.indicators?.exhaustion_flag_down ?? []) {
-      if (p.value >= 0.5) out.push({ time: p.time, position: "belowBar", color: "#6fd08c", shape: "arrowUp",
-        text: `exh ↓ ${Math.round(streakDn[p.time] || 0)}d` });
+  return out;
+}
+
+function exhaustionEvents() {
+  const events = [];
+  for (const direction of ["up", "down"]) {
+    const up = direction === "up";
+    const streaks = new Map((data.indicators?.[direction + "_streak"] ?? []).map((p) => [p.time, p.value]));
+    const strengths = new Map((data.indicators?.["exhaustion_" + direction] ?? []).map((p) => [p.time, Math.abs(p.value)]));
+    for (const p of data.indicators?.["exhaustion_flag_" + direction] ?? []) {
+      if (p.value < .5) continue;
+      const streak = Math.round(streaks.get(p.time) || 0);
+      events.push({ time: p.time, direction, streak, strength: strengths.get(p.time) ?? 0, position: up ? "aboveBar" : "belowBar",
+        color: up ? "#ff8a80" : "#6fd08c", shape: up ? "arrowDown" : "arrowUp", label: `exh ${up ? "↑" : "↓"} ${streak}d` });
     }
   }
-  const key = (x) => (typeof x === "string" ? x : Number(x));
-  return out.sort((a, b) => (key(a.time) < key(b.time) ? -1 : key(a.time) > key(b.time) ? 1 : 0));
+  return events;
 }
 
 function priceLines() {
@@ -391,13 +496,14 @@ function applyQuote(q, updateChart = true) {
     last.high = Math.max(lastOr(last.high), last.open, q.last);
     last.low = Math.min(lastOr(last.low), last.open, q.last);
     last.close = q.last;
-    candles.update(last);
+    candles.update({ ...last });
   } else if (time > lastKey) {
     const bar = { time, open, high: Math.max(dailyStock ? lastOr(q.high) : q.last, open, q.last),
       low: Math.min(dailyStock ? lastOr(q.low) : q.last, open, q.last), close: q.last };
     bars.push(bar);
-    candles.update(bar);
+    candles.update({ ...bar });
   }
+  if (time >= lastKey) priceLineSeries?.update();
 }
 async function pollQuote() {
   clearTimeout(pollTimer);
@@ -694,6 +800,26 @@ $("ask-form").addEventListener("submit", ask);
 $("live").onchange = pollQuote;
 document.addEventListener("visibilitychange", pollQuote);
 window.addEventListener("schwab-status", (e) => { schwab = { ...e.detail }; banner(); });
+const dateFields = mountDateFields($("ticker-date-range"), dates, () => {
+  saveChartSetting(chartKey + ".dates", dates);
+  render();
+});
+const comparisons = mountComparisons($("chart-comparisons"), { key: chartKey, primary: { kind: isCrypto ? "crypto" : "stock", symbol },
+  onChange: () => render(true), ticker: true, mountSearch: mountChartSearch, enabled: tf === "1d" });
+$("chart-settings-toggle").onclick = () => {
+  const panel = $("chart-settings");
+  panel.hidden = !panel.hidden;
+  $("chart-settings-toggle").setAttribute("aria-expanded", String(!panel.hidden));
+};
+$("chart-reset").onclick = () => {
+  overlays = { ...defaultOverlays };
+  panes = { ...defaultPanes };
+  markers = { ...defaultMarkers };
+  priceSettings = { units: "level" };
+  for (const [key, value] of Object.entries({ overlays, panes, markers, price: priceSettings })) saveChartSetting(chartKey + "." + key, value);
+  buildControls();
+  render(true);
+};
 buildControls();
 if (!isCrypto && params.get("symbol")) {
   const brief = $("ticker-brief");

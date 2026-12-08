@@ -6,6 +6,7 @@
   <title>Ticker · Trading Model</title>
   <link rel="stylesheet" href="/paper2.css">
   <link rel="stylesheet" href="/ticker.css">
+  <link rel="stylesheet" href="/chart-series.css">
   <script src="/nav.js"></script>
   <script src="/vendor/lightweight-charts.standalone.production.js"></script>
   <script type="module" src="/ticker.js"></script>
@@ -44,13 +45,32 @@
         <button type="button" data-tf="1m">1 min</button><button type="button" data-tf="5m">5 min</button><button type="button" data-tf="1h" hidden>1 hour</button><button type="button" data-tf="1d" class="on">Daily</button>
       </div>
       <label>Range <select id="range"></select></label>
+      <div id="ticker-date-range" class="chart-date-fields" hidden></div>
       <details class="menu"><summary>Overlays</summary><div id="overlays"></div></details>
       <details class="menu"><summary>Panes</summary><div id="panes"></div></details>
+      <button type="button" id="chart-settings-toggle" aria-expanded="false" aria-controls="chart-settings">Chart settings</button>
       <label><input type="checkbox" id="live" checked> Live updates</label>
       <span id="quote-live-state" class="muted"></span>
     </section>
+    <section class="chart-settings" id="chart-settings" hidden>
+      <div class="chart-settings-top">
+        <fieldset><legend>Exhaustion markers · Daily</legend><div id="exhaustion-settings" class="chart-series-options"></div></fieldset>
+        <fieldset><legend>Price display</legend><div id="price-settings"></div></fieldset>
+        <button type="button" id="chart-reset">Reset indicators</button>
+      </div>
+      <section id="chart-comparisons">
+        <h2>Compare series</h2>
+        <div class="chart-compare-toolbar">
+          <form class="chart-picker"><input id="ticker-series-search" aria-label="Find a comparison series" placeholder="Ticker, coin, or economic data" autocomplete="off" maxlength="80"><button type="submit">Add series</button></form>
+          <button class="chart-comparison-refresh" type="button">Refresh series</button>
+        </div>
+        <p class="chart-comparison-note muted" role="status"></p>
+        <div class="chart-series-list"></div>
+      </section>
+    </section>
     <div class="layout">
       <div class="chart-col">
+        <div class="chart-comparison-legend" id="ticker-series-legend" hidden></div>
         <div id="chart"></div>
         <p class="muted small" id="chart-note"></p>
         <p class="muted small">Charts: <a href="https://www.tradingview.com/" target="_blank" rel="noopener">TradingView Lightweight Charts</a> (Apache-2.0, vendored locally).</p>

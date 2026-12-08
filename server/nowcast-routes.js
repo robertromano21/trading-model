@@ -38,7 +38,8 @@ export function upsertEnvValue(file, name, value) {
 }
 
 export function createNowcastRoutes({ root, dataDir, envFile = join(root, ".env.local"), python = "python", log = () => {}, env = process.env,
-  spawnImpl = spawn, fetchImpl = globalThis.fetch, now = () => Date.now(), setIntervalImpl = setInterval } = {}) {
+  spawnImpl = spawn, fetchImpl = globalThis.fetch, now = () => Date.now(), setIntervalImpl = setInterval,
+  canAutoRefresh = () => true } = {}) {
   const outDir = join(dataDir, "Research", "macro");
   const latestPath = join(outDir, "nowcast_latest.json");
   const lockPath = join(outDir, "nowcast_refresh.lock");
@@ -76,7 +77,7 @@ export function createNowcastRoutes({ root, dataDir, envFile = join(root, ".env.
 
   function startAutoRefresh() {
     if (timer || String(env.MACRO_NOWCAST_AUTO || "1") === "0") return;
-    const tick = () => { try { if (staleMs() > REFRESH_EVERY_MS && env.FRED_API_KEY?.trim()) refresh("auto"); } catch (error) { log("warn", "Nowcast auto-refresh failed", { error: error.message }); } };
+    const tick = () => { try { if (canAutoRefresh() && staleMs() > REFRESH_EVERY_MS && env.FRED_API_KEY?.trim()) refresh("auto"); } catch (error) { log("warn", "Nowcast auto-refresh failed", { error: error.message }); } };
     timer = setIntervalImpl(tick, CHECK_EVERY_MS);
     timer.unref?.();
     setTimeout(tick, 60 * 1000).unref?.();

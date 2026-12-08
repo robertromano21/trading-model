@@ -25,15 +25,15 @@ test("BTC with a same-symbol ETF gives two matches (crypto first); unique symbol
 });
 
 test("lookup and chart code make no AI/LLM or order calls", () => {
-  for (const f of ["./crypto-chart.js", "../public/nav.js"]) {
+  for (const f of ["./crypto-chart.js", "../public/nav.js", "../public/chart-picker.js"]) {
     const src = readFileSync(new URL(f, import.meta.url), "utf8");
     for (const needle of ["/api/ai/", "openai", "x.ai", "complete(", "/trader/", "preview" + "Order", "place" + "Order"]) {
       if (f.endsWith("nav.js") && needle === "/api/ai/") continue;   // nav links to the AI page, not the picker
       assert.ok(!src.includes(needle), `${f} contains ${needle}`);
     }
   }
-  const nav = readFileSync(new URL("../public/nav.js", import.meta.url), "utf8");
-  const picker = nav.slice(nav.indexOf("// Chart picker"), nav.indexOf("nav.appendChild(form)"));
+  const picker = readFileSync(new URL("../public/chart-picker.js", import.meta.url), "utf8");
+  assert.ok(picker.includes("/api/chart-references"));
   assert.ok(picker.includes("/api/symbols/lookup"));
   assert.ok(!/\/api\/ai\//.test(picker));
 });

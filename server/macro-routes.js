@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 
 const labels = {
   UNRATE: ["Unemployment rate", "unemployment", "jobless rate"], PAYEMS: ["Nonfarm payrolls", "payrolls", "non-farm payrolls"],
+  UNEMPLOY: ["Unemployment level", "unemployment", "unemployed people", "jobless level"],
   CPIAUCSL: ["Consumer Price Index", "headline CPI", "CPI", "inflation"], CPILFESL: ["Core CPI", "core inflation"],
   PCEPILFE: ["Core PCE price index", "core PCE"], GDPC1: ["Real GDP", "GDP", "gross domestic product"],
   DTWEXBGS: ["Broad U.S. dollar index", "broad dollar", "trade-weighted dollar", "dollar index", "US dollar", "U.S. dollar", "dollar", "USD"],
@@ -20,6 +21,8 @@ const labels = {
   GDP_SAAR: ["Real GDP annualized growth"], IMPORTS_SAAR: ["Real imports annualized growth"], EXPORTS_SAAR: ["Real exports annualized growth"],
   PAYROLLS: ["Change in nonfarm payrolls"], DTWEXBGS_YOY: ["Dollar growth from a year ago", "dollar year-over-year", "dollar YoY", "dollar growth"],
 };
+const units = { UNRATE: "Percent", UNEMPLOY: "Thousands of people", DCOILWTICO: "U.S. dollars per barrel",
+  DGS2: "Percent", DGS10: "Percent", T10Y2Y: "Percentage points", DFF: "Percent", DTWEXBGS: "Index", CPIAUCSL: "Index" };
 const transforms = { CPI_MOM: ["CPIAUCSL", "monthly"], CORE_CPI_MOM: ["CPILFESL", "monthly"], CORE_PCE_MOM: ["PCEPILFE", "monthly"],
   PCE_MOM: ["PCEPI", "monthly"],
   GDP_SAAR: ["GDPC1", "annualized"], IMPORTS_SAAR: ["IMPGSC1", "annualized"], EXPORTS_SAAR: ["EXPGSC1", "annualized"],
@@ -72,6 +75,17 @@ export function attachMacroRoutes(app, { dataDir, fetchImpl = globalThis.fetch, 
     catch { return []; }
   }))];
   const macroDir = join(dataDir, "Macro");
+  const macroDatabase = join(macroDir, "fred.sqlite3");
+  function storedFred(run) {
+    if (!existsSync(macroDatabase)) return null;
+    let db;
+    try {
+      db = new DatabaseSync(macroDatabase, { readOnly: true });
+      db.exec("PRAGMA busy_timeout=250");
+      return run(db);
+    } catch { return null; }
+    finally { db?.close(); }
+  }
   const releases = join(macroDir, "releases.jsonl");
   let releaseStamp = -1, releaseRows = [];
   function releaseInfo(id, source) {
@@ -144,8 +158,11 @@ export function attachMacroRoutes(app, { dataDir, fetchImpl = globalThis.fetch, 
     }
     const known = readJson(join(dataDir, "Research", "macro_calculus.json"))?.results || [];
     const titles = new Map(known.map((row) => [row.symbol, row.title]));
-    const series = [...new Set([...identifiers(), "DXY", ...Object.keys(transforms)])].map((id) =>
-      ({ id, label: labels[id]?.[0] || titles.get(id) || id, aliases: labels[id] || (titles.has(id) ? [titles.get(id)] : []) }));
+    const stored = new Map((storedFred((db) => db.prepare(`SELECT id,title,unit,frequency,popularity FROM fred_series s
+      WHERE EXISTS (SELECT 1 FROM fred_observations o WHERE o.series_id=s.id)`).all()) ?? []).map((row) => [row.id, row]));
+    const series = [...new Set([...identifiers(), ...stored.keys(), "DXY", ...Object.keys(transforms)])].map((id) =>
+      ({ id, label: labels[id]?.[0] || stored.get(id)?.title || titles.get(id) || id, aliases: labels[id] ?? [],
+        unit: stored.get(id)?.unit, frequency: stored.get(id)?.frequency, popularity: stored.get(id)?.popularity }));
     response.set("Cache-Control", "private, max-age=300").json({ symbols: symbolCache.symbols, series });
   });
   app.get("/api/macro/series/:id", async (request, response) => {
@@ -155,8 +172,12 @@ export function attachMacroRoutes(app, { dataDir, fetchImpl = globalThis.fetch, 
       const bars = readCsv(join(dataDir, "Macro", "dxy_proxy.csv")) || [];
       return bars.length ? response.json({ id, label: labels.DXY[0], source: "Local DXY-style proxy", bars }) : response.status(404).json({ error: "Dollar proxy history is unavailable." });
     }
-    if (!/^[A-Z][A-Z0-9]{1,28}$/.test(source) || !identifiers().includes(source)) return response.status(404).json({ error: "Economic series history is unavailable." });
-    const observations = new Map();
+    if (!/^[A-Z0-9][A-Z0-9_]{1,63}$/.test(source)) return response.status(404).json({ error: "Economic series history is unavailable." });
+    const cached = storedFred((db) => ({
+      info: db.prepare("SELECT title,unit,frequency FROM fred_series WHERE id=?").get(source),
+      rows: db.prepare("SELECT date,value FROM fred_observations WHERE series_id=? ORDER BY date").all(source),
+    }));
+    const observations = new Map(cached?.rows.map(({ date, value }) => [date, value]));
     for (const folder of fredDirs.slice().reverse()) {
       const file = join(folder, `${source}.csv`);
       if (!existsSync(file)) continue;
@@ -166,6 +187,7 @@ export function attachMacroRoutes(app, { dataDir, fetchImpl = globalThis.fetch, 
         if (/^\d{4}-\d\d-\d\d$/.test(time) && raw?.trim() && Number.isFinite(value)) observations.set(time, value);
       }
     }
+    if (!observations.size) return response.status(404).json({ error: "Economic series history is unavailable." });
     if (request.query?.latest === "1" && !source.endsWith("_LONG")) {
       for (const [time, value] of await refreshFred(source)) observations.set(time, value);
     }
@@ -185,8 +207,9 @@ export function attachMacroRoutes(app, { dataDir, fetchImpl = globalThis.fetch, 
       const next = operation === "difference" ? value - prior : ((value / prior) ** (operation === "annualized" ? 4 : 1) - 1) * 100;
       return Number.isFinite(next) ? [{ time, value: next }] : [];
     });
-    const title = labels[id]?.[0] || readJson(join(dataDir, "Research", "macro_calculus.json"))?.results?.find((row) => row.symbol === id)?.title || id;
-    response.json({ id, label: title, source: `FRED · ${source}`, bars, ...releaseInfo(id, source) });
+    const title = labels[id]?.[0] || cached?.info?.title || readJson(join(dataDir, "Research", "macro_calculus.json"))?.results?.find((row) => row.symbol === id)?.title || id;
+    const unit = operation === "difference" ? "Thousands of jobs" : operation ? "Percent" : units[source] ?? cached?.info?.unit;
+    response.json({ id, label: title, source: `FRED · ${source}`, unit, frequency: cached?.info?.frequency, bars, ...releaseInfo(id, source) });
   });
   const snapshotPaths = [
     join(dataDir, "Macro", "snapshot.json"),

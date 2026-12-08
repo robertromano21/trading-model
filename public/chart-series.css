@@ -1,0 +1,28 @@
+.chart-settings { background: #121a21; border: 1px solid #30414e; border-radius: 8px; padding: 12px; margin-block: 10px; color: #dce6ec; }
+.chart-settings[hidden], .chart-settings [hidden], .chart-comparison-legend[hidden] { display: none; }
+.chart-settings summary { cursor: pointer; }
+.chart-settings h2 { margin: 10px 0; color: #dce6ec; font-size: 1rem; }
+.chart-settings fieldset { min-width: 0; margin: 0; border: 1px solid #30414e; border-radius: 5px; }
+.chart-settings legend { padding-inline: 4px; color: #a6bdcc; font-size: .85rem; }
+.chart-settings-top, .chart-compare-toolbar, .chart-series-header, .chart-series-options, .chart-comparison-legend {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px;
+}
+.chart-settings label { display: inline-flex; gap: 6px; align-items: center; max-width: 100%; }
+.chart-series-options label { align-items: flex-start; flex-direction: column; font-size: .82rem; color: #b8cbd7; }
+.chart-settings select, .chart-settings input:not([type=checkbox]) {
+  background: #0e171e; color: #edf5fa; border: 1px solid #3a5262; border-radius: 4px; padding: 4px; min-width: 0; max-width: 100%;
+}
+.chart-settings .chart-picker { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.chart-settings .chart-picker input { width: min(270px, 60vw); }
+.chart-settings .chart-picker-menu { left: 0; right: auto; }
+.chart-settings input[type=color] { width: 34px; min-height: 24px; padding: 2px; }
+.chart-series-row { padding: 9px; margin-top: 8px; border: 1px solid #283b49; border-radius: 5px; }
+.chart-series-header { margin-bottom: 8px; }
+.chart-series-status { margin-right: auto; font-size: .8rem; }
+.chart-comparison-note:empty { display: none; }
+.chart-comparison-legend { padding: 6px 0; font-size: .82rem; }
+.chart-comparison-legend i { display: inline-block; width: 12px; height: 3px; margin-right: 6px; vertical-align: middle; }
+.chart-date-fields, .chart-date-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.chart-date-fields[hidden] { display: none; }
+.chart-date-fields label { display: inline-flex; align-items: center; gap: 5px; }
+.chart-date-fields input, .chart-date-toolbar select { color-scheme: dark; color: #edf5fa; background: #121b23; border: 1px solid #3a5262; border-radius: 4px; padding: 4px; }

@@ -3,7 +3,7 @@
 (() => {
   if (document.querySelector(".suite-nav")) return;
   // Bump on UI changes: injected scripts/styles get ?v=<this> so browsers fetch the new copy.
-  const V = (window.__tmAssetVersion = "202612061630");
+  const V = (window.__tmAssetVersion = "202612071255");
   const references = document.createElement("script");
   references.type = "module";
   references.src = `/chart-references.js?v=${V}`;
@@ -93,94 +93,18 @@
   chip.textContent = "Schwab …";
   chip.title = "Schwab market-data token";
   nav.appendChild(chip);
-  // Chart picker (top right). Pure local lookup (/api/symbols/lookup: fixed crypto list + local price database, no AI):
-  // one match opens directly; several (e.g. BTC the coin vs BTC the ETF) show a dropdown to choose from.
   const form = document.createElement("form");
   form.className = "chart-picker";
-  form.innerHTML = '<input name="symbol" placeholder="Ticker or coin" aria-label="Open chart: ticker or coin" autocomplete="off" maxlength="24" aria-controls="chart-picker-menu" aria-expanded="false"><button type="submit">Chart</button>';
-  const pickerMenu = document.createElement("div");
-  pickerMenu.className = "chart-picker-menu";
-  pickerMenu.id = "chart-picker-menu";
-  pickerMenu.setAttribute("role", "listbox");
-  pickerMenu.hidden = true;
-  form.appendChild(pickerMenu);
-  const pickerCache = new Map();
-  const TICKER_RE = /^[A-Z][A-Z0-9.\-]{0,9}$/;
-  const stockHref = (s) => `/ticker.html?symbol=${encodeURIComponent(s)}`;
-  const closePicker = () => { pickerMenu.hidden = true; pickerMenu.replaceChildren(); form.symbol.setAttribute("aria-expanded", "false"); };
-  // Symbols not in the local data are looked up in Schwab's instrument search (read-only, cached server-side);
-  // their history is fetched only when one is picked (ticker.html?fetch=1).
-  async function pickerLookup(raw) {
-    const q = raw.trim().toUpperCase().replace(/^\$/, "");
-    if (pickerCache.has(q)) return pickerCache.get(q);
-    let matches = null;
-    try { matches = JSON.parse(sessionStorage.getItem("chartPicker2." + q) || "null"); } catch { matches = null; }
-    if (!matches) {
-      try {
-        const r = await fetch(`/api/symbols/lookup?q=${encodeURIComponent(q)}&remote=1`);
-        if (r.ok) {
-          matches = (await r.json()).matches || [];
-          try { sessionStorage.setItem("chartPicker2." + q, JSON.stringify(matches)); } catch { /* storage full */ }
-        }
-      } catch { matches = null; }
-    }
-    if (!matches) matches = TICKER_RE.test(q) ? [{ kind: "stock", symbol: q, name: "", detail: "Stock / ETF", href: stockHref(q) }] : [];
-    pickerCache.set(q, matches);
-    return matches;
-  }
-  function showPicker(matches, focus = true) {
-    pickerMenu.replaceChildren(...matches.map((m) => {
-      const b = document.createElement("button");
-      b.type = "button";
-      b.className = `chart-picker-option is-${m.kind === "crypto" ? "crypto" : m.kind === "schwab" ? "schwab" : "stock"}`;
-      b.setAttribute("role", "option");
-      const sym = document.createElement("span");
-      sym.className = "cp-symbol";
-      sym.textContent = m.symbol;
-      const name = document.createElement("span");
-      name.className = "cp-name";
-      name.textContent = m.name || (m.kind === "crypto" ? "Crypto" : "Stock / ETF");
-      const detail = document.createElement("span");
-      detail.className = "cp-detail";
-      detail.textContent = m.detail || "";
-      b.append(sym, name, detail);
-      b.addEventListener("click", () => { location.href = m.href; });
-      return b;
-    }));
-    pickerMenu.hidden = false;
-    form.symbol.setAttribute("aria-expanded", "true");
-    if (focus) pickerMenu.querySelector("button")?.focus();
-  }
-  form.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const q = form.symbol.value.trim();
-    if (!q) return;
-    const matches = await pickerLookup(q);
-    if (matches.length === 1) location.href = matches[0].href;
-    else if (matches.length > 1) showPicker(matches);
+  form.innerHTML = '<input id="nav-chart-search" placeholder="Ticker, coin, or economic data" aria-label="Find a chart" autocomplete="off" maxlength="80"><button type="submit">Chart</button>';
+  import(`/chart-picker.js?v=${V}`).then(({ mountChartSearch }) => mountChartSearch(form, {
+    onSelect: (match) => { location.href = match.href; }, allowRemote: true,
+  })).catch(() => {
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const query = form.querySelector("input").value.trim();
+      if (/^\$?[A-Z][A-Z0-9.\-]{0,9}$/i.test(query)) location.href = `/ticker.html?symbol=${encodeURIComponent(query.replace(/^\$/, ""))}`;
+    });
   });
-  let pickerTimer = null;
-  form.symbol.addEventListener("input", () => {
-    closePicker();
-    clearTimeout(pickerTimer);
-    const q = form.symbol.value.trim();
-    if (q.length < 2) return;
-    pickerTimer = setTimeout(async () => {   // debounced as-you-type suggestions
-      const matches = await pickerLookup(q);
-      if (form.symbol.value.trim() !== q) return;
-      if (matches.length > 1 || matches.some((m) => m.kind === "schwab")) showPicker(matches, false);
-    }, 350);
-  });
-  form.addEventListener("keydown", (event) => {
-    const options = [...pickerMenu.querySelectorAll("button")];
-    if (event.key === "Escape") { closePicker(); form.symbol.focus(); return; }
-    if (pickerMenu.hidden || !options.length || !["ArrowDown", "ArrowUp"].includes(event.key)) return;
-    event.preventDefault();
-    const i = options.indexOf(document.activeElement);
-    const next = event.key === "ArrowDown" ? (i + 1) % options.length : (i <= 0 ? options.length - 1 : i - 1);
-    options[next].focus();
-  });
-  document.addEventListener("click", (event) => { if (!form.contains(event.target)) closePicker(); });
   nav.appendChild(form);
 
   const banner = document.createElement("div");
