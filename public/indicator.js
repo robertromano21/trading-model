@@ -1,4 +1,5 @@
 import { chartCsv, chartJsCsv } from "./chart-csv.js";
+import { mountBrief } from "./analyst-brief.js";
 import { mountChartSearch } from "./chart-picker.js";
 import { chartSetting, comparisonLabel, DAILY_WINDOWS, dateWindow, mountComparisons, mountDateFields, saveChartSetting,
   selectInput, seriesControls, transformSeries, UNIT_OPTIONS } from "./chart-series.js";
@@ -21,6 +22,7 @@ const lineOptions = { maintainAspectRatio: false, responsive: true, animation: f
   scales: { x: { ticks: { maxTicksLimit: 8, color: "#9fb5c5" }, grid: { color: "#26333c" } },
     y: { ticks: { color: "#9fb5c5" }, grid: { color: "#26333c" } } } };
 let chart, data, requestPending = false, timer;
+let analystMounted = false;
 const key = "macro." + id;
 const primary = chartSetting(key + ".units", { units: "level" });
 const dates = chartSetting(key + ".dates", {});
@@ -98,6 +100,12 @@ async function refresh() {
     const changed = !data || JSON.stringify(data.bars) !== JSON.stringify(next.bars) || JSON.stringify(data.officialRelease) !== JSON.stringify(release);
     data = next;
     if (changed) draw();
+    if (!analystMounted && next.bars.length) {
+      analystMounted = true;
+      const brief = $("indicator-brief");
+      brief.hidden = false;
+      mountBrief(brief.querySelector(".brief-content"), { kind: "macro", id }, next.label);
+    }
   } catch (error) {
     $("indicator-status").textContent = error.message;
     range.disabled = !chart;

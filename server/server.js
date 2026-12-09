@@ -413,7 +413,7 @@ function syncPricesOnLaunch(response) {
   // Paid plans may serve today's bars after the extended session has ended.
   if (hasApiKey && Number(marketHour.format(now)) >= 21) options.today = marketClock.format(now);
   if (job?.status === "running") {
-    if (!job.startup || job.date !== options.date || job.today !== options.today) syncAfterJob = true;
+    if (!job.startup || job.date !== options.date || job.today !== options.today || job.mode !== options.mode) syncAfterJob = true;
     response?.status(202).json({ job, queued: syncAfterJob });
     return;
   }
@@ -530,7 +530,7 @@ app.get("/api/daytrade/research", (_request, response) => sendResearchFile(
   response, "daytrade_summary.json", "No day-trading research yet. Run engine/daytrader.py research."));
 app.get("/api/paper2/drift", (_request, response) => sendResearchFile(
   response, "drift_status.json", "No drift report yet. It is written after the daily paper run."));
-attachMacroRoutes(app, { dataDir });
+const macroRoutes = attachMacroRoutes(app, { dataDir });
 attachBlackSwanRoutes(app, { dataDir });
 const marketNews = mountMarketNews(app, { root, dataDir, python,
   log: (level, message, metadata) => serverLog.log(level, message, metadata) });
@@ -793,7 +793,12 @@ const fredCatalog = createFredCatalogRefresh({ root, dataDir, python, forecastRu
 nowcast.mount(app);
 // Massive API key status/save/test (Data keys card). Saved to .env.local; never sent back to the browser.
 createMassiveKeyRoutes({ root, envFile: localEnv, log: (level, message, meta) => serverLog.log(level, message, { source: "keys", ...meta }),
-  onChange: () => { hasApiKey = Boolean(process.env.MASSIVE_API_KEY?.trim()); } }).mount(app);
+  onChange: () => {
+    hasApiKey = Boolean(process.env.MASSIVE_API_KEY?.trim());
+    if (!hasApiKey) return;
+    if (job?.status === "running") syncAfterJob = true;
+    else syncPricesOnLaunch();
+  } }).mount(app);
 // Options chains / payoff analytics and the options PAPER book (market data + local files only). See server/options.js.
 createOptions({ root, dataDir, python, log: (level, message, meta) => serverLog.log(level, message, { source: "options", ...meta }) }).mount(app);
 // Autonomous PAPER trading (never real orders): scheduled swing + day-trader runs and the decision chat log.
@@ -995,7 +1000,8 @@ app.post("/api/browser-logs", (request, response) => {
 });
 
 // AI analyst (server/ai): Q&A, command prompt, red/green flags and the paper-trader advisory file. Advisory only.
-const aiKit = mountAi(app, { root, dataDir, python, paperModels, log: (level, message, meta) => serverLog.log(level, message, meta) });
+const aiKit = mountAi(app, { root, dataDir, python, paperModels, macroSeries: macroRoutes.series,
+  log: (level, message, meta) => serverLog.log(level, message, meta) });
 const frozenPaperRunners = new Map();
 const frozenPaperRuntimes = resolve(process.env.TRADING_FROZEN_RUNTIME_FILE || join(root, ".runtime", "generated-paper-runtimes.json"));
 if (existsSync(frozenPaperRuntimes)) {
@@ -1162,6 +1168,17 @@ installDashboardLifecycle(app, {
 app.use("/api", (_request, response) => response.status(404).json({ error: "Unknown API endpoint." }));
 app.get("/assets/chart.umd.js", (_request, response) => {
   response.sendFile(join(root, "server", "node_modules", "chart.js", "dist", "chart.umd.js"));
+});
+app.get(["/", "/index.html", "/ticker.html", "/indicator.html", "/paper2.html", "/paper-model.html",
+  "/paper-wizard.html", "/macro.html", "/ops.html", "/ai.html"], (request, response, next) => {
+  response.vary("Sec-Fetch-Dest").vary("Sec-Fetch-Site");
+  if (request.get("Sec-Fetch-Dest") === "iframe" && request.get("Sec-Fetch-Site") === "same-origin") {
+    const policy = response.get("Content-Security-Policy");
+    response.set("Content-Security-Policy", policy.replace("frame-ancestors 'none'", "frame-ancestors 'self'"));
+    next();
+  } else if (request.query.audio === "continuous") {
+    response.sendFile(join(publicDir, "voice", "music-session.html"));
+  } else next();
 });
 app.use(express.static(publicDir, { dotfiles: "deny" }));
 app.use((error, _request, response, _next) => {

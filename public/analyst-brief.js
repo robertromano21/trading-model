@@ -13,7 +13,8 @@ export function echoedBriefRequest(entry) {
 }
 
 export function briefKey(target) {
-  return target.kind === "ticker" ? `ticker-${target.symbol}` : `model-${target.family}-${target.id}`;
+  if (target.kind === "macro") return "macro-" + target.id;
+  return target.kind === "ticker" ? `${target.asset === "crypto" ? "crypto" : "ticker"}-${target.symbol}` : `model-${target.family}-${target.id}`;
 }
 
 export async function fetchBrief(target, question, history) {
@@ -43,7 +44,7 @@ export function mountBrief(root, target, title) {
   root.replaceChildren(message, details, retry);
   const selection = { target, title, key: briefKey(target) };
   async function run() {
-    message.textContent = target.kind === "ticker" ? `Reviewing ${title}…` : "Reviewing the strategy and its recorded results…";
+    message.textContent = target.kind === "model" ? "Reviewing the strategy and its recorded results…" : `Reviewing ${title}…`;
     details.textContent = "";
     retry.hidden = true;
     toDock("openBrief", selection);
@@ -58,7 +59,9 @@ export function mountBrief(root, target, title) {
       const { reply } = result;
       message.textContent = reply.answer || "The analyst returned no text.";
       const marketDate = reply.dataAsOf?.[0]?.lastBar;
-      details.textContent = [reply.source === "FALLBACK" ? "Local data summary" : reply.model, marketDate && `Price data through ${marketDate}`]
+      const observation = reply.dataAsOf?.[0]?.observation;
+      details.textContent = [reply.source === "FALLBACK" ? "Local data summary" : reply.model, marketDate && `Price data through ${marketDate}`,
+        observation && `Latest observation ${observation}`]
         .filter(Boolean).join(" · ");
       retry.hidden = reply.source !== "FALLBACK";
       toDock("recordBrief", { ...result, ...selection });

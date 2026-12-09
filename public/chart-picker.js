@@ -33,15 +33,18 @@ export function findCharts(query, { symbols = [], series = [], coins = [] } = {}
   return matches.sort((a, b) => b.rank - a.rank || a.symbol.localeCompare(b.symbol)).slice(0, 10);
 }
 
-let catalog;
-async function json(url) {
-  const response = await fetch(url);
+let catalog, catalogExpires = 0;
+async function json(url, options) {
+  const response = await fetch(url, options);
   if (!response.ok) throw new Error("Chart lookup is unavailable.");
   return response.json();
 }
 function loadCatalog() {
-  catalog ??= Promise.all([json("/api/chart-references"), json("/api/crypto/universe").catch(() => ({ coins: [] }))])
-    .then(([refs, crypto]) => ({ ...refs, ...crypto })).catch((error) => { catalog = null; throw error; });
+  if (!catalog || Date.now() > catalogExpires) {
+    catalogExpires = Date.now() + 60_000;
+    catalog = Promise.all([json("/api/chart-references", { cache: "no-cache" }), json("/api/crypto/universe").catch(() => ({ coins: [] }))])
+      .then(([refs, crypto]) => ({ ...refs, ...crypto })).catch((error) => { catalog = null; throw error; });
+  }
   return catalog;
 }
 

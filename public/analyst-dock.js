@@ -367,9 +367,12 @@ import { briefAnswer, echoedBriefRequest } from "./analyst-brief.js";
       unlockBtn = q(".tmc-unlock"), tab = q(".tmc-tab"), logBtn = q(".tmc-logbtn");
     const panel = q(".tmc-logwrap"), zoomSelect = q(".tmc-zoom"), narrationSelect = q(".tmc-narration");
     const audioToggle = q(".tmc-audio-toggle"), audio = q(".tmc-audio");
+    let sharedAudio;
+    try { if (window.parent !== window) sharedAudio = window.parent.TradingMusicSession; } catch { /* separate origin */ }
     audioToggle.addEventListener("click", () => {
       audio.hidden = !audio.hidden;
       audioToggle.setAttribute("aria-expanded", String(!audio.hidden));
+      sharedAudio?.setVisible(!audio.hidden);
     });
     audio.addEventListener("keydown", (event) => {
       if (event.key !== "Escape") return;
@@ -377,7 +380,13 @@ import { briefAnswer, echoedBriefRequest } from "./analyst-brief.js";
       audioToggle.click();
       audioToggle.focus();
     });
-    void import("/voice/audio-panel.js").then(({ mountAudioPanel }) => mountAudioPanel(audio)).catch(() => {
+    if (sharedAudio) {
+      const attachAudio = () => sharedAudio.attach(audio);
+      attachAudio();
+      window.addEventListener("pageshow", attachAudio);
+      window.addEventListener("click", sharedAudio.gesture, true);
+      window.addEventListener("keydown", sharedAudio.gesture, true);
+    } else void import("/voice/audio-panel.js?v=" + (window.__tmAssetVersion || "202612071941")).then(({ mountAudioPanel }) => mountAudioPanel(audio)).catch(() => {
       audio.querySelector("[role=status]").textContent = "Audio controls could not load. Refresh to try again.";
     });
     const page = document.documentElement;

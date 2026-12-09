@@ -22,8 +22,10 @@ before any strategy can use it, so weekly H.10 dollar data and monthly M2 cannot
 import argparse
 import json
 import os
+import sqlite3
 import sys
 import time
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -36,6 +38,7 @@ from fetch_and_model import DATA_DIR, write_atomically
 
 CRYPTO_DIR = Path(os.environ.get("CRYPTO_OUT") or DATA_DIR / "Research" / "crypto")
 SPOT_DIR = CRYPTO_DIR / "spot"
+SPOT_DB = CRYPTO_DIR / "crypto.sqlite3"
 SCHWAB_DIR = CRYPTO_DIR / "schwab"
 MACRO_RAW = CRYPTO_DIR / "macro_drivers_raw.csv"
 FRED_CRYPTO = CRYPTO_DIR / "fred_coinbase_prices.csv"
@@ -162,23 +165,41 @@ def fetch_coinbase_daily(product, start, end=None, sleep=0.15):
     out = out[~out.index.duplicated(keep="last")].sort_index()
     return out[out.index < today]
 
+def save_spot_candles(symbol, frame, database=None, recent=None):
+    path = Path(database or SPOT_DB)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fields = ["open", "high", "low", "close", "volume"]
+    with closing(sqlite3.connect(path, timeout=15)) as db, db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("""CREATE TABLE IF NOT EXISTS daily_candles (
+          symbol TEXT NOT NULL,date TEXT NOT NULL,open REAL NOT NULL,high REAL NOT NULL,low REAL NOT NULL,
+          close REAL NOT NULL,volume REAL NOT NULL,PRIMARY KEY(symbol,date)) WITHOUT ROWID""")
+        if recent is not None and db.execute("SELECT 1 FROM daily_candles WHERE symbol=? LIMIT 1", (symbol,)).fetchone():
+            frame = recent
+        db.executemany("""INSERT INTO daily_candles VALUES (?,?,?,?,?,?,?)
+          ON CONFLICT(symbol,date) DO UPDATE SET open=excluded.open,high=excluded.high,low=excluded.low,
+            close=excluded.close,volume=excluded.volume
+          WHERE (open,high,low,close,volume) IS NOT (excluded.open,excluded.high,excluded.low,excluded.close,excluded.volume)""",
+            ((symbol, str(day.date()), *map(float, values)) for day, *values in frame[fields].itertuples()))
+
 
 def update_spot(full=False, coins=None):
     report = {}
     for sym in coins or ALL_COINS:
         path = SPOT_DIR / f"{sym}.csv"
-        old = None if full else read_csv(path)
-        start = "2015-01-01" if old is None or old.empty else old.index[-1] - pd.Timedelta(days=5)
         try:
+            old = None if full else read_csv(path)
+            start = "2015-01-01" if old is None or old.empty else old.index[-1] - pd.Timedelta(days=5)
             fresh = fetch_coinbase_daily(COINS[sym]["product"], start)
-        except RuntimeError as error:
+            merged = fresh if old is None else pd.concat([old, fresh])
+            merged = merged[~merged.index.duplicated(keep="last")].sort_index()
+            if len(merged):
+                _write_csv(path, merged)
+                save_spot_candles(sym, merged, recent=None if full else fresh)
+        except (RuntimeError, OSError, ValueError, sqlite3.Error) as error:
             report[sym] = {"error": str(error)}
             log(f"{sym}: {error}")
             continue
-        merged = fresh if old is None else pd.concat([old, fresh])
-        merged = merged[~merged.index.duplicated(keep="last")].sort_index()
-        if len(merged):
-            _write_csv(path, merged)
         report[sym] = {"rows": int(len(merged)), "start": str(merged.index[0].date()) if len(merged) else None,
                        "end": str(merged.index[-1].date()) if len(merged) else None}
         log(f"{sym}: {report[sym]}")
@@ -362,14 +383,19 @@ def update(full=False, schwab=True):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=["update", "status"])
+    parser.add_argument("command", choices=["update", "spot", "status"])
     parser.add_argument("--full", action="store_true")
     parser.add_argument("--no-schwab", action="store_true")
+    parser.add_argument("--coins", nargs="+", choices=ALL_COINS, help="Spot coins to import")
     args = parser.parse_args(argv)
     if args.command == "update":
         rep = update(args.full, not args.no_schwab)
         print(json.dumps({"spot": {k: v.get("end") or v.get("error") for k, v in rep["spot"].items()},
                           "seconds": rep["seconds"]}))
+    elif args.command == "spot":
+        report = update_spot(args.full, args.coins)
+        print(json.dumps({"spot": report}))
+        return int(any(not item.get("rows") for item in report.values()))
     else:
         print(json.dumps(status(), indent=2))
     return 0

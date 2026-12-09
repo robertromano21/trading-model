@@ -12,8 +12,8 @@ import { getMemory, KINDS, BUDGET_CHARS } from "./memory/memory.js";
 import { createQuantRunner } from "./quant.js";
 import { createStrategyCard, renderMaster } from "./strategyCard.js";
 import { createTools, parseToolCommand, TOOLS } from "./tools.js";
-import { startCryptoRefresher } from "./crypto.js";
-import { mountCryptoChart } from "../crypto-chart.js";
+import { spotBriefEvidence, startCryptoRefresher } from "./crypto.js";
+import { CRYPTO_UNIVERSE, mountCryptoChart } from "../crypto-chart.js";
 import { complete } from "./transport.js";
 import { createCodeInterpreter } from "./code-interpreter.js";
 import { formulaReference } from "./formula-reference.js";
@@ -212,18 +212,31 @@ export function createCommandHandler(ai, { startFlagJob } = {}) {
   };
 }
 
-export function createBriefHandler(advisor, paperModels, { now = Date.now } = {}) {
+export function createBriefHandler(advisor, paperModels, { now = Date.now, spotEvidence = () => null, macroSeries = () => null } = {}) {
   const cached = new Map();
   const invalid = (message, status = 400) => Object.assign(new Error(message), { status });
   return async function brief(body = {}) {
     const q = typeof body.question === "string" ? body.question.trim().slice(0, 2000) : "";
-    let label, target, prompt, evidence, model;
+    let label, target, prompt, evidence, model, spot, macro;
     if (body.kind === "ticker") {
       const symbol = typeof body.symbol === "string" ? body.symbol.toUpperCase().trim() : "";
       if (!/^[A-Z][A-Z0-9.-]{0,9}$/.test(symbol)) throw invalid("Choose a valid stock symbol.");
-      label = symbol;
-      target = { kind: "ticker", symbol };
-      prompt = `What is your current take on ${symbol}?`;
+      const coin = body.asset === "crypto" && CRYPTO_UNIVERSE.find((row) => row.symbol === symbol);
+      if (body.asset === "crypto" && !coin) throw invalid("Choose a supported cryptocurrency.");
+      label = coin ? coin.name + " · spot" : symbol;
+      target = coin ? { kind: "ticker", symbol, asset: "crypto" } : { kind: "ticker", symbol };
+      spot = coin ? spotEvidence(symbol) : null;
+      prompt = coin ? `What is your current take on ${coin.name} (${symbol}) spot crypto?` : `What is your current take on ${symbol}?`;
+    } else if (body.kind === "macro") {
+      const id = typeof body.id === "string" ? body.id.toUpperCase().trim() : "";
+      if (!/^[A-Z0-9][A-Z0-9_]{1,63}$/.test(id)) throw invalid("Choose a valid economic series.");
+      const source = await macroSeries(id, true);
+      if (!source?.bars?.length) throw invalid("Economic series history is unavailable.", 404);
+      const { bars, ...metadata } = source;
+      macro = { ...metadata, recent: bars.slice(-13), first: bars[0], observations: bars.length };
+      label = source.label;
+      target = { kind: "macro", id };
+      prompt = `What does the latest ${label} (${id}) data tell us?`;
     } else if (body.kind === "model") {
       const validId = ["generated", "dynamic"].includes(body.family) ? /^\d{1,6}$/ : /^\d{1,4}$/;
       if (!/^(stocks|active|crypto|intraday|options|experiments|dollar|autonomous|generated|dynamic)$/.test(body.family) || !validId.test(String(body.id))) throw invalid("Choose a valid paper model.");
@@ -238,8 +251,9 @@ export function createBriefHandler(advisor, paperModels, { now = Date.now } = {}
         side: row.action, shares: row.shares, effectivePrice: row.fill_price, reason: row.reason, phase: row.phase } : row);
       const trading = { accounting, accountingNotice, equity, cash, positions, fillCount: trades?.length, fills };
       evidence = JSON.stringify({ label, status, asOf, evidenceManifest, trading, rules, periods, metrics, benchmarks, facts, recent: recent?.slice(0, 5) }).slice(0, 14_000);
-    } else throw invalid("Choose a stock or paper model.");
-    const key = JSON.stringify([target, evidence]);
+    } else throw invalid("Choose a ticker, economic series, or paper model.");
+    const isSpot = target.asset === "crypto";
+    const key = JSON.stringify([target, evidence, spot, macro]);
     const t = now();
     const hit = cached.get(key);
     if (!q && hit && (!hit.expires || hit.expires > t)) return hit.result;
@@ -248,11 +262,15 @@ export function createBriefHandler(advisor, paperModels, { now = Date.now } = {}
     const ledgerInstruction = "Use the evidence manifest's sample phases, dates, costs, and accounting coverage when interpreting the results. Unknown metadata cannot establish that a test was independent, cost-free, or profitable. Synthetic calculations and saved formulas are hypotheses until tested on market data. Use the selected model's dated fills, marks and cash breakdown to explain equity and returns. Distinguish reconstructed paper activity, prospectively tracked paper activity, and broker executions. When available, interpret backtest pace as the historical development CAGR compounded over the observed paper sessions. An empty verified list means zero fills.";
     const instruction = q ? `Answer this follow-up directly. Use the selected subject where relevant.${model ? " " + ledgerInstruction : ""}` : model
       ? `Focus on the selected paper model. Explain how it enters, sizes, and exits based on the recorded rules. Interpret its walk-forward, holdout and forward results separately, compare available benchmarks, and explain a specific weakness or evidence gap. ${ledgerInstruction}`
-      : "Lead with your view in one sentence. Support it with the most relevant latest price, trend, risk, and company or news evidence available. Include dates where they matter, a condition that would change your view, and any missing or stale evidence. Keep it concise.";
+      : "Lead with your view in one sentence. Support it with the most relevant latest price, trend, risk, and news evidence available. Include dates where they matter, a condition that would change your view, and any missing or stale evidence. Keep it concise.";
+    const spotSubject = isSpot ? `\nThe selected asset is ${target.symbol} spot crypto. Keep evidence specific to the coin and identify the venue and price date. A similarly named equity or fund refers to a different instrument.` : "";
+    const macroSubject = macro ? `\nThe selected economic series is ${label} (${target.id}). Interpret its latest observation and trend in the published units. Explain its relevance for markets and distinguish its observation period, release date, and any recent first print.` : "";
     record.result = (async () => {
       try {
-        let reply = await advisor.ask(`${question}\n${instruction}`, target.symbol ? [target.symbol] : [], {
-          conversation: conversationContext(body.history) ?? "", useTools: Boolean(q), modelEvidence: evidence, bottomAsset: target.symbol ? "listed" : undefined, interpreterInput: q,
+        let reply = await advisor.ask(`${question}\n${instruction}${spotSubject}${macroSubject}`, target.symbol && !isSpot ? [target.symbol] : [], {
+          conversation: conversationContext(body.history) ?? "", useTools: Boolean(q), modelEvidence: evidence,
+          spotEvidence: spot, macroEvidence: macro, bottomAsset: isSpot ? "spot" : target.symbol ? "listed" : undefined,
+          interpreterInput: isSpot ? q + " (" + target.symbol + " spot crypto)" : q,
         });
         if (model && reply.source === "FALLBACK") {
           const a = model.accounting;
@@ -311,7 +329,8 @@ export function mountAi(app, options) {
       await ai.replies.respond(r, requestId, () => dispatch(String(text ?? question ?? ""), model || undefined, history));
     } catch (e) { fail(r, e); }
   });
-  const brief = createBriefHandler(advisor, options.paperModels);
+  const brief = createBriefHandler(advisor, options.paperModels,
+    { spotEvidence: (symbol) => spotBriefEvidence(options.dataDir, symbol), macroSeries: options.macroSeries });
   app.post("/api/ai/brief", async (q, r) => {
     try { await ai.replies.respond(r, q.body?.requestId, () => brief(q.body ?? {})); } catch (e) { fail(r, e); }
   });

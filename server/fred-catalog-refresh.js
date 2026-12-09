@@ -8,9 +8,11 @@ const refreshEvery = 6 * 60 * 60_000;
 export function createFredCatalogRefresh({ root, dataDir, python, forecastRunning = () => false, log = () => {},
   now = Date.now, env = process.env, spawnImpl = spawn } = {}) {
   const database = join(dataDir, "Macro", "fred.sqlite3");
-  let child = null, timer, startup, deadline, nextCheck = 0;
+  let child = null, timer, startup, deadline, nextCheck = 0, hadKey;
   function tick() {
-    if (child || now() < nextCheck || !env.FRED_API_KEY?.trim() || !existsSync(database) || forecastRunning()) return false;
+    const keyed = Boolean(env.FRED_API_KEY?.trim());
+    if (keyed !== hadKey) { hadKey = keyed; nextCheck = 0; }
+    if (child || now() < nextCheck || forecastRunning()) return false;
     const args = ["-B", "fred_catalog.py", "--scheduled"];
     const proc = spawnImpl(python, args, { cwd: join(root, "engine"), windowsHide: true,
       env: { ...env, PRICES_DATA_DIR: dataDir, PYTHONUTF8: "1", OPENBLAS_NUM_THREADS: "1", OMP_NUM_THREADS: "1" },
@@ -27,7 +29,7 @@ export function createFredCatalogRefresh({ root, dataDir, python, forecastRunnin
       clearTimeout(deadline);
       let summary;
       try { summary = JSON.parse(out.trim().split(/\r?\n/).at(-1)); } catch { /* missing summary */ }
-      const failed = Object.keys(summary?.historyErrors ?? {});
+      const failed = [...Object.keys(summary?.historyErrors ?? {}), ...Object.keys(summary?.discoveryErrors ?? {})];
       const complete = status === 0 && summary && !failed.length;
       const scheduled = Date.parse(summary?.nextRefreshAt);
       const delay = complete && Number.isFinite(scheduled) ? Math.min(refreshEvery, scheduled - now()) : checkEvery;
@@ -48,7 +50,7 @@ export function createFredCatalogRefresh({ root, dataDir, python, forecastRunnin
     running: () => child !== null,
     start() {
       if (timer) return;
-      startup = setTimeout(guardedTick, 90_000);
+      startup = setTimeout(guardedTick, existsSync(database) ? 90_000 : 5000);
       startup.unref();
       timer = setInterval(guardedTick, checkEvery);
       timer.unref();

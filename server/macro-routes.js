@@ -165,14 +165,13 @@ export function attachMacroRoutes(app, { dataDir, fetchImpl = globalThis.fetch, 
         unit: stored.get(id)?.unit, frequency: stored.get(id)?.frequency, popularity: stored.get(id)?.popularity }));
     response.set("Cache-Control", "private, max-age=300").json({ symbols: symbolCache.symbols, series });
   });
-  app.get("/api/macro/series/:id", async (request, response) => {
-    const id = request.params.id.toUpperCase();
+  async function series(id, latest = false) {
     const [source, operation] = Object.hasOwn(transforms, id) ? transforms[id] : [id];
     if (id === "DXY") {
       const bars = readCsv(join(dataDir, "Macro", "dxy_proxy.csv")) || [];
-      return bars.length ? response.json({ id, label: labels.DXY[0], source: "Local DXY-style proxy", bars }) : response.status(404).json({ error: "Dollar proxy history is unavailable." });
+      return bars.length ? { id, label: labels.DXY[0], source: "Local DXY-style proxy", unit: "Index", bars } : null;
     }
-    if (!/^[A-Z0-9][A-Z0-9_]{1,63}$/.test(source)) return response.status(404).json({ error: "Economic series history is unavailable." });
+    if (!/^[A-Z0-9][A-Z0-9_]{1,63}$/.test(source)) return null;
     const cached = storedFred((db) => ({
       info: db.prepare("SELECT title,unit,frequency FROM fred_series WHERE id=?").get(source),
       rows: db.prepare("SELECT date,value FROM fred_observations WHERE series_id=? ORDER BY date").all(source),
@@ -187,8 +186,8 @@ export function attachMacroRoutes(app, { dataDir, fetchImpl = globalThis.fetch, 
         if (/^\d{4}-\d\d-\d\d$/.test(time) && raw?.trim() && Number.isFinite(value)) observations.set(time, value);
       }
     }
-    if (!observations.size) return response.status(404).json({ error: "Economic series history is unavailable." });
-    if (request.query?.latest === "1" && !source.endsWith("_LONG")) {
+    if (!observations.size) return null;
+    if (latest && !source.endsWith("_LONG")) {
       for (const [time, value] of await refreshFred(source)) observations.set(time, value);
     }
     const rows = [...observations].sort(([a], [b]) => a.localeCompare(b)).map(([time, value]) => ({ time, value }));
@@ -209,7 +208,13 @@ export function attachMacroRoutes(app, { dataDir, fetchImpl = globalThis.fetch, 
     });
     const title = labels[id]?.[0] || cached?.info?.title || readJson(join(dataDir, "Research", "macro_calculus.json"))?.results?.find((row) => row.symbol === id)?.title || id;
     const unit = operation === "difference" ? "Thousands of jobs" : operation ? "Percent" : units[source] ?? cached?.info?.unit;
-    response.json({ id, label: title, source: `FRED · ${source}`, unit, frequency: cached?.info?.frequency, bars, ...releaseInfo(id, source) });
+    return { id, label: title, source: source.endsWith("_LONG") ? "Local chained FRED series" : `FRED · ${source}`,
+      unit, frequency: cached?.info?.frequency, bars, ...releaseInfo(id, source) };
+  }
+  app.get("/api/macro/series/:id", async (request, response) => {
+    const result = await series(request.params.id.toUpperCase(), request.query?.latest === "1");
+    if (result) return response.json(result);
+    return response.status(404).json({ error: "Economic series history is unavailable." });
   });
   const snapshotPaths = [
     join(dataDir, "Macro", "snapshot.json"),
@@ -231,4 +236,5 @@ export function attachMacroRoutes(app, { dataDir, fetchImpl = globalThis.fetch, 
     const rows = readCsv(join(dataDir, "Macro", "dxy_proxy.csv")) || [];
     response.json({ source: "DXY-style proxy (ICE weights; not ICE futures)", bars: rows, n: rows.length });
   });
+  return { series };
 }

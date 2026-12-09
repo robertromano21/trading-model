@@ -821,11 +821,9 @@ $("chart-reset").onclick = () => {
   render(true);
 };
 buildControls();
-if (!isCrypto && params.get("symbol")) {
-  const brief = $("ticker-brief");
-  brief.hidden = false;
-  mountBrief(brief.querySelector(".brief-content"), { kind: "ticker", symbol }, symbol);
-}
+const brief = $("ticker-brief");
+brief.hidden = false;
+mountBrief(brief.querySelector(".brief-content"), { kind: "ticker", symbol, ...(isCrypto && { asset: "crypto" }) }, isCrypto ? symbol + " spot" : symbol);
 void pollQuote();
 load().then(() => { scheduleBarRefresh(); maybeFetchHistory(); });
 if (isCrypto) loadCrypto();

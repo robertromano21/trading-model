@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -81,15 +81,13 @@ test("downloaded FRED series with SQLite observations are searchable and chartab
   assert.equal(response.body.label, "Example Data");
 });
 
-test("catalog refresh defers to the nowcast, retries failures, and respects the saved next refresh time", () => {
+test("a new install starts the keyless FRED catalog refresh and retries failures", () => {
   const root = mkdtempSync(join(tmpdir(), "fred-catalog-refresh-"));
-  mkdirSync(join(root, "Macro"));
-  writeFileSync(join(root, "Macro", "fred.sqlite3"), "");
   let forecast = true;
   let clock = Date.parse("2026-12-07T15:00:00Z");
   const children = [];
   const service = createFredCatalogRefresh({ root, dataDir: root, python: "python", forecastRunning: () => forecast,
-    now: () => clock, env: { FRED_API_KEY: "fixture" },
+    now: () => clock, env: {},
     spawnImpl: (_exe, args) => {
       assert.deepEqual(args, ["-B", "fred_catalog.py", "--scheduled"]);
       const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), kill() {} });

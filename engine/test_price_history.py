@@ -1,7 +1,7 @@
 import json
 import sqlite3
 from contextlib import redirect_stderr
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,12 +10,22 @@ from unittest import TestCase
 from unittest.mock import patch
 
 import history_backfill
+from fetch_and_model import check_session_date, massive_stock_session
 from price_history import coverage, day_bars, model_history, open_history, save_session, save_ticker_bars, ticker_history
 
 
 class HistoryTests(TestCase):
     stat = SimpleNamespace(st_size=100, st_mtime_ns=10)
     bar = {"ticker": "AAPL", "open": 10, "high": 12, "low": 9, "close": 11, "volume": 100}
+
+    def test_massive_overnight_open_and_next_utc_day_close_share_the_same_market_session(self):
+        stamps = [int(datetime.fromisoformat(text).timestamp() * 1000) for text in
+                  ("2026-12-07T02:00:00+00:00", "2026-12-08T01:00:00+00:00", "2027-07-13T00:00:00+00:00")]
+        self.assertEqual([massive_stock_session(stamp) for stamp in stamps],
+                         [date(2026, 12, 7), date(2026, 12, 7), date(2027, 7, 12)])
+        check_session_date([{"t": stamp} for stamp in stamps[:2]], "2026-12-07")
+        with self.assertRaises(ValueError):
+            check_session_date([{"t": stamps[1]}], "2026-12-08")
 
     def test_lookup_limits_to_50_trading_sessions_and_honors_as_of(self):
         with TemporaryDirectory() as directory:
@@ -95,6 +105,8 @@ class HistoryTests(TestCase):
                 patch.object(history_backfill, "HISTORY_JSON", Path(directory) / "raw"),
                 patch.object(history_backfill, "available_dates", return_value=[]),
                 patch.object(history_backfill, "download", return_value=raw) as download,
+                patch.object(history_backfill, "years_ago", return_value=date(2024, 12, 31)),
+                patch.object(history_backfill.time, "sleep"),
                 patch.dict("os.environ", {"MASSIVE_API_KEY": "fixture"}),
                 redirect_stderr(StringIO()),
             ):
@@ -116,6 +128,7 @@ class HistoryTests(TestCase):
             with (
                 patch.object(history_backfill, "DATABASE", database),
                 patch.object(history_backfill, "available_dates", return_value=[]),
+                patch.object(history_backfill, "years_ago", return_value=date(2025, 1, 3)),
                 patch.object(history_backfill.MassiveDownloader, "get",
                              side_effect=history_backfill.MassiveError("Unavailable", 403)) as get,
                 patch.dict("os.environ", {"MASSIVE_API_KEY": "fixture"}),
@@ -125,3 +138,13 @@ class HistoryTests(TestCase):
                                                    "mode": "massive", "startup": True})
             get.assert_called_once_with(date(2025, 1, 6))
             self.assertEqual((result["status"], result["lastSaved"], result["errors"]), ("complete", "2025-01-03", 0))
+
+    def test_empty_or_partially_populated_install_backfills_two_years_when_keyed(self):
+        end = date(2026, 12, 6)
+        first = history_backfill.startup_sessions(end, {}, [], fill_history=True)
+        saved = {first[0].isoformat(): (10, 0, 0)}
+        resumed = history_backfill.startup_sessions(end, saved, [], fill_history=True)
+        self.assertEqual(first[0], date(2026, 12, 4))
+        self.assertEqual(first[-1], date(2024, 12, 9))
+        self.assertEqual(first, resumed)
+        self.assertEqual(history_backfill.startup_sessions(end, saved, []), [first[0]])

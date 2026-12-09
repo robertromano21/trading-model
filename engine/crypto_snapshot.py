@@ -132,6 +132,8 @@ def fred_fallback(series):
 def coin_stats(sym, daily, hourly):
     s = daily.dropna()
     out = {"coin": sym, "schwab": cd.COINS[sym]["schwab"], "source": "coinbase"}
+    if len(s):
+        out["dailyThrough"] = str(s.index[-1].date())
     if hourly:
         price = hourly["price"]
         out.update({"price": _f(price, 6), "asOfUtc": hourly["asOfUtc"],
@@ -348,13 +350,17 @@ def context_text(snap, max_chars=1700):
     return text if len(text) <= max_chars else text[:max_chars - 1] + "…"
 
 
-def build(schwab=True):
+def build(schwab=True, cached_daily=False):
     started = time.time()
     try:
-        cd.update_spot(coins=SNAP_COINS)               # incremental: last few daily candles per coin
+        if not cached_daily:
+            cd.update_spot(coins=SNAP_COINS)           # incremental: last few daily candles per coin
     except Exception as error:   # noqa: BLE001
         log(f"daily update failed: {type(error).__name__}: {error}")
-    daily = cd.load_spot(cd.ALL_COINS)
+    try:
+        daily = cd.load_spot(cd.ALL_COINS)
+    except FileNotFoundError:
+        daily = pd.DataFrame(index=pd.date_range(end=pd.Timestamp.today().normalize(), periods=365, freq="D"))
     coins, sources = [], {}
     for sym in SNAP_COINS:
         hourly = None
@@ -362,12 +368,13 @@ def build(schwab=True):
             hourly = hourly_last(cd.COINS[sym]["product"])
         except Exception as error:   # noqa: BLE001
             log(f"{sym} hourly failed: {error}")
-        row = coin_stats(sym, daily[sym] if sym in daily else pd.Series(dtype=float), hourly)
-        stale = row.get("price") is None or (daily[sym].dropna().index[-1] < pd.Timestamp.today().normalize() - pd.Timedelta(days=3))
+        series = daily[sym].dropna() if sym in daily else pd.Series(dtype=float)
+        row = coin_stats(sym, series, hourly)
+        stale = row.get("price") is None or series.empty or (series.index[-1] < pd.Timestamp.today().normalize() - pd.Timedelta(days=3))
         if stale and sym in FRED_FALLBACK and hourly is None:
             s = fred_fallback(FRED_FALLBACK[sym])
             if s is not None and len(s):
-                merged = pd.concat([daily[sym].dropna(), s]).sort_index()
+                merged = pd.concat([series, s]).sort_index()
                 merged = merged[~merged.index.duplicated(keep="last")]
                 row = coin_stats(sym, merged, None)
                 row["source"] = f"FRED {FRED_FALLBACK[sym]} (fallback)"
@@ -394,6 +401,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--no-schwab", action="store_true")
     parser.add_argument("--max-age-min", type=float, default=0.0)
+    parser.add_argument("--cached-daily", action="store_true", help="Daily candles are being synchronized by the startup job.")
     args = parser.parse_args(argv)
     if args.max_age_min and SNAPSHOT.exists() and time.time() - SNAPSHOT.stat().st_mtime < args.max_age_min * 60:
         print(json.dumps({"status": "fresh"}))
@@ -402,7 +410,7 @@ def main(argv=None):
         print(json.dumps({"status": "locked"}))
         return 0
     try:
-        snap = build(not args.no_schwab)
+        snap = build(not args.no_schwab, args.cached_daily)
         print(json.dumps({"status": "ok", "asOf": snap["asOf"], "seconds": snap["seconds"]}))
     except Exception as error:   # noqa: BLE001
         log(f"failed: {type(error).__name__}: {error}")

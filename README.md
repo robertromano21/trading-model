@@ -34,8 +34,11 @@ broker order.
    - Analyst memory: `node server/ai/memory/install-model.js`.
 
 All market data, research output and paper-trading state live in the gitignored `Massive/` folder, which starts empty on
-a fresh clone. With a Massive key, each launch downloads the latest daily sessions. The 20-year Schwab daily backfill is
-optional; start it from Research & data.
+a fresh clone. The running dashboard starts Coinbase spot and core FRED imports without keys. They populate
+`Research/crypto/crypto.sqlite3` and `Macro/fred.sqlite3` in the background. A FRED key also expands the economic catalog.
+Saving a valid Massive key starts the stock import immediately and fills the rolling two-year window in
+`prices.sqlite3`, newest sessions first. Later launches reuse saved sessions and retry missing ones. The optional
+20-year Schwab daily backfill is available in Research & data.
 
 See [Collaboration guide](COLLAB.md) for the Windows share workflow and the local data layout, and [Legacy Windows projects](LEGACY.md) for the status of the C# utilities.
 The [engine map](engine/README.md) lists the supported entry points and the Python ADX package.

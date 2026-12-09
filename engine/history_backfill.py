@@ -28,12 +28,12 @@ def years_ago(day, years=3):
         raise
 
 
-def startup_sessions(end, saved, known_files, today=None):
+def startup_sessions(end, saved, known_files, today=None, *, fill_history=False):
     floor = years_ago(end + timedelta(days=1), years=2)
     known = [date.fromisoformat(day) for day, (count, *_) in saved.items() if count]
     known.extend(known_files)
     first = min((day for day in known if day <= end), default=None)
-    start = max(first or end, floor)
+    start = floor if fill_history else max(first or end, floor)
     # Include the latest trading session even when the cutoff falls on a holiday or weekend.
     calendar = exchange_calendars.get_calendar("XNYS", start=min(start, end - timedelta(days=7)), end=today or end)
     sessions = [session.date() for session in calendar.sessions]
@@ -125,7 +125,7 @@ def backfill(options):
     with open_history(DATABASE, writable=True) as history:
         saved = session_manifest(history)
         if startup:
-            dates = startup_sessions(end, saved, known_files, today)
+            dates = startup_sessions(end, saved, known_files, today, fill_history=mode == "massive")
             start = dates[-1]
         else:
             start = years_ago(end)

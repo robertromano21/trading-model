@@ -37,6 +37,7 @@ def connect(path):
           series_id TEXT NOT NULL, date TEXT NOT NULL, value REAL NOT NULL,
           PRIMARY KEY(series_id, date)
         ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS fred_catalog_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     """)
     return db
 
@@ -111,8 +112,15 @@ def discover(db, limit, topics=TOPICS):
     return len(candidates), errors
 
 
-def refresh(db, limit=None, start=None, max_age_hours=6):
+def register_core(db):
+    with db:
+        db.executemany("INSERT OR IGNORE INTO fred_series(id,title,frequency,topic) VALUES (?,?,?,?)",
+                       ((key, title, frequency, topic) for key, (frequency, _, title, topic) in fred.SERIES.items()))
+
+
+def refresh(db, limit=None, start=None, max_age_hours=6, macro=None):
     clock = datetime.now(timezone.utc)
+    keyed = fred.has_key()
     cutoff = (clock - timedelta(hours=max_age_hours)).isoformat(timespec="seconds")
     candidates = db.execute("""SELECT s.id, s.checked_on, max(o.date)
         FROM fred_series s LEFT JOIN fred_observations o ON o.series_id=s.id
@@ -122,8 +130,16 @@ def refresh(db, limit=None, start=None, max_age_hours=6):
     for index, (key, checked, latest) in enumerate(candidates, 1):
         try:
             since = (date.fromisoformat(latest) - timedelta(days=400)).isoformat() if checked and latest else start
-            data = fred.fetch_api(key, start=since)
-            points = list(valid_rows((row["date"], row["value"]) for row in data))
+            if macro and key in fred.SERIES:
+                values, _ = fred.update_series(key, root=macro / "fred_long", prefer_api=keyed)
+                points = ((day.date().isoformat(), float(value)) for day, value in values.items())
+            elif keyed:
+                data = fred.fetch_api(key, start=since)
+                points = ((row["date"], row["value"]) for row in data)
+            else:
+                values = fred.fetch_graph(key, start=since)
+                points = ((day.date().isoformat(), float(value)) for day, value in values.items())
+            points = list(valid_rows(points))
             if not points:
                 errors[key] = "No observations returned"
                 continue
@@ -146,13 +162,18 @@ def main():
     args = parser.parse_args()
     if args.discover is not None and not 1 <= args.discover <= 100:
         parser.error("--discover must be between 1 and 100")
-    if (args.refresh or args.scheduled) and not fred.has_key():
-        parser.exit(1, "A FRED API key is needed to refresh the historical chart catalog.\n")
     macro = fred.FRED_LONG_DIR.parent
     with closing(connect(macro / "fred.sqlite3")) as db:
         sync_local(db, macro)
-        discovered, discovery_errors = discover(db, args.discover) if args.discover else (0, {})
-        errors = refresh(db, args.refresh, start=fred.FULL_START) if args.discover or args.refresh or args.scheduled else {}
+        if args.scheduled:
+            register_core(db)
+        saved_discovery = db.execute("SELECT value FROM fred_catalog_state WHERE key='discovered'").fetchone()
+        depth = args.discover or (30 if args.scheduled and fred.has_key() and not saved_discovery else 0)
+        discovered, discovery_errors = discover(db, depth) if depth else (0, {})
+        if depth and not discovery_errors and discovered:
+            with db:
+                db.execute("INSERT OR REPLACE INTO fred_catalog_state VALUES ('discovered','1')")
+        errors = refresh(db, args.refresh, start=fred.FULL_START, macro=macro) if depth or args.refresh or args.scheduled else {}
         count, observations = db.execute("SELECT count(DISTINCT series_id),count(*) FROM fred_observations").fetchone()
         oldest = db.execute("""SELECT min(coalesce(checked_on,'')) FROM fred_series
             WHERE id NOT IN ('DOLLAR_MAJOR_LONG','DOLLAR_BROAD_LONG')""").fetchone()[0]

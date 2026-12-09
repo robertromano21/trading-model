@@ -28,7 +28,7 @@ import time
 from datetime import date, datetime, timezone
 from urllib.parse import urlencode, urlsplit
 
-from fetch_and_model import DATABASE, MASSIVE_AGGS_URL, MassiveError, download_json, market_bars, read_results
+from fetch_and_model import DATABASE, MASSIVE_AGGS_URL, MassiveError, download_json, market_bars, massive_stock_session, read_results
 from local_env import massive_key
 from price_history import coverage, open_history
 
@@ -225,7 +225,7 @@ def repair_ticker(ticker, key, throttle):
     for record in records:
         if type(record.get("t")) is not int:
             raise ValueError(f"{ticker}: a bar is missing its timestamp.")
-        day = datetime.fromtimestamp(record["t"] / 1000, timezone.utc).date()
+        day = massive_stock_session(record["t"])
         bars[day.isoformat()] = market_bars([{**record, "T": ticker}], day)[0]
     if not bars:
         return {"ticker": ticker, "status": "empty range; left unchanged"}

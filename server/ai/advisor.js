@@ -372,7 +372,7 @@ export function createAdvisor({ dataDir, models, store, sources, prices, memory 
     });
   }
 
-  function fallbackAnswer(list, reason, question = "") {
+  function fallbackAnswer(list, reason, question = "", spot, macro) {
     const noKey = /NO_KEY|needs an .* API key/i.test(reason);
     const lines = [noKey
       ? `**An AI key is needed for a full answer** (${reason}). Here is what the local research files and data say:`
@@ -388,9 +388,21 @@ export function createAdvisor({ dataDir, models, store, sources, prices, memory 
       for (const n of (r.news?.value || []).slice(0, 5)) lines.push(`- ${n.published.slice(0, 10)} ${n.publisher}: ${n.title}`);
       if (r.gaps.length) lines.push(`- Data gaps: ${r.gaps.join("; ")}`);
     }
+    if (Number.isFinite(spot?.price)) {
+      const change = Number.isFinite(spot.chg24h) ? `, 24-hour change ${(spot.chg24h * 100).toFixed(2)}%` : "";
+      const date = spot.asOfUtc ?? spot.snapshotAsOf;
+      lines.push(`\n### ${spot.coin} spot\n- Price ${spot.price} USD (${spot.source}, ${date})${change}.`,
+        ...(spot.trend ? [`- Daily trend: ${spot.trend}.`] : []));
+    }
+    const observation = macro?.recent?.at(-1);
+    if (observation) {
+      const prior = macro.recent.at(-2);
+      lines.push(`\n### ${macro.label}\n- ${observation.time}: ${observation.value}${macro.unit ? " " + macro.unit : ""} (${macro.source}).`,
+        ...(prior ? [`- Previous observation: ${prior.value} on ${prior.time}.`] : []));
+    }
     const studies = researchFallbackText(question, { dataDir, budgetChars: 3500 });
     if (studies) lines.push("\n" + studies);
-    else if (!list.length) lines.push("\nNo matching local research summary was found. Add an AI key on the AI analyst page for a full answer, or name a ticker.");
+    else if (!list.length && !Number.isFinite(spot?.price) && !observation) lines.push("\nNo matching local research summary was found. Add an AI key on the AI analyst page for a full answer, or name a ticker.");
     return lines.join("\n");
   }
 
@@ -460,11 +472,13 @@ export function createAdvisor({ dataDir, models, store, sources, prices, memory 
     return { toolEvidence: runs.length ? toolResultsBlock(runs) : "", tools: summarizeRuns(runs) };
   }
 
-  async function ask(question, tickers, { modelId, refresh = false, useTools = true, conversation, modelEvidence, bottomAsset, interpreterInput = question } = {}) {
+  async function ask(question, tickers, { modelId, refresh = false, useTools = true, conversation, modelEvidence, spotEvidence, macroEvidence, bottomAsset, interpreterInput = question } = {}) {
     const names = (tickers || []).map((t) => String(t).toUpperCase()).filter(Boolean).slice(0, 4);
     const list = names.length ? await Promise.all(names.map((t) => research(t, { refresh }))) : [];
     let context = buildContext(list, { regime: regime(), book: list[0]?.book || paperBook(dataDir), dataDir, question });
     if (modelEvidence) context += "\n\n[SELECTED_PAPER_MODEL] Read-only research evidence.\n" + modelEvidence;
+    if (spotEvidence) context += "\n\n[SELECTED_SPOT_CRYPTO] " + JSON.stringify(spotEvidence);
+    if (macroEvidence) context += "\n\n[SELECTED_MACRO_SERIES] " + JSON.stringify(macroEvidence);
     const prior = names.length ? store.latestVerdicts(names).filter((v) => v.source === "LLM")
       .map((v) => `[PRIOR_VERDICT] ${v.ticker} ${v.createdAt}: ${v.flag}/${v.conviction}, action ${v.action}, band ${v.entryLow}-${v.entryHigh}, stop ${v.stop}. ${v.summary}`) : [];
     if (prior.length) context += "\n\n" + prior.join("\n");
@@ -477,6 +491,9 @@ export function createAdvisor({ dataDir, models, store, sources, prices, memory 
     const { runs, steps } = useTools ? await toolLoop({ sys, context, question, modelId, interpreterInput, initial }) : { runs: [], steps: [] };
     const toolSummary = summarizeRuns(runs);
     const dataAsOf = list.map((r) => ({ ticker: r.ticker, lastBar: r.features?.lastBarDate, price: r.features?.priceAsOf, news: r.news?.fetchedAt, gaps: r.gaps }));
+    if (spotEvidence) dataAsOf.push({ ticker: spotEvidence.coin, lastBar: spotEvidence.dailyThrough,
+      price: spotEvidence.asOfUtc ?? spotEvidence.snapshotAsOf });
+    if (macroEvidence) dataAsOf.push({ series: macroEvidence.id, observation: macroEvidence.recent.at(-1)?.time });
     try {
       const result = await converse(($) => {
         $.system`${sys}`;
@@ -498,7 +515,7 @@ export function createAdvisor({ dataDir, models, store, sources, prices, memory 
         const method = [r.tool, r.method === "DEFAULT" ? "" : r.method].filter(Boolean).join(" / ");
         return `- ${method}: ${r.ok ? r.summary.slice(0, 600) : "the check failed. " + r.error?.message}`;
       }).join("\n") : "";
-      return { source: "FALLBACK", model: null, tickers: names, answer: fallbackAnswer(list, `${error.code || "ERROR"}: ${error.message}`, question) + toolText,
+      return { source: "FALLBACK", model: null, tickers: names, answer: fallbackAnswer(list, `${error.code || "ERROR"}: ${error.message}`, question, spotEvidence, macroEvidence) + toolText,
         stance: "YELLOW", conviction: "LOW", keyPoints: [], levels: [], citations: [], followUps: [], error: error.message,
         tools: toolSummary, toolSteps: steps, dataAsOf };
     }

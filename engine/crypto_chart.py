@@ -43,6 +43,18 @@ def _points(times, series):
 
 
 def daily_frame(coin):
+    import sqlite3
+    from contextlib import closing
+
+    if cd.SPOT_DB.is_file():
+        try:
+            with closing(sqlite3.connect(cd.SPOT_DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+                frame = pd.read_sql_query("SELECT date,open,high,low,close,volume FROM daily_candles WHERE symbol=? ORDER BY date",
+                                          db, params=(coin,), index_col="date")
+            if not frame.empty:
+                return frame
+        except (sqlite3.Error, pd.errors.DatabaseError):
+            pass
     path = cd.SPOT_DIR / f"{coin}.csv"
     if not path.is_file():
         return pd.DataFrame()

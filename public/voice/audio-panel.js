@@ -3,6 +3,7 @@ import { composeSidSong } from "./sid-music.js";
 const WORKER = "/voice/sid-worker.js";
 const SESSION = "tm.sid.launchTrack";
 const PLAYBACK = "tm.sid.launchPlayback";
+const TRANSFER = "tm.sid.navigationTransfer";
 const PREFS = "tm.sid.music";
 const MAX_UPLOAD = 2 * 1024 * 1024;
 const MAX_IMPORTED_SECONDS = 600;
@@ -36,6 +37,27 @@ function savedPlayback(seed) {
 
 function musicPreferences() {
   try { return JSON.parse(localStorage.getItem(PREFS)) ?? {}; } catch { return {}; }
+}
+
+function transferredTrack() {
+  try {
+    const saved = sessionStorage.getItem(TRANSFER);
+    if (!saved) return null;
+    sessionStorage.removeItem(TRANSFER);
+    const state = JSON.parse(saved);
+    if (state.imported) {
+      const bytes = Uint8Array.from(atob(state.imported.encoded), (char) => char.charCodeAt(0)).buffer;
+      state.imported.bytes = () => bytes;
+    }
+    return state;
+  } catch { return null; }
+}
+
+function encodeSid(bytes) {
+  const input = new Uint8Array(bytes);
+  let binary = "";
+  for (let i = 0; i < input.length; i += 16_384) binary += String.fromCharCode(...input.subarray(i, i + 16_384));
+  return btoa(binary);
 }
 
 function sidWorker(action, options, progress = () => {}) {
@@ -74,7 +96,7 @@ function toClock(seconds) {
   return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, "0")}`;
 }
 
-export function mountAudioPanel(panel) {
+export function mountAudioPanel(panel, { persistent = false, voiceSettings = () => window.TradingAlerts } = {}) {
   panel.innerHTML = `
     <h2>Audio</h2>
     <div class="tmc-track"><strong data-title></strong><span data-track-info></span></div>
@@ -99,6 +121,7 @@ export function mountAudioPanel(panel) {
       <button type="button" data-open>Open SID…</button>
       <button type="button" data-sid>Download SID</button>
       <button type="button" data-wav>Download WAV</button>
+      <button type="button" data-continuous>${persistent ? "Turn off continuous playback" : "Keep playing across pages"}</button>
       <input data-file type="file" accept=".sid,.sidvoice" hidden>
     </div>
     <p data-audio-status role="status"></p>`;
@@ -106,13 +129,14 @@ export function mountAudioPanel(panel) {
   const play = q("play"), position = q("position"), musicChip = q("music-chip"), voiceChip = q("voice-chip"), volume = q("volume");
   const duration = q("duration"), subtune = q("subtune"), status = q("audio-status"), file = q("file");
   const prefs = musicPreferences();
+  const transfer = transferredTrack();
   musicChip.value = prefs.chip === "10582" ? "10582" : "8580";
   volume.value = Number.isFinite(prefs.volume) ? prefs.volume : 0.25;
 
   let seed;
-  try { seed = launchSeed(); } catch { seed = freshSeed(); }
-  let track = composeSidSong(seed), context, player, version = 0, opening = false, importing = false;
-  const saved = savedPlayback(seed);
+  try { seed = Number.isInteger(transfer?.seed) ? storeSeed(transfer.seed) : launchSeed(); } catch { seed = freshSeed(); }
+  let track = transfer?.imported ?? composeSidSong(seed), context, player, version = 0, opening = false, importing = false;
+  const saved = transfer ?? savedPlayback(seed);
   let offset = Number.isFinite(saved.offset) ? Math.max(0, Math.min(saved.offset, track.seconds - 0.01)) : 0;
   let wantsPlayback = saved.enabled !== false;
   const chip = () => track.voice ? voiceChip.value : musicChip.value;
@@ -180,7 +204,7 @@ export function mountAudioPanel(panel) {
     if (!event.isTrusted || (event.type === "keydown" && !["Enter", " "].includes(event.key)) ||
         event.target.closest?.("[data-play]")) return;
     clearAutoplayPrompt();
-    if (!wantsPlayback) return;
+    if (!wantsPlayback || (playing() && context?.state === "running")) return;
     if (opening && context) void context.resume().catch(reportError);
     else void startPlayback().catch(reportError);
   }
@@ -223,14 +247,13 @@ export function mountAudioPanel(panel) {
         return;
       }
       clearAutoplayPrompt();
-      const assets = window.TradingSidPlayer ? Promise.resolve() :
-        window.TradingAlerts?.loadSidPlayer?.() ?? import("./sidPlayer.js");
+      const assets = window.TradingSidPlayer ? Promise.resolve() : import("./sidPlayer.js");
       await assets;
       if (ticket !== version) return;
       const selected = settings();
       const instance = await window.TradingSidPlayer.open(selected.bytes, {
         ...selected, context, workerUrl: WORKER,
-        workletUrl: "/voice/sidPlayer.js", loop: !track.imported, time: offset,
+        workletUrl: "/voice/sidPlayer.js", loop: !track.imported, time: offset, bufferChunks: 48,
         onError(error) {
           if (ticket !== version) return;
           disposePlayer();
@@ -294,16 +317,40 @@ export function mountAudioPanel(panel) {
   musicChip.addEventListener("change", () => { saveMusicPreferences(); if (!track.voice) switchSettings(); });
   volume.addEventListener("input", () => { saveMusicPreferences(); if (player) player.volume = Number(volume.value); });
   voiceChip.addEventListener("change", () => {
-    window.TradingAlerts?.setVoiceChip?.(voiceChip.value);
+    voiceSettings()?.setVoiceChip?.(voiceChip.value);
     if (track.voice) switchSettings();
   });
-  const syncVoiceChip = () => { voiceChip.value = window.TradingAlerts?.settings().voiceChip === "8580" ? "8580" : "10582"; };
-  syncVoiceChip();
-  window.TradingAlerts?.onChange(syncVoiceChip);
+  let subscribedAlerts, unsubscribe;
+  const syncVoiceChip = () => { voiceChip.value = (voiceSettings()?.settings().voiceChip ?? transfer?.voiceChip) === "8580" ? "8580" : "10582"; };
+  function syncVoice() {
+    const current = voiceSettings();
+    if (current !== subscribedAlerts) {
+      unsubscribe?.();
+      subscribedAlerts = current;
+      unsubscribe = current?.onChange(syncVoiceChip);
+    }
+    syncVoiceChip();
+  }
+  syncVoice();
   subtune.addEventListener("change", () => { offset = 0; disposePlayer(); showTrack(); });
   duration.addEventListener("change", switchSettings);
   q("new").addEventListener("click", () => setTrack(composeSidSong(storeSeed(freshSeed()))));
   q("open").addEventListener("click", () => file.click());
+  q("continuous").addEventListener("click", () => {
+    const next = new URL(location.href);
+    if (persistent) next.searchParams.delete("audio");
+    else next.searchParams.set("audio", "continuous");
+    try {
+      const imported = track.imported ? { title: track.title, imported: true, voice: track.voice, songs: track.songs,
+        seconds: seconds(), encoded: encodeSid(track.bytes(chip())) } : undefined;
+      sessionStorage.setItem(TRANSFER, JSON.stringify({ seed: track.seed, offset: current(), enabled: wantsPlayback,
+        voiceChip: voiceChip.value, subtune: Number(subtune.value) || 1, imported }));
+      rememberPlayback();
+      location.replace(next.href);
+    } catch {
+      status.textContent = "The browser could not carry this track into the other playback mode.";
+    }
+  });
   file.addEventListener("change", async () => {
     const upload = file.files[0];
     file.value = "";
@@ -359,7 +406,19 @@ export function mountAudioPanel(panel) {
     }
     if (wantsPlayback) void startPlayback();
   });
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && wantsPlayback && context?.state === "suspended") {
+      if (player) void context.resume().catch(reportError);
+      else void startPlayback();
+    }
+  });
+  if (track.imported) {
+    subtune.replaceChildren(...Array.from({ length: track.songs || 1 }, (_, index) => new Option(String(index + 1))));
+    subtune.value = String(transfer.subtune ?? 1);
+    duration.value = Math.ceil(track.seconds);
+  }
   watchTime();
   showTrack();
   if (wantsPlayback) void startPlayback();
+  return { gesture: resumeAfterGesture, syncVoice };
 }

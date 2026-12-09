@@ -4,8 +4,9 @@
   const players=new Set(),lifecycle={opened:0,disposed:0,failed:0,retired:0};
   function processorModule(){
   class SidQueueProcessor extends AudioWorkletProcessor {
-    constructor(){
+    constructor({processorOptions}={}){
       super();this.queue=[];this.offset=0;this.fraction=0;this.paused=true;this.epoch=0;this.end=false;this.played=0;this.pending=0;this.started=false;this.rates=[{frame:0,value:1}];this.stopFrame=Infinity;
+      this.bufferChunks=Math.max(12,Math.min(96,Math.trunc(processorOptions?.bufferChunks)||12));
       this.port.onmessage=({data:d})=>{
         if(d.action==='close'){
           this.closed=true;this.started=false;this.paused=true;this.queue=[];this.pending=0;
@@ -25,7 +26,7 @@
         }
       };
     }
-    fill(){while(this.synthesis&&this.started&&!this.end&&this.pending+this.queue.length<12){this.pending++;this.synthesis.postMessage({action:'pull',epoch:this.epoch});}}
+    fill(){while(this.synthesis&&this.started&&!this.end&&this.pending+this.queue.length<this.bufferChunks){this.pending++;this.synthesis.postMessage({action:'pull',epoch:this.epoch});}}
     state(){this.port.postMessage({consumed:true,epoch:this.epoch,played:this.played,queued:this.queue.length,pending:this.pending,underruns:this.underruns||0,missing:this.missing||0});}
     receive(d){
       if(this.closed||d.epoch!==this.epoch)return;
@@ -89,17 +90,17 @@
     cancelScheduledValues(time){this.events=this.events.filter(e=>e.time<time);this.player.node.port.postMessage({action:'rate',cancel:Math.round(time*this.player.context.sampleRate)});return this;}
   }
   class Player {
-    static async open(bytes,{context,destination,source,workerUrl,workletUrl,seconds,subtune=1,loop=true,time=0,clock,model='auto',onError=()=>{}}={}){
+    static async open(bytes,{context,destination,source,workerUrl,workletUrl,seconds,subtune=1,loop=true,time=0,clock,model='auto',onError=()=>{},bufferChunks}={}){
       await install(context,workletUrl);
-      const player=new Player(context,destination||context.destination,source,onError,workerUrl);
+      const player=new Player(context,destination||context.destination,source,onError,workerUrl,bufferChunks);
       try{await player.request({action:'open',bytes,seconds,subtune,loop,time,clock,model,sampleRate:context.sampleRate});return player;}
       catch(error){player.dispose();throw error;}
     }
-    constructor(context,destination,source,onError,workerUrl){
+    constructor(context,destination,source,onError,workerUrl,bufferChunks){
       this.context=context;this.paused=true;this.disposed=false;this.duration=0;this.base=0;this.played=0;this.epoch=0;this.pending=0;this.volume=1;this.info=null;
       this.underruns=0;this.missing=0;this.lastUpdate=0;
       this.gain=context.createGain();this.gain.connect(destination);
-      this.node=new AudioWorkletNode(context,'tm-sid-queue',{numberOfInputs:0,numberOfOutputs:1,outputChannelCount:[1]});this.node.connect(this.gain);
+      this.node=new AudioWorkletNode(context,'tm-sid-queue',{numberOfInputs:0,numberOfOutputs:1,outputChannelCount:[1],processorOptions:{bufferChunks}});this.node.connect(this.gain);
       this.playbackRate=new RateParam(this);
       if(workerUrl)this.worker=new Worker(workerUrl);
       else {

@@ -4,6 +4,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 
 const massiveDir = (dataDir) => dataDir || process.env.PRICES_DATA_DIR || fileURLToPath(new URL("../../Massive", import.meta.url));
@@ -29,6 +30,24 @@ export function isCryptoQuestion(text) {
 
 const readJson = (p) => { try { return JSON.parse(readFileSync(p, "utf8")); } catch { return null; } };
 
+export function spotBriefEvidence(dataDir, symbol) {
+  const directory = massiveDir(dataDir);
+  const snapshot = readJson(join(directory, ...SNAPSHOT_REL));
+  const row = snapshot?.coins?.find((coin) => coin.coin === symbol);
+  if (Number.isFinite(row?.price)) return { ...row, snapshotAsOf: snapshot.asOf };
+  const path = join(process.env.CRYPTO_OUT || join(directory, "Research", "crypto"), "crypto.sqlite3");
+  if (!existsSync(path)) return null;
+  let db;
+  try {
+    db = new DatabaseSync(path, { readOnly: true });
+    const daily = db.prepare("SELECT date, close FROM daily_candles WHERE symbol=? ORDER BY date DESC LIMIT 30").all(symbol);
+    if (!daily.length) return null;
+    return { coin: symbol, source: "Coinbase daily closes", price: daily[0].close,
+      dailyThrough: daily[0].date, asOfUtc: daily[0].date, daily };
+  } catch { return null; }
+  finally { db?.close(); }
+}
+
 export function snapshotAgeMs(dataDir) {
   const p = join(massiveDir(dataDir), ...SNAPSHOT_REL);
   try { return Date.now() - statSync(p).mtimeMs; } catch { return Infinity; }
@@ -50,7 +69,7 @@ export function stripCoinTickers(tickers, text) {
   return (tickers || []).filter((t) => !COIN_SYMBOLS.includes(String(t).toUpperCase().replace(/^\$/, "")));
 }
 
-let running = null;
+let running = null, spotImport = null;
 /** Spawn engine/crypto_snapshot.py (detached-lite: no window, own lock; skips if fresh). Resolves when it exits. */
 export function refreshSnapshot({ root, python, maxAgeMin = 4, timeoutMs = 45_000, log = () => {} } = {}) {
   if (running) return running;
@@ -61,7 +80,7 @@ export function refreshSnapshot({ root, python, maxAgeMin = 4, timeoutMs = 45_00
     let out = "";
     let child;
     try {
-      child = spawn(exe, ["-u", script, "--max-age-min", String(maxAgeMin)], { cwd: join(root, "engine"), windowsHide: true,
+      child = spawn(exe, ["-u", script, "--max-age-min", String(maxAgeMin), ...(spotImport ? ["--cached-daily"] : [])], { cwd: join(root, "engine"), windowsHide: true,
         env: { ...process.env, PYTHONUTF8: "1" }, stdio: ["ignore", "pipe", "ignore"] });
     } catch (error) { running = null; resolve({ status: "error", error: error.message }); return; }
     const timer = setTimeout(() => { try { child.kill(); } catch { /* gone */ } }, timeoutMs);
@@ -82,12 +101,55 @@ export function refreshSnapshot({ root, python, maxAgeMin = 4, timeoutMs = 45_00
 /** Background refresher while the dashboard runs (TRADING_CRYPTO_SNAPSHOT=off disables). Returns a stop function. */
 export function startCryptoRefresher({ root, python, env = process.env, log = () => {}, everyMs = REFRESH_MS } = {}) {
   if (String(env.TRADING_CRYPTO_SNAPSHOT ?? "").toLowerCase() === "off") return () => {};
-  const tick = () => { refreshSnapshot({ root, python, maxAgeMin: Math.max(1, everyMs / 60_000 - 0.5), log }).catch(() => {}); };
+  let stopped = false, spotTimer;
+  function syncSpotHistory() {
+    if (stopped || spotImport || env.PRICES_SKIP_LAUNCH_SYNC === "1") return;
+    const script = join(root, "engine", "crypto_data.py");
+    if (!existsSync(script)) return;
+    const exe = python || (process.platform === "win32" ? join(root, ".venv", "Scripts", "python.exe") : "python3");
+    const child = spawn(exe, ["-B", script, "spot"], {
+      cwd: join(root, "engine"), windowsHide: true,
+      env: { ...env, PYTHONUTF8: "1", OPENBLAS_NUM_THREADS: "1", OMP_NUM_THREADS: "1" },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    spotImport = child;
+    let out = "", err = "";
+    const deadline = setTimeout(() => child.kill(), 10 * 60_000);
+    deadline.unref();
+    child.stdout.on("data", (chunk) => { out = (out + chunk).slice(-20_000); });
+    child.stderr.on("data", (chunk) => { err = (err + chunk).slice(-4000); });
+    function finished(code) {
+      if (spotImport !== child) return;
+      spotImport = null;
+      clearTimeout(deadline);
+      let result;
+      try { result = JSON.parse(out); } catch { /* no result */ }
+      const coins = Object.entries(result?.spot ?? {});
+      const completed = coins.filter(([, row]) => row.rows > 0);
+      const all = code === 0 && completed.length === COIN_SYMBOLS.length;
+      if (!stopped) {
+        spotTimer = setTimeout(syncSpotHistory, all ? 12 * 3600_000 : everyMs);
+        spotTimer.unref();
+      }
+      log(all ? "info" : "warn", all ? "Coinbase spot histories saved in SQLite" : "Coinbase spot import will retry",
+        { coins: completed.length, candles: completed.reduce((sum, [, row]) => sum + row.rows, 0),
+          pending: COIN_SYMBOLS.filter((symbol) => !completed.some(([coin]) => coin === symbol)), code,
+          ...(all ? {} : { errors: Object.fromEntries(coins.filter(([, row]) => row.error).map(([coin, row]) => [coin, row.error])),
+            ...(result ? {} : { error: err.trim().split(/\r?\n/).at(-1) }) }) });
+    }
+    child.once("error", (error) => finished(error.code ?? 1));
+    child.once("close", (code) => finished(code ?? 1));
+  }
+  const tick = () => {
+    refreshSnapshot({ root, python, maxAgeMin: Math.max(1, everyMs / 60_000 - 0.5), log }).catch(() => {});
+  };
+  spotTimer = setTimeout(syncSpotHistory, 5000);
+  spotTimer.unref();
   const first = setTimeout(tick, 20_000);
   first.unref?.();
   const timer = setInterval(tick, everyMs);
   timer.unref?.();
-  return () => { clearTimeout(first); clearInterval(timer); };
+  return () => { stopped = true; clearTimeout(spotTimer); clearTimeout(first); clearInterval(timer); spotImport?.kill(); };
 }
 
 /** CRYPTO_STATUS tool payload: refresh if older than 10 minutes, then summarize snapshot + paper accounts + verdict. */

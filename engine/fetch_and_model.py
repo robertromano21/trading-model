@@ -13,6 +13,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+from zoneinfo import ZoneInfo
 
 from price_history import (
     complete_market_dates, coverage, day_bars, model_history, open_history, save_session, save_ticker_bars,
@@ -29,6 +30,8 @@ HISTORY_JSON = DATA_DIR / "History" / "JSON"
 WORKBOOK = Path(os.environ.get("ADX_WORKBOOK_PATH") or PROJECT_ROOT / "ADX worksheet 2.0.xlsm")
 MASSIVE_AGGS_URL = "https://api.massive.com/v2/aggs"
 LOGGER = logging.getLogger(__name__)
+EASTERN = ZoneInfo("America/New_York")
+OVERNIGHT_START = datetime(2026, 12, 6, 21, tzinfo=EASTERN)
 
 
 class MassiveError(RuntimeError):
@@ -95,9 +98,18 @@ def download(market_date, api_key, *, include_otc=False):
     return download_json(url, api_key)
 
 
+def massive_stock_session(timestamp):
+    utc = datetime.fromtimestamp(timestamp / 1000, timezone.utc)
+    eastern = utc.astimezone(EASTERN)
+    if eastern < OVERNIGHT_START:
+        return utc.date()
+    # The provider's 23/5 stock session runs from 9 p.m. ET through 8 p.m. the following day.
+    return eastern.date() + timedelta(days=int(eastern.hour >= 21))
+
+
 def legacy_market_date(records):
     timestamp = next((record.get("t") for record in records if type(record.get("t")) is int), None)
-    return datetime.fromtimestamp(timestamp / 1000, timezone.utc).date() if timestamp is not None else None
+    return massive_stock_session(timestamp) if timestamp is not None else None
 
 
 def dated_files(directory):
@@ -153,9 +165,8 @@ def dated_source(market_date):
 
 
 def stamped_dates(records):
-    """UTC calendar dates of the bars' Massive millisecond timestamps (the "t" field)."""
-    return {datetime.fromtimestamp(record["t"] / 1000, timezone.utc).date()
-            for record in records if type(record.get("t")) is int}
+    """Trade dates of the bars' Massive millisecond timestamps (the "t" field)."""
+    return {massive_stock_session(stamp) for stamp in {row.get("t") for row in records if type(row.get("t")) is int}}
 
 
 def check_session_date(records, market_date):
@@ -482,7 +493,7 @@ def import_ticker_range(ticker, start, end, api_key):
         timestamp = record.get("t")
         if type(timestamp) is not int:
             raise ValueError("A stock price is missing its date.")
-        market_date = datetime.fromtimestamp(timestamp / 1000, timezone.utc).date()
+        market_date = massive_stock_session(timestamp)
         if market_date in daily or not first <= market_date <= last:
             raise ValueError("The ticker range contains a duplicate or out-of-range date.")
         daily[market_date] = market_bars([{**record, "T": ticker}], market_date)[0]
