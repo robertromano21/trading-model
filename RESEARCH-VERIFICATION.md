@@ -2,6 +2,8 @@
 
 ## Reproduce the verification
 
+For the cross-market catalog, stored condition journals, session and options coverage, and paper-policy decisions, see [Dynamic paper trading and condition evidence](CROSS-MARKET-PAPER.md).
+
 ```powershell
 .\test-baseline.ps1
 ```

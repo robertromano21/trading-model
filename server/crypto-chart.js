@@ -252,5 +252,14 @@ export function mountCryptoChart(app, { root, dataDir, python, log = () => {}, f
       response.status(502).json({ error: error.message });
     }
   });
-  return { stocks, lookup: (q) => lookupSymbols(q, stocks), marketQuote };
+  async function marketBook(coin) {
+    const response = await fetchImpl(`https://api.exchange.coinbase.com/products/${encodeURIComponent(coin)}-USD/book?level=1`,
+      { signal: AbortSignal.timeout(4000), headers: { Accept: "application/json", "User-Agent": "Trading-Model" } });
+    if (!response.ok) throw new Error(`Coinbase book HTTP ${response.status}`);
+    const book = await response.json();
+    if (book.auction_mode) return null;
+    return { bid: Number(book.bids?.[0]?.[0]), bidSize: Number(book.bids?.[0]?.[1]), ask: Number(book.asks?.[0]?.[0]),
+      askSize: Number(book.asks?.[0]?.[1]), tradeTime: Date.parse(book.time), source: "Coinbase L1" };
+  }
+  return { stocks, lookup: (q) => lookupSymbols(q, stocks), marketQuote, marketBook };
 }

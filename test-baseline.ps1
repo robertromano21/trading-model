@@ -56,6 +56,15 @@ $result = [ordered]@{
     suites = [ordered]@{}
 }
 $result.suites.server = Invoke-BaselineSuite "server" $server "node" (@("--test", "--test-concurrency=4", "--test-timeout=120000", "--test-reporter=tap") + $tests)
-$result.suites.engine = Invoke-BaselineSuite "engine" (Join-Path $root "engine") $Python @("-W", "ignore::DeprecationWarning", "-m", "unittest", "discover", "-p", "test_*.py")
+$priorData = $env:PRICES_DATA_DIR
+$engineFixtures = Join-Path $output ("engine-fixtures-" + [Guid]::NewGuid().ToString("N"))
+$result.engineFixtureDirectory = (New-Item -ItemType Directory -Path $engineFixtures).FullName
+try {
+    # Some paper-trader tests refresh the default analyst scorecard as part of a paper day.
+    $env:PRICES_DATA_DIR = $engineFixtures
+    $result.suites.engine = Invoke-BaselineSuite "engine" (Join-Path $root "engine") $Python @("-W", "ignore::DeprecationWarning", "-m", "unittest", "discover", "-p", "test_*.py")
+} finally {
+    $env:PRICES_DATA_DIR = $priorData
+}
 $result | ConvertTo-Json -Depth 8 | Set-Content -Encoding UTF8 (Join-Path $output "baseline.json")
 if ($result.suites.server.exitCode -ne 0 -or $result.suites.engine.exitCode -ne 0) { exit 1 }

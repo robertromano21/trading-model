@@ -82,4 +82,5 @@ trial_registry.jsonl
 
 # MSI shared host state (OneDrive only)
 /.msi-host/
+/public/research-rankings/
 /.trading-model-host

@@ -205,7 +205,7 @@ export function createWorkbench({ root, dataDir, envFile = join(root, ".env.loca
       change: q.netChange ?? (last != null && prev ? last - prev : null),
       changePct: q.netPercentChange ?? (last != null && prev ? (last / prev - 1) * 100 : null),
       quoteTime: q.quoteTime ?? null, tradeTime: q.tradeTime ?? null, bidTime: q.bidTime ?? null, askTime: q.askTime ?? null,
-      delayed: raw.realtime === false, description: ref.description ?? null,
+      delayed: raw.realtime === false, realtime: raw.realtime ?? null, assetType: raw.assetMainType ?? null, description: ref.description ?? null,
       week52High: q["52WeekHigh"] ?? null, week52Low: q["52WeekLow"] ?? null };
   }
 

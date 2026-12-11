@@ -169,14 +169,24 @@ export async function advanceGeneratedPaper({ write, quant, end, now, signal, da
     if (db.prepare("SELECT count(*) AS n FROM generated_accounts WHERE deadline>?").get(clock).n >= maxActive ||
         db.prepare("SELECT 1 FROM trials WHERE status='running' AND deadline>? LIMIT 1").get(clock)) return null;
     const due = `SELECT * FROM generated_accounts WHERE ${dueAccounts} AND (deadline IS NULL OR deadline<=?)`;
-    const pending = lastEntryReplay ? " AND trial NOT IN (SELECT trial FROM generated_entry_replays WHERE state='pending')" : "";
+    const pending = lastEntryReplay ? ` AND NOT EXISTS (SELECT 1 FROM generated_entry_replays e
+      WHERE e.trial=generated_accounts.trial AND e.state='pending')` : "";
     const existing = db.prepare(`${due}${pending} AND as_of IS NOT NULL ORDER BY next_session, trial LIMIT 1`).get(end, clock, clock);
-    const markedEntry = establishedOnly ? " AND a.as_of IS NOT NULL AND a.next_session<=?" : "";
-    const entry = !existing && lastEntryReplay && db.prepare(`SELECT a.*, c.start AS search_start, c.warmup AS search_warmup
-      FROM generated_entry_replays e CROSS JOIN generated_accounts a ON e.trial=a.trial JOIN campaign c ON c.id=1
-      WHERE e.state='pending' AND a.state!='paused' AND a.retry_at<=? AND (a.as_of IS NULL OR a.as_of<=?)
-        AND (a.deadline IS NULL OR a.deadline<=?)${markedEntry}
-      ORDER BY e.priority DESC, e.trial LIMIT 1`).get(clock, end, clock, ...(establishedOnly ? [end] : []));
+    let entry;
+    if (!existing && lastEntryReplay) {
+      // A catch-up batch only needs marked accounts. Search their smaller due index first.
+      const from = establishedOnly
+        ? "generated_accounts a INDEXED BY generated_marked_due CROSS JOIN generated_entry_replays e ON e.trial=a.trial"
+        : "generated_entry_replays e CROSS JOIN generated_accounts a ON a.trial=e.trial";
+      const marked = establishedOnly ? "a.as_of IS NOT NULL AND a.next_session<=? AND a.as_of<=?"
+        : "(a.as_of IS NULL OR a.as_of<=?)";
+      const candidate = db.prepare(`SELECT a.trial FROM ${from}
+        WHERE e.state='pending' AND a.state!='paused' AND a.retry_at<=?
+          AND (a.deadline IS NULL OR a.deadline<=?) AND ${marked}
+        ORDER BY e.priority DESC, e.trial LIMIT 1`).get(clock, clock, ...(establishedOnly ? [end, end] : [end]));
+      if (candidate) entry = db.prepare(`SELECT a.*, c.start AS search_start, c.warmup AS search_warmup
+        FROM campaign c JOIN generated_accounts a ON a.trial=? WHERE c.id=1`).get(candidate.trial);
+    }
     const row = existing ?? (entry || null) ?? (establishedOnly ? null :
       db.prepare(`${due}${pending} AND as_of IS NULL AND funding_date<inception
         ORDER BY backtest_cagr DESC, next_session, trial LIMIT 1`).get(end, clock, clock) ??

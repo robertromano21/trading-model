@@ -19,7 +19,11 @@ export function queueEntryReplays(db, trial) {
   const insert = `INSERT OR IGNORE INTO generated_entry_replays(trial,priority)
     SELECT trial,COALESCE(backtest_cagr,-1) FROM generated_accounts`;
   if (trial != null) db.prepare(insert + " WHERE trial=?").run(trial);
-  else db.exec(insert);
+  else db.exec(`INSERT OR IGNORE INTO generated_entry_replays(trial,priority)
+    SELECT a.trial, COALESCE(a.backtest_cagr,-1)
+    FROM generated_accounts ids INDEXED BY generated_holdings
+    CROSS JOIN generated_accounts a ON a.trial=ids.trial
+    WHERE NOT EXISTS (SELECT 1 FROM generated_entry_replays e WHERE e.trial=ids.trial)`);
 }
 
 export function lastOpeningFill(fills) {

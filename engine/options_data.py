@@ -21,6 +21,7 @@ import math
 import sqlite3
 import sys
 from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from fetch_and_model import DATA_DIR
 from options_pricing import (ModeledIV, OptionSpreadModel, base_vol_forecast, bsm_greeks, occ_symbol, year_fraction)
@@ -42,6 +43,10 @@ CREATE INDEX IF NOT EXISTS chain_quotes_day ON chain_quotes (underlying, session
 CREATE TABLE IF NOT EXISTS chain_snapshots (
   snapshot_at TEXT NOT NULL, underlying TEXT NOT NULL, contracts INTEGER, underlying_price REAL, status TEXT,
   PRIMARY KEY (snapshot_at, underlying));
+CREATE TABLE IF NOT EXISTS chain_execution_evidence (
+  snapshot_at TEXT NOT NULL, symbol TEXT NOT NULL, quote_ms INTEGER, bid_size REAL, ask_size REAL,
+  delayed INTEGER, multiplier REAL, nonstandard INTEGER, exercise TEXT, settlement TEXT,
+  PRIMARY KEY (snapshot_at, symbol)) WITHOUT ROWID;
 """
 
 
@@ -92,7 +97,8 @@ def normalize_chain(raw):
                         "iv": iv / 100.0 if iv is not None else None,
                         "delta": _f(c.get("delta")), "gamma": _f(c.get("gamma")), "theta": _f(c.get("theta")),
                         "vega": _f(c.get("vega")), "rho": _f(c.get("rho")), "inTheMoney": c.get("inTheMoney"),
-                        "nonStandard": c.get("nonStandard"), "multiplier": _f(c.get("multiplier")) or 100.0,
+                        "nonStandard": c.get("nonStandard"), "multiplier": _f(c.get("multiplier")),
+                        "quoteMs": _f(c.get("quoteTimeInLong")), "bidSize": _f(c.get("bidSize")), "askSize": _f(c.get("askSize")),
                         "exerciseType": c.get("exerciseType"), "settlementType": c.get("settlementType"),
                     })
     rows.sort(key=lambda r: (r["expiration"], r["strike"] or 0, r["kind"]))
@@ -103,14 +109,20 @@ def normalize_chain(raw):
 
 
 def store_snapshot(con, chain, snapshot_at=None):
-    stamp = snapshot_at or datetime.now().isoformat(timespec="seconds")
-    day = stamp[:10]
+    eastern = ZoneInfo("America/New_York")
+    stamp = snapshot_at or datetime.now(eastern).isoformat(timespec="microseconds")
+    captured = datetime.fromisoformat(stamp)
+    day = (captured.astimezone(eastern) if captured.tzinfo else captured).date().isoformat()
     rows = [(stamp, day, chain["underlying"], r["symbol"], r["kind"], r["expiration"], r["dte"], r["strike"], r["bid"],
              r["ask"], r["last"], r["mark"], r["volume"], r["openInterest"], r["iv"], r["delta"], r["gamma"], r["theta"],
              r["vega"], r["rho"], chain["underlyingPrice"], chain.get("source", "schwab"))
             for r in chain["contracts"] if r.get("symbol")]
     with con:
         con.executemany(f"INSERT OR REPLACE INTO chain_quotes VALUES ({','.join('?' * 22)})", rows)
+        con.executemany("INSERT OR REPLACE INTO chain_execution_evidence VALUES (?,?,?,?,?,?,?,?,?,?)", (
+            (stamp, r["symbol"], r.get("quoteMs"), r.get("bidSize"), r.get("askSize"), chain.get("isDelayed"),
+             r.get("multiplier"), r.get("nonStandard"), r.get("exerciseType"), r.get("settlementType"))
+            for r in chain["contracts"] if r.get("symbol")))
         con.execute("INSERT OR REPLACE INTO chain_snapshots VALUES (?, ?, ?, ?, ?)",
                     (stamp, chain["underlying"], len(rows), chain["underlyingPrice"], chain.get("status")))
     return len(rows)
@@ -127,6 +139,13 @@ def stored_chain(con, underlying, session_date=None):
             "last", "mark", "volume", "openInterest", "iv", "delta", "gamma", "theta", "vega", "rho", "underlyingPrice", "source"]
     data = [dict(zip(cols, r)) for r in con.execute("SELECT * FROM chain_quotes WHERE snapshot_at=? AND underlying=?",
                                                      (row[0], underlying.upper()))]
+    if con.execute("SELECT 1 FROM sqlite_master WHERE name='chain_execution_evidence'").fetchone():
+        fields = ("quoteMs","bidSize","askSize","isDelayed","multiplier","nonStandard","exerciseType","settlementType")
+        evidence = {r[0]: dict(zip(fields,r[1:])) for r in con.execute(
+            "SELECT symbol,quote_ms,bid_size,ask_size,delayed,multiplier,nonstandard,exercise,settlement "
+            "FROM chain_execution_evidence WHERE snapshot_at=?", (row[0],))}
+        for contract in data:
+            contract.update(evidence.get(contract["symbol"], {}))
     spot = data[0]["underlyingPrice"] if data else None
     return {"underlying": underlying.upper(), "underlyingPrice": spot, "snapshotAt": row[0], "source": "snapshot",
             "pricing": "quoted", "contracts": data, "expirations": sorted({d["expiration"] for d in data})}

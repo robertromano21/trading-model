@@ -45,7 +45,8 @@
     <section id="model-leaderboard" class="model-box">
       <h2>Strategy leaderboard</h2>
       <div class="model-toolbar">
-        <label>Find a strategy <input id="model-search" type="search" placeholder="Name or account number"></label>
+        <label>Show <select id="model-source"><option value="all">All strategies</option><option value="research">Cross-market backtests</option><option value="paper">Paper accounts</option></select></label>
+        <label>Find a strategy <input id="model-search" type="search" placeholder="Name, ticker or strategy ID"></label>
         <label><input id="model-archive" type="checkbox"> Show archived strategies</label>
         <a href="/paper-wizard.html">Open Strategy lab</a>
         <label><input id="model-dynamic" type="checkbox"> Dynamic day traders</label>
@@ -62,7 +63,7 @@
         <label><input type="checkbox" value="options"> Options</label>
         <label><input type="checkbox" value="other"> Other securities</label>
         <label><input type="checkbox" value="cash"> Cash only</label>
-        <span class="muted">Select an exact mix. Clear all to show every strategy.</span>
+        <span class="muted">Filters paper accounts by their exact holdings. Clear all to include research backtests.</span>
       </fieldset>
       <div class="model-toolbar" aria-label="Generated strategy search">
         <button type="button" id="generated-toggle" title="Existing paper accounts keep running while the search is paused" disabled>Pause search</button>

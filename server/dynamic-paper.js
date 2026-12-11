@@ -1,12 +1,16 @@
 import { existsSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { deflateRawSync, inflateRawSync } from "node:zlib";
+import { actionableSignals, paperEngineVersion } from "./dynamic-paper-policy.js";
+import { completedLearning, learnMarket, learningSchema, learningScore } from "./dynamic-paper-learning.js";
+import { forecastHorizons,horizonSchema,matureHorizons,readMarkerBenchmark } from "./dynamic-paper-horizons.js";
 import { createCryptoHandoff } from "./crypto-rotation.js";
-import { easternDay, equityWindow, executionCost, sessionDate, signalMethods } from "./dynamic-paper-market.js";
+import { easternDay, equityWindow, executionCost, marketCadence, sessionDate, signalMethods } from "./dynamic-paper-market.js";
 
 const capital = 10_000;
 const minute = 60_000;
-const cadence = 30_000;
+const cadence = marketCadence;
 const rules = [
   "Ranks triggered trend, breakout, pullback and acceleration signals by estimated next-session return after estimated round-trip costs.",
   "Uses completed daily data for the historical estimate and fresh execution quotes for live decisions. Current positive-CAGR published positions provide a modest confirmation.",
@@ -29,6 +33,9 @@ CREATE TABLE IF NOT EXISTS fills(id INTEGER PRIMARY KEY, account INTEGER NOT NUL
   execution_cost REAL NOT NULL, reason TEXT NOT NULL, method TEXT, estimated_edge REAL, samples INTEGER, source_model TEXT);
 CREATE INDEX IF NOT EXISTS dynamic_fills ON fills(account,id);
 CREATE TABLE IF NOT EXISTS snapshots(session TEXT NOT NULL, bucket INTEGER NOT NULL, PRIMARY KEY(session,bucket));
+CREATE TABLE IF NOT EXISTS market_evidence(bucket INTEGER PRIMARY KEY, at INTEGER NOT NULL, payload BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS extended_orders(account INTEGER PRIMARY KEY, intents TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS paper_order_terms(fill_id INTEGER PRIMARY KEY, order_type TEXT NOT NULL, limit_price REAL, placed INTEGER, quote_at INTEGER);
 `;
 
 function configuration(id) {
@@ -56,7 +63,7 @@ function modeledPrice(q, buy) {
 function prepareCandidates(candidates, config) {
   const best = new Map();
   for (const c of candidates) {
-    if (c.edge < config.minEdge) continue;
+    if (c.action === "sell" || c.edge < config.minEdge) continue;
     const priority = c.edge * (1 + (c.method === config.preference ? .12 : 0) + (c.n === config.n ? .08 : 0)
       + Math.min(.1, Math.log1p(c.support) * .015));
     if (priority > (best.get(c.ticker)?.priority ?? 0)) best.set(c.ticker, { ...c, priority });
@@ -64,9 +71,13 @@ function prepareCandidates(candidates, config) {
   return best;
 }
 
-function updateAccount(account, mark, snapshot, day, equity, allowEntries, insertFill) {
-  const config = JSON.parse(account.config), held = JSON.parse(account.positions);
+function updateAccount(account, config, mark, snapshot, day, equity, allowEntries, insertFill, previousOrders) {
+  const held = JSON.parse(account.positions);
   const best = prepareCandidates(snapshot.candidates, config);
+  const reductions = new Map();
+  for (const c of snapshot.candidates) {
+    if (c.action==="sell" && c.edge>=config.minEdge && c.edge>(reductions.get(c.ticker)?.edge ?? 0)) reductions.set(c.ticker,c);
+  }
   let { cash } = account;
   let fills = mark?.fill_count ?? 0;
   const base = mark?.base ?? account.equity;
@@ -76,11 +87,35 @@ function updateAccount(account, mark, snapshot, day, equity, allowEntries, inser
   const tradeable = (assetType) => assetType === "CRYPTO" || Boolean(equity);
   const fresh = (ticker) => {
     const q = snapshot.quotes.get(ticker);
+    const sessions=held[ticker]?.policySessions;
+    if (sessions && !sessions.includes(q?.assetType==="CRYPTO" ? "spot" : equity?.kind)) return undefined;
     return q && tradeable(q.assetType) ? q : undefined;
   };
   const heldValue = () => Object.values(held).reduce((sum, p) => sum + p.shares * p.last, 0);
   const entered = new Set();
   const exited = new Set();
+  const orders={};
+  function terms(ticker,q,buy,units,edge=0) {
+    const side=buy ? "ask":"bid", depth=q[side+"Size"];
+    const fillPrice=modeledPrice(q,buy).price;
+    const extended=q.assetType!=="CRYPTO" && equity && equity.kind!=="regular";
+    const size=Number.isFinite(depth) ? Math.min(units,depth) : extended ? 0 : units;
+    if (!(size>0)) return null;
+    if (!extended) return {type:"market",qty:q.assetType==="CRYPTO"?size:Math.floor(size),limit:null,placed:null,quoteAt:q.at};
+    const key=(buy?"buy/":"sell/")+ticker, prior=previousOrders[key];
+    if (prior && prior.phase===equity.kind && prior.day===day.date && prior.at<q.at &&
+        snapshot.at-prior.at<=120000 && (buy ? fillPrice<=prior.limit : fillPrice>=prior.limit)) {
+      return {type:"limit",limit:prior.limit,qty:Math.floor(Math.min(size,prior.qty)),placed:prior.at,quoteAt:q.at};
+    }
+    // A short-lived paper limit is priced from this observation and can only
+    // match a later quote in the same window. A missed limit can be repriced.
+    const tick=q[side]>=1 ? .01 : .0001;
+    const cushion=buy ? Math.min(.0005,Math.max(0,edge)/4) : .0005;
+    const raw=q[side]*(1+(buy?1:-1)*cushion);
+    const limit=Number(((buy ? Math.floor(raw/tick+1e-9) : Math.ceil(raw/tick-1e-9))*tick).toFixed(4));
+    if (limit>0) orders[key]={at:snapshot.at,day:day.date,phase:equity.kind,limit,qty:Math.floor(units)};
+    return null;
+  }
   for (const [ticker, p] of current) {
     const q = fresh(ticker);
     if (!q) continue;
@@ -90,15 +125,28 @@ function updateAccount(account, mark, snapshot, day, equity, allowEntries, inser
   const markedEquity = cash + heldValue();
   const riskHalt = !!mark?.halted || markedEquity <= base * (1 - config.lossLimit);
 
-  function sell(ticker, reason) {
-    const p = held[ticker], q = fresh(ticker);
-    if (!q) return false;
+  function sell(ticker, reason, signal = null, requireFull = false) {
+    const p = held[ticker], q = fresh(signal?.ticker ?? ticker);
+    const strict = Boolean(config.policy || p.policyRevision || signal?.policyRevision);
+    if (!q || q.at <= (p.lastExitQuoteAt ?? -Infinity) || (strict && !(q.bidSize>0))) return false;
+    let shares = p.shares;
+    if (strict && q.bidSize < shares) {
+      shares = q.assetType === "CRYPTO" ? Math.floor(q.bidSize * 1e8) / 1e8 : Math.floor(q.bidSize);
+      if (shares <= 0) return false;
+    }
     const { price, fee } = modeledPrice(q, false);
-    const cost = p.shares * price * fee;
-    cash += p.shares * price - cost;
-    insertFill(account.id, day.date, stamp, ticker, p.assetType, -p.shares, price, cost, reason,
-      p.method, p.edge, p.samples, p.sourceModel);
-    delete held[ticker];
+    const execution=terms(ticker,q,false,shares);
+    if (!execution?.qty || (requireFull && execution.qty<p.shares)) return false;
+    shares=execution.qty;
+    const cost = shares * price * fee;
+    cash += shares * price - cost;
+    insertFill(account.id, day.date, stamp, ticker, p.assetType, -shares, price, cost, reason,
+      signal?.method ?? p.method, signal?.edge ?? p.edge, signal?.samples ?? p.samples, signal ? signal.sourceModel : p.sourceModel,execution);
+    if (shares === p.shares) delete held[ticker];
+    else {
+      p.shares -= shares;
+      p.lastExitQuoteAt = q.at;
+    }
     exited.add(ticker);
     fills++;
     return true;
@@ -119,28 +167,48 @@ function updateAccount(account, mark, snapshot, day, equity, allowEntries, inser
       : priceMove <= -config.stop ? "Protective stop" : move >= config.target ? "Profit target"
       : age >= config.maxHold ? "Time limit" : signalExit ? "Setup faded" : null);
     if (reason) sell(ticker, reason);
+    else {
+      const key=ticker.includes(":") ? ticker : (p.assetType==="CRYPTO" ? "spot:" : "listed:")+ticker;
+      const reduce=reductions.get(key);
+      if (reduce && age>=config.minHold && reduce.edge>Math.max(best.get(ticker)?.priority??0,best.get(key)?.priority??0)+config.improvement)
+        sell(ticker,"Bearish signal · reduce to cash",reduce);
+    }
   }
 
-  const marksFresh = () => Object.entries(held).every(([ticker, position]) => !tradeable(position.assetType) || fresh(ticker));
+  const marksFresh = () => Object.entries(held).every(([ticker, position]) =>
+    (!config.policy && !tradeable(position.assetType)) || fresh(ticker));
   if (allowEntries && !riskHalt && marksFresh()) {
     const ranked = [...best.values()].sort((a, b) => b.priority - a.priority || a.ticker.localeCompare(b.ticker));
     for (const item of ranked) {
       if (fills >= config.maxFills) break;
       const { ticker, method, edge, samples, sourceModel } = item;
       if (held[ticker] || exited.has(ticker)) continue;
+      if ((reductions.get(ticker)?.edge ?? 0) >= item.priority) continue;
       const q = fresh(ticker);
       if (!q || (q.assetType !== "CRYPTO" && snapshot.at >= equity.end - 20 * minute)) continue;
+      if (q.assetType!=="CRYPTO" && equity.kind==="regular" && (q.ask-q.bid)/q.mid>.0025) continue;
+      const strict = Boolean(config.policy || item.policyRevision);
+      const alias=ticker.includes(":") ? ticker.slice(ticker.indexOf(":")+1) : (q.assetType==="CRYPTO"?"spot:":"listed:")+ticker;
+      if (held[alias]?.assetType===q.assetType || exited.has(alias)) continue;
+      if (strict && Object.keys(held).some(key=>!fresh(key))) continue;
       const { price, fee } = modeledPrice(q, true);
-      const size = (free, nav) => {
+      const size = (free, nav, sold) => {
         const reserve = Math.max(nav * config.cashFloor, config.legacyReserve ?? 0);
-        const budget = Math.min(free - reserve, nav * config.positionCap);
+        let budget = Math.min(free - reserve, nav * config.positionCap);
+        if (strict) {
+          const related = Object.entries(held).reduce((sum,[key,p]) =>
+            sum + (key !== sold && p.assetType === q.assetType ? p.shares * p.last : 0),0);
+          budget = Math.min(budget, nav*.25, nav*.50-related);
+        }
         if (budget < 25) return 0;
-        const units = budget / (price * (1 + fee));
+        const units = Math.min(budget / (price * (1 + fee)), strict ? q.askSize : Infinity);
         return q.assetType === "CRYPTO" ? Math.floor(units * 1e8) / 1e8 : Math.floor(units);
       };
       let shares = size(cash, cash + heldValue());
+      let execution;
       if (Object.keys(held).length >= config.positions) {
-        const weakest = Object.entries(held).filter(([symbol, p]) => !entered.has(symbol) && fresh(symbol) &&
+        const weakest = Object.entries(held).filter(([symbol, p]) => !entered.has(symbol) && !exited.has(symbol) && fresh(symbol) &&
+          (!(config.policy || p.policyRevision || strict) || fresh(symbol).bidSize >= p.shares) &&
           snapshot.at - p.enteredAt >= config.minHold * minute).sort(([a], [b]) =>
           (best.get(a)?.priority ?? 0) - (best.get(b)?.priority ?? 0))[0];
         if (!weakest || fills + 2 > config.maxFills ||
@@ -149,16 +217,28 @@ function updateAccount(account, mark, snapshot, day, equity, allowEntries, inser
         if (!offer) continue;
         const sale = modeledPrice(offer, false);
         const proceeds = position.shares * sale.price * (1 - sale.fee);
-        shares = size(cash + proceeds, cash + heldValue() + proceeds - position.shares * position.last);
-        if (!shares || !sell(symbol, `Rotated into ${ticker} · ${method}`)) continue;
+        shares = size(cash + proceeds, cash + heldValue() + proceeds - position.shares * position.last, symbol);
+        if (!shares) continue;
+        execution=terms(ticker,q,true,shares,edge);
+        // Submit both sides' limits before committing a funded rotation.
+        if (!execution?.qty) {
+          if (offer.assetType!=="CRYPTO" && equity?.kind!=="regular") terms(symbol,offer,false,position.shares);
+          continue;
+        }
+        if ((Number.isFinite(offer.bidSize) && offer.bidSize<position.shares) ||
+            !sell(symbol,`Rotated into ${ticker} · ${method}`,null,true)) continue;
       }
       if (!shares) continue;
+      execution??=terms(ticker,q,true,shares,edge);
+      if (!execution?.qty) continue;
+      shares=execution.qty;
       const cost = shares * price * fee;
       cash -= shares * price + cost;
       held[ticker] = { shares, average: price * (1 + fee), last: q.mid, markAt: q.at, assetType: q.assetType,
         enteredAt: snapshot.at, session: day.date, method, edge, samples, sourceModel };
+      if (item.policyRevision) Object.assign(held[ticker],{policyRevision:item.policyRevision,policySessions:item.policySessions});
       insertFill(account.id, day.date, stamp, ticker, q.assetType, shares, price, cost, "Qualified entry",
-        method, edge, samples, sourceModel);
+        method, edge, samples, sourceModel,execution);
       entered.add(ticker);
       fills++;
     }
@@ -168,16 +248,18 @@ function updateAccount(account, mark, snapshot, day, equity, allowEntries, inser
   const peak = Math.max(account.peak, value);
   const status = !marksFresh() ? "Waiting for fresh position marks" : riskHalt ? "Daily loss limit"
     : Object.keys(held).length ? "Managing positions" : allowEntries ? "Awaiting a qualifying entry" : "Entries paused";
-  return { cash, equity: value, peak, drawdown: Math.min(account.drawdown, value / peak - 1), held, base, stamp, fills,
+  return { cash, equity: value, peak, drawdown: Math.min(account.drawdown, value / peak - 1), held, orders, base, stamp, fills,
     halted: riskHalt || value <= base * (1 - config.lossLimit), status };
 }
 
 export function createDynamicPaper({ dataDir, loadSession, loadMarket, now = Date.now, log = () => {},
-  intervalMs = cadence, activeLimit = 1000, cryptoEnabled = () => false }) {
+  intervalMs = cadence, activeLimit = 1000, cryptoEnabled = () => false, policies = [], watch = () => [], captureEvidence = true,
+  calibrationEnabled = true }) {
   const file = join(dataDir, "Research", "dynamic-paper.sqlite3");
   const handoff = createCryptoHandoff(dataDir);
   let timer, pending, visible = {}, active = false;
   let cryptoScan = {}, bottomReadings = {};
+  let learnedDay,learned=new Map(),benchmark=null;
   function read(fn, fallback) {
     if (!existsSync(file)) return fallback;
     const db = new DatabaseSync(file, { readOnly: true });
@@ -192,7 +274,7 @@ export function createDynamicPaper({ dataDir, loadSession, loadMarket, now = Dat
       if (first) db.exec("PRAGMA journal_mode=WAL");
       db.exec("BEGIN IMMEDIATE");
       try {
-        db.exec(schema);
+        db.exec(schema+learningSchema+horizonSchema);
         const result = fn(db);
         db.exec("COMMIT");
         return result;
@@ -207,7 +289,8 @@ export function createDynamicPaper({ dataDir, loadSession, loadMarket, now = Dat
       activeAccounts: db.prepare("SELECT count(*) AS n FROM accounts WHERE id>0 AND retired_at IS NULL").get().n,
       lastCohort: db.prepare("SELECT * FROM cohorts ORDER BY session DESC LIMIT 1").get() ?? null,
     }), { enabled: false, accounts: 0, activeAccounts: 0, lastCohort: null });
-    return { ...summary, activeLimit, ...visible };
+    return { ...summary, activeLimit, engineVersion:paperEngineVersion,sharedPolicyScope:"all active and future dynamic accounts within instrument mandate",
+      optInPolicies: policies.map(p => ({ horizon:p.horizon, revision:p.revision })), ...visible };
   }
   function startCohort(db, session, stamp) {
     const { n } = db.prepare("SELECT coalesce(max(id),0) AS n FROM accounts WHERE id>0").get();
@@ -221,7 +304,13 @@ export function createDynamicPaper({ dataDir, loadSession, loadMarket, now = Dat
     if (count <= 0) return 0;
     db.prepare("INSERT INTO cohorts VALUES(?,?,?)").run(session.date, stamp, count);
     const insert = db.prepare("INSERT INTO accounts(id,session,config,cash,equity,peak) VALUES(?,?,?,?,?,?)");
-    for (let id = n + 1; id <= n + count; id++) insert.run(id, session.date, JSON.stringify(configuration(id)), capital, capital, capital);
+    const available = policies.filter(p => p.validation.holdoutEnd < session.date);
+    for (let i = 0; i < count; i++) {
+      const id = n + i + 1;
+      const policy = available[i];
+      const config = policy ? { ...configuration(policy.seed), version:2, policy } : configuration(id);
+      insert.run(id, session.date, JSON.stringify(config), capital, capital, capital);
+    }
     return count;
   }
 
@@ -242,7 +331,15 @@ export function createDynamicPaper({ dataDir, loadSession, loadMarket, now = Dat
     }
     const equityExposure = generalEntries || read((db) => Boolean(db.prepare(
       "SELECT 1 FROM accounts WHERE id>0 AND retired_at IS NULL AND positions!='{}' LIMIT 1").get()), false);
-    const snapshot = await loadMarket(equityExposure ? session : null);
+    // Include holdings from rolled-back revisions until the original risk rules can exit.
+    const held = read(db => db.prepare(`SELECT DISTINCT p.key,json_extract(p.value,'$.assetType') AS asset_type
+      FROM accounts a,json_each(a.positions) p WHERE a.retired_at IS NULL AND a.positions!='{}'`).all(), []);
+    const heldKeys = held.map(({ key }) => key).filter(key => key.includes(":"));
+    const heldPriority = held.map(({ key, asset_type }) => key.includes(":") ? key
+      : `${asset_type === "CRYPTO" ? "spot" : "listed"}:${key}`);
+    const requested = [...new Set([...watch(clock), ...heldKeys, ...policies.flatMap(p=>p.universe.map(v=>v.key))])];
+    const references = policies.flatMap(p=>p.confirmation ? p.strategies : []);
+    const snapshot = await loadMarket(equityExposure ? session : null, requested, references, heldPriority);
     bottomReadings = snapshot.bottoming?.readings ?? {};
     const bottoming = snapshot.bottoming && { asof: snapshot.bottoming.asof, counts: snapshot.bottoming.counts, mode: "evidence" };
     const day = easternDay(snapshot.at);
@@ -254,6 +351,31 @@ export function createDynamicPaper({ dataDir, loadSession, loadMarket, now = Dat
     const result = write((db) => {
       const entries = !!db.prepare("SELECT enabled FROM program WHERE id=1").get().enabled;
       if (!db.prepare("INSERT OR IGNORE INTO snapshots VALUES(?,?)").run(day.date, Math.floor(snapshot.at / cadence)).changes) return null;
+      const scoped = snapshot.policyMarket ?? { at:snapshot.at, quotes:new Map(), candidates:[] };
+      if (learnedDay!==day.date) {
+        learned=completedLearning(db,paperEngineVersion,day.date);
+        try {
+          matureHorizons(db,dataDir,day.date,snapshot.at);
+          benchmark=readMarkerBenchmark(dataDir,snapshot.at);
+          learnedDay=day.date;
+        } catch (error) {
+          if (!/locked|busy/i.test(error.message)) throw error;
+          log("warn","Historical paper evidence is busy; retrying next scan");
+        }
+      }
+      const regime=scoped.regime??"unknown";
+      learnMarket(db,paperEngineVersion,day.date,snapshot.at,equity?.kind,regime,scoped,learned);
+      forecastHorizons(db,paperEngineVersion,day.date,snapshot.at,equity?.kind,scoped,benchmark);
+      const calibrate=c=>calibrationEnabled ? learningScore(c,(c.ticker.startsWith("spot:") || snapshot.quotes.get(c.ticker)?.assetType==="CRYPTO")?"spot":equity?.kind,regime,learned) : c;
+      const previous = (policies.length || heldKeys.length) && db.prepare("SELECT payload FROM market_evidence WHERE at<? ORDER BY bucket DESC LIMIT 1").get(snapshot.at);
+      const recorded = previous ? JSON.parse(inflateRawSync(previous.payload)) : null;
+      const prior = recorded?.version === 1 && recorded.engine === paperEngineVersion ? recorded.policy : null;
+      if (captureEvidence || policies.length || heldKeys.length) {
+        const tape = { version:1, engine:paperEngineVersion, at:snapshot.at, session, entries, cryptoEntries, quotes:[...snapshot.quotes],
+          candidates:snapshot.candidates, regime,calibrationEnabled, policy:{ at:snapshot.at, phase:equity?.kind ?? null, candidates:scoped.candidates, quotes:[...scoped.quotes] } };
+        db.prepare("INSERT INTO market_evidence VALUES(?,?,?)").run(Math.floor(snapshot.at/cadence),snapshot.at,
+          deflateRawSync(JSON.stringify(tape), { level:1 }));
+      }
       const added = entries && equity && session.date === day.date ? startCohort(db, session, stamp) : 0;
       if (claimed?.accounts.length) {
         const transfer = db.prepare("INSERT OR IGNORE INTO accounts(id,session,config,cash,equity,peak) VALUES(?,?,?,?,?,?)");
@@ -265,6 +387,10 @@ export function createDynamicPaper({ dataDir, loadSession, loadMarket, now = Dat
       const fill = db.prepare(`INSERT INTO fills(account,session,at,ticker,asset_type,shares,fill_price,execution_cost,reason,
         method,estimated_edge,samples,source_model) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`);
       const mark = db.prepare("SELECT * FROM daily WHERE account=? AND session=?");
+      const saveTerms=db.prepare("INSERT INTO paper_order_terms VALUES(?,?,?,?,?)");
+      const readOrders=db.prepare("SELECT intents FROM extended_orders WHERE account=?");
+      const saveOrders=db.prepare("INSERT OR REPLACE INTO extended_orders VALUES(?,?)");
+      const clearOrders=db.prepare("DELETE FROM extended_orders WHERE account=?");
       const priorDay = sessionDate(day.start - 1);
       const finalize = db.prepare("UPDATE daily SET final=1 WHERE account=? AND session=? AND final=0");
       const update = db.prepare("UPDATE accounts SET cash=?,equity=?,peak=?,drawdown=?,positions=?,updated_at=?,status=? WHERE id=?");
@@ -272,6 +398,22 @@ export function createDynamicPaper({ dataDir, loadSession, loadMarket, now = Dat
         DO UPDATE SET equity=CASE WHEN daily.final=0 THEN excluded.equity ELSE daily.equity END,
           at=CASE WHEN daily.final=0 THEN excluded.at ELSE daily.at END,fill_count=excluded.fill_count,halted=excluded.halted`);
       let trades = 0, cryptoFills = 0;
+      const policyMarkets = new Map();
+      const eligiblePolicies=policies.filter(p=>p.validation.holdoutEnd<day.date);
+      function sharedMarket(base,cryptoOnly) {
+        const quotes=new Map(base.quotes), candidates=base.candidates.map(calibrate);
+        for (const [key,q] of scoped.quotes) {
+          if ((!cryptoOnly || q.assetType==="CRYPTO") && q.at<=snapshot.at && snapshot.at-q.at<=120000 &&
+              q.askSize>0 && q.bidSize>0) quotes.set(key,q);
+        }
+        for (const p of eligiblePolicies) {
+          const market=marketForPolicy(p);
+          for (const candidate of market.candidates)
+            if (!cryptoOnly || candidate.ticker.startsWith("spot:")) candidates.push(candidate);
+        }
+        return {at:snapshot.at,quotes,candidates};
+      }
+      const universal=sharedMarket(snapshot,false), universalSpot=sharedMarket(spot,true);
       for (const account of db.prepare("SELECT * FROM accounts WHERE retired_at IS NULL ORDER BY id").all()) {
         const prior = mark.get(account.id, day.date);
         if (!prior) {
@@ -283,22 +425,61 @@ export function createDynamicPaper({ dataDir, loadSession, loadMarket, now = Dat
           }
         }
         const rotating = account.id < 0;
-        const allowEntries = rotating ? cryptoEntries : entries;
+        const config = JSON.parse(account.config), policy = config.policy;
+        const activePolicy=policy && eligiblePolicies.find(p=>p.revision===policy.revision);
+        const allowEntries = rotating ? cryptoEntries : entries && (!policy || Boolean(activePolicy));
         if (!allowEntries && !prior && account.positions === "{}") continue;
-        const row = updateAccount(account, prior, rotating ? spot : snapshot, day, rotating ? null : equity,
-          allowEntries, (...args) => { fill.run(...args); if (rotating) cryptoFills++; else trades++; });
+        let market=rotating ? universalSpot : universal;
+        if (policy) {
+          const scopedMarket=marketForPolicy(policy);
+          market=activePolicy ? scopedMarket : {...scopedMarket,candidates:[]};
+        }
+        const pendingOrders=readOrders.get(account.id);
+        const row = updateAccount(account, config, prior, market, day, rotating ? null : equity,
+          allowEntries, (...args) => {
+            const term=args.pop();
+            const saved=fill.run(...args);
+            saveTerms.run(saved.lastInsertRowid,term.type,term.limit,term.placed,term.quoteAt);
+            if (rotating) cryptoFills++; else trades++;
+          }, pendingOrders ? JSON.parse(pendingOrders.intents) : {});
+        if (Object.keys(row.orders).length) saveOrders.run(account.id,JSON.stringify(row.orders));
+        else if (pendingOrders) clearOrders.run(account.id);
         update.run(row.cash, row.equity, row.peak, row.drawdown, JSON.stringify(row.held), row.stamp, row.status, account.id);
         close.run(account.id, day.date, row.base, row.equity, row.stamp, 0, row.fills, Number(row.halted));
+      }
+      function marketForPolicy(policy) {
+        if (policyMarkets.has(policy.revision)) return policyMarkets.get(policy.revision);
+        const quotes = new Map();
+        for (const {key,sessions} of policy.universe) {
+          const q = scoped.quotes.get(key);
+          if (q && q.at <= snapshot.at && snapshot.at-q.at <= 120000 && q.bidSize>0 && q.askSize>0 &&
+              sessions.includes(q.assetType==="CRYPTO" ? "spot" : equity?.kind)) quotes.set(key,q);
+        }
+        const market = { at:snapshot.at, quotes };
+        market.candidates = actionableSignals(policy, prior, market, equity?.kind).map(calibrate).map(c=>({...c,
+          policyRevision:policy.revision,policySessions:policy.universe.find(v=>v.key===c.ticker).sessions,
+          sourceModel:c.sourceModel ?? "paper-policy/"+policy.revision}));
+        policyMarkets.set(policy.revision,market);
+        return market;
       }
       return { added, trades, cryptoFills };
     });
     if (result?.added) log("info", "Dynamic paper cohort funded", { session: session.date, accounts: result.added });
     if (cryptoEntries) cryptoScan = { at: stamp, total: claimed.total, quotes: spotQuotes.size,
       candidates: spot.candidates.length, fills: result?.cryptoFills ?? cryptoScan.fills };
-    visible = { state: snapshot.quotes.size ? "Scanning live opportunities" : "Waiting for fresh quotes",
+    const leaders = {};
+    for (const candidate of snapshot.policyMarket?.candidates ?? []) {
+      const side = candidate.action ?? "buy";
+      if (candidate.edge > (leaders[side]?.edge ?? 0)) leaders[side] = candidate;
+    }
+    visible = { state: snapshot.quotes.size ? "Scanning live opportunities" : "Waiting for fresh quotes", opportunities:leaders,
+      learning:{asOf:learnedDay,completedContexts:learned.size,contextsWith20Days:[...learned.values()].filter(r=>r.days>=20).length,
+        validatedContexts:[...learned.values()].filter(r=>r.validated).length,historicalBenchmark:benchmark?.batch??null,
+        forecastHorizons:[1,5,21,63,252],calibrationEnabled},
       market: equity ? `Equities ${equity.kind} and spot crypto` : "Spot crypto only",
       at: stamp, session: day.date, quotes: snapshot.quotes.size, candidates: snapshot.candidates.length,
-      bottoming, modelsScanned: snapshot.scanned, pricedUniverse: snapshot.inputs, quoteStatus: calendarIssue ?? snapshot.quoteStatus, fills: result?.trades };
+      bottoming, modelsScanned: snapshot.scanned, pricedUniverse: snapshot.inputs, heldCloses: snapshot.heldCloses,
+      quoteStatus: calendarIssue ?? snapshot.quoteStatus, fills: result?.trades };
   }
 
   function tick() {
@@ -351,13 +532,16 @@ export function createDynamicPaper({ dataDir, loadSession, loadMarket, now = Dat
       const row = db.prepare("SELECT * FROM accounts WHERE id=?").get(Number(id) * (rotating ? -1 : 1));
       if (!row) return null;
       const history = db.prepare("SELECT session,base,equity,final,at FROM daily WHERE account=? ORDER BY session").all(row.id);
-      const trades = db.prepare(`SELECT ticker,shares,fill_price,execution_cost,at AS fill_date,reason,method,estimated_edge,samples,
-        source_model,asset_type FROM fills WHERE account=? ORDER BY id DESC`).all(row.id);
+      const hasTerms=db.prepare("SELECT 1 FROM sqlite_master WHERE name='paper_order_terms'").get();
+      const terms=hasTerms ? ",t.order_type,t.limit_price,t.placed,t.quote_at" : "";
+      const orderJoin=hasTerms ? "LEFT JOIN paper_order_terms t ON t.fill_id=f.id" : "";
+      const trades = db.prepare(`SELECT f.ticker,f.shares,f.fill_price,f.execution_cost,f.at AS fill_date,f.reason,f.method,f.estimated_edge,f.samples,
+        f.source_model,f.asset_type${terms} FROM fills f ${orderJoin} WHERE f.account=? ORDER BY f.id DESC`).all(row.id);
       for (const fill of trades) fill.action = fill.shares > 0 ? "Buy" : "Sell";
       const view = summary(row, history.findLast((m) => m.final), history.findLast((m) => m.session === sessionDate(now())));
       const settings = JSON.parse(row.config);
       const bottomEvidence = view.positions.flatMap(({ ticker, assetType }) => {
-        const key = (assetType === "CRYPTO" ? "spot:" : "listed:") + ticker;
+        const key = ticker.includes(":") ? ticker : (assetType === "CRYPTO" ? "spot:" : "listed:") + ticker;
         return Object.entries(bottomReadings[key]?.scales ?? {}).filter(([, reading]) => reading.available).map(([scale, reading]) => ({
           label: ticker + " " + scale + " bottoming",
           value: reading.state.replaceAll("_", " ") + " · " + reading.asof + " · " + reading.sessionUnit + (reading.stale ? " · stale" : ""),

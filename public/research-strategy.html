@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Research backtest · Trading Model</title>
+  <link rel="stylesheet" href="/paper2.css">
+  <link rel="stylesheet" href="/paper-model.css">
+  <script src="/nav.js"></script>
+  <script type="module" src="/research-strategy.js"></script>
+</head>
+<body>
+  <main class="model-sheet">
+    <a href="/paper2.html#model-leaderboard">← Strategy leaderboard</a>
+    <header class="model-head">
+      <p class="muted" id="research-family"></p>
+      <h1 id="research-title">Research backtest</h1>
+      <p id="research-id" class="muted"></p>
+    </header>
+    <p id="research-status" role="status">Loading research evidence…</p>
+    <section id="research-content" class="model-box" hidden>
+      <h2>Leaderboard result</h2>
+      <dl id="research-metrics"></dl>
+      <h2>Strategy rules</h2>
+      <dl id="research-rules"></dl>
+      <h2>Saved evaluations</h2>
+      <div id="research-evaluations"></div>
+      <p><a id="research-raw">Open full research record (JSON)</a></p>
+    </section>
+  </main>
+</body>
+</html>

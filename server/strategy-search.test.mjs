@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import { createHash } from "node:crypto";
+import { deflateSync } from "node:zlib";
 import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -50,6 +52,29 @@ function replay(args, cagr) {
     fillCount: 15, costModel: "fixture costs", execution: "next open",
     monthlyEquity: { [args.end]: 10000 * (1 + cagr) }, provenance: { dataVersion: "d", implementationSha256: "i" } } };
 }
+
+test("a generated trial commits its decision tape and report together and refuses an invalid digest", async () => {
+  const dataDir=fixture();
+  let corrupt=false,tape,digest;
+  const worker=createStrategySearch({dataDir,now,env:{},requireConditionHistory:true,quant:{run:async(_op,args)=>{
+    const r=replay(args,.05);
+    const dates=Array.from({length:253},(_,i)=>new Date(Date.parse(args.end)+(i-252)*86400000).toISOString().slice(0,10));
+    tape={schema:1,tickers:["QQQ"],dates,weights:dates.map(()=>[0]),equity:dates.map(()=>10000),decisions:Array(15).fill(["filled"])};
+    const buffer=deflateSync(JSON.stringify(tape));
+    digest=createHash("sha256").update(buffer).digest("hex");
+    r.result.conditionHistory={schema:1,dates:253,decisions:15,encoding:"zlib-json",sha256:corrupt?"invalid":digest,payload:buffer.toString("base64")};
+    return r;
+  }}});
+  await worker.step();
+  assert.equal(worker.result(1).report.conditionHistory.sha256,digest);
+  assert.deepEqual(worker.conditions(1).capture,{sha256:digest,...tape});
+  corrupt=true;
+  await worker.step();
+  assert.equal(worker.result(2),null);
+  const r=worker.conditions(2);
+  assert.equal(r.status,"failed");
+  assert.equal(r.capture,null);
+});
 
 test("grid enumerates distinct rule and sizing variants within the long-only exposure limit", () => {
   assert.ok(searchSize > 500_000);
@@ -235,6 +260,44 @@ test("startup only reopens paper accounts paused for verified frozen engines", a
   assert.equal(worker.result(3).paper.state, "paused");
   assert.deepEqual(worker.recoverFrozenPaper(["verified"]), { accounts: 0, runtimeRetries: 0 });
   db.close();
+});
+
+test("startup fills gaps in the entry queue without resetting existing replay records", async () => {
+  const dataDir = fixture();
+  const options = { dataDir, now, env: {}, lastEntryReplay: true, quant: { run: async (_op, args) => replay(args, .15) } };
+  const worker = createStrategySearch(options);
+  for (let i = 0; i < 3; i++) await worker.step();
+  const db = new DatabaseSync(join(dataDir, "Research", "experiments", "strategy-search-v1.sqlite3"));
+  try {
+    db.exec(`UPDATE generated_entry_replays SET state='resolved',entry_date='2026-11-24' WHERE trial=1;
+      UPDATE generated_entry_replays SET state='blocked' WHERE trial=2;
+      DELETE FROM generated_entry_replays WHERE trial=3`);
+    createStrategySearch(options);
+    assert.deepEqual(db.prepare("SELECT trial,state,entry_date,priority FROM generated_entry_replays ORDER BY trial").all()
+      .map(({ trial, state, entry_date, priority }) => [trial, state, entry_date, priority]),
+    [[1, "resolved", "2026-11-24", .15], [2, "blocked", null, .15], [3, "pending", null, .15]]);
+  } finally { db.close(); }
+});
+
+test("the search saves an exhausted cursor and still accepts requeued trials", async () => {
+  const dataDir = fixture();
+  const worker = createStrategySearch({ dataDir, now, env: {}, quant: { run: async (_op, args) => replay(args, .15) } });
+  await worker.step();
+  const db = new DatabaseSync(join(dataDir, "Research", "experiments", "strategy-search-v1.sqlite3"));
+  try {
+    db.prepare("UPDATE campaign SET cursor=? WHERE id=1").run(searchSize - 2);
+    const insert = db.prepare("INSERT INTO trials(id,name,design,selected,status) VALUES(?,?,?,?, 'failed')");
+    for (const id of [searchSize - 2, searchSize - 1, searchSize]) {
+      const design = searchDesign(id);
+      insert.run(id, design.name, JSON.stringify(design), "Grid coverage");
+    }
+    assert.equal(await worker.step(), false);
+    assert.equal(worker.status().campaign.cursor, searchSize + 1);
+    db.prepare("UPDATE trials SET status='queued' WHERE id=?").run(searchSize);
+    assert.equal(await worker.step(), true);
+    assert.equal(worker.result(searchSize).id, searchSize);
+    assert.equal(await worker.step(), false);
+  } finally { db.close(); }
 });
 
 test("the pool reports blocking work and honors the temporary swing limit before returning to full capacity", async () => {

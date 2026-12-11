@@ -1,7 +1,8 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { inflateSync } from "node:zlib";
 import { dayBefore, holdoutStartOf } from "./experiments.js";
 import { gridVersion, searchDesign, searchNeighbors, searchSize } from "./strategy-search-grid.js";
 import { advanceGeneratedPaper, availablePaperClose, generatedCatchupDue, generatedPaperAccount, generatedPaperStatus, installBackfillPriority, installGeneratedHoldings,
@@ -10,6 +11,7 @@ import { advanceGeneratedPaper, availablePaperClose, generatedCatchupDue, genera
 import { holdingsFilter, paperHoldingTypes } from "./paper-holdings.js";
 import { installEntryReplay, queueEntryReplays } from "./paper-entry-replay.js";
 import { isPythonStartupFailure } from "./ai/quant.js";
+import { conditionHistory } from "./strategy-condition-history.js";
 
 const stage = "development";
 const testSessions = 252;
@@ -146,6 +148,7 @@ function developmentWindow(dataDir, cutoff) {
 }
 
 function pickTrial(db, campaign) {
+  if (campaign.cursor > searchSize) return null;
   const tried = db.prepare("SELECT 1 FROM trials WHERE id=?");
   if (campaign.issued >= 12 && campaign.issued % 3 !== 0) {
     const leaders = db.prepare(`SELECT id FROM trials WHERE status='complete' AND cagr>0 AND fills>0
@@ -155,10 +158,13 @@ function pickTrial(db, campaign) {
       if (next) return { id: next, selected: `Higher-growth variant of #${id}`, cursor: campaign.cursor };
     }
   }
-  for (let id = campaign.cursor; id <= searchSize; id++) {
-    if (!tried.get(id)) return { id, selected: "Grid coverage", cursor: id + 1 };
+  let id = campaign.cursor;
+  if (tried.get(id)) {
+    id = db.prepare(`SELECT t.id+1 AS missing FROM trials t WHERE t.id>=? AND t.id<?
+      AND NOT EXISTS (SELECT 1 FROM trials next WHERE next.id=t.id+1) ORDER BY t.id LIMIT 1`)
+      .get(id, searchSize)?.missing;
   }
-  return null;
+  return id == null ? null : { id, selected: "Grid coverage", cursor: id + 1 };
 }
 
 function reportFor(result, campaign) {
@@ -187,7 +193,7 @@ function checkCoverage(dataDir, design, campaign) {
   } finally { db.close(); }
 }
 
-export function createStrategySearch({ dataDir, stateDir = dataDir, quant, paperQuant = quant, env = process.env, now = Date.now, canRun = () => true,
+export function createStrategySearch({ dataDir, stateDir = dataDir, quant, paperQuant = quant, requireConditionHistory = false, env = process.env, now = Date.now, canRun = () => true,
   lastEntryReplay = false, workers = 1, paperUpdates = true, intervalMs = 400, workload = () => ({}), log = () => {} }) {
   const requested = Number(env.TRADING_STRATEGY_WORKERS ?? workers);
   const workersLimit = Number.isInteger(requested) && requested >= 1 && requested <= 24 ? requested : workers;
@@ -264,7 +270,10 @@ export function createStrategySearch({ dataDir, stateDir = dataDir, quant, paper
       let id = expired?.id ?? queued?.id;
       if (!id) {
         const next = pickTrial(db, campaign);
-        if (!next) return null;
+        if (!next) {
+          if (campaign.cursor <= searchSize) db.prepare("UPDATE campaign SET cursor=? WHERE id=1").run(searchSize + 1);
+          return null;
+        }
         id = next.id;
         const design = searchDesign(id);
         db.prepare("INSERT INTO trials(id,name,design,selected,status) VALUES(?,?,?,?,'queued')")
@@ -285,7 +294,7 @@ export function createStrategySearch({ dataDir, stateDir = dataDir, quant, paper
     trial ??= claim();
     if (!trial) return false;
     const { id, token, campaign, design } = trial;
-    let out, report, error, retryable;
+    let out, report, error, retryable, historyBytes;
     try {
       checkCoverage(dataDir, design, campaign);
       out = await quant.run("backtest", { wizard: true, research_stage: stage, family: design.family, params: design.params,
@@ -294,6 +303,20 @@ export function createStrategySearch({ dataDir, stateDir = dataDir, quant, paper
       if (!out?.ok) throw new Error(out?.error?.message || "The backtest failed.");
       if (campaign.end > cutoff()) throw new Error("The sealed holdout changed while the backtest was running.");
       report = reportFor(out.result, campaign);
+      const h = out.result.conditionHistory;
+      if (h || requireConditionHistory) {
+        historyBytes = Buffer.from(h?.payload ?? "", "base64");
+        if (h?.schema !== 1 || h.encoding !== "zlib-json" || !historyBytes.length ||
+            !Number.isInteger(h.dates) || h.dates < testSessions || !Number.isInteger(h.decisions) ||
+            h.decisions < report.fillCount || createHash("sha256").update(historyBytes).digest("hex") !== h.sha256)
+          throw new Error("Generated worker returned an incomplete condition journal.");
+        const tape=JSON.parse(inflateSync(historyBytes,{maxOutputLength:32*1024*1024}));
+        if (tape.schema!==1 || tape.dates?.length!==h.dates || tape.dates.at(-1)!==campaign.end ||
+            tape.dates.some((d,i)=>i>0 && d<=tape.dates[i-1]) || tape.decisions?.length!==h.decisions ||
+            tape.weights?.length!==h.dates || tape.equity?.length!==h.dates)
+          throw new Error("Condition journal dates, target history or decisions differ from the worker report.");
+        report.conditionHistory = { schema: h.schema, sha256: h.sha256, dates: h.dates, decisions: h.decisions };
+      }
     } catch (failure) {
       error = String(failure.message || failure).slice(0, 500);
       retryable = transient.has(out?.error?.code) || busy(failure);
@@ -315,6 +338,13 @@ export function createStrategySearch({ dataDir, stateDir = dataDir, quant, paper
           new Date(clock).toISOString(), p.cagr, p.totalReturn, Number.isFinite(p.sharpe) ? p.sharpe : null, p.maxDrawdown,
           Number.isInteger(report.fillCount) ? report.fillCount : null, JSON.stringify(report), id, token);
         if (saved.changes) {
+          if (historyBytes) {
+            db.exec(`CREATE TABLE IF NOT EXISTS generated_condition_history
+              (trial INTEGER NOT NULL REFERENCES trials(id), digest TEXT NOT NULL, encoding TEXT NOT NULL,
+              data BLOB NOT NULL, PRIMARY KEY(trial,digest))`);
+            db.prepare("INSERT OR IGNORE INTO generated_condition_history VALUES(?,?,?,?)")
+              .run(id, report.conditionHistory.sha256, "zlib-json", historyBytes);
+          }
           openGeneratedPaper(db, id, report.provenance.implementationSha256, clock, dataDir, p.cagr);
           if (lastEntryReplay) queueEntryReplays(db, id);
         }
@@ -556,8 +586,32 @@ export function createStrategySearch({ dataDir, stateDir = dataDir, quant, paper
       ({ version: row.version, archivedAt: row.archived_at, ...JSON.parse(row.ledger) }))) ?? [];
   }
 
+  function researchPolicies(id, query={}) {
+    return read(db => {
+      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='research_evaluations'").get()) return id ? null : [];
+      if (id) {
+        const rows = db.prepare(`SELECT d.id,d.family,d.definition,e.batch,e.grade,e.result,e.artifact,b.registered_at
+          FROM research_designs d JOIN research_evaluations e ON e.design=d.id JOIN research_batches b ON b.id=e.batch
+          WHERE d.id=? ORDER BY b.registered_at DESC,b.rowid DESC`).all(id);
+        if (!rows.length) return null;
+        return { id, family:rows[0].family, definition:JSON.parse(rows[0].definition),
+          evaluations:rows.map(({batch,grade,result,artifact,registered_at}) =>
+            ({batch,grade,artifact,registeredAt:registered_at,result:JSON.parse(result)})) };
+      }
+      const limit=Math.min(250,Math.max(1,parseInt(query.limit,10)||100));
+      const offset=Math.max(0,parseInt(query.offset,10)||0);
+      const prefix=typeof query.prefix==="string" ? query.prefix.slice(0,100) : "";
+      return db.prepare(`SELECT d.id,d.family,count(e.batch) AS evaluations,max(b.registered_at) AS lastRegistered
+        FROM research_designs d JOIN research_evaluations e ON e.design=d.id JOIN research_batches b ON b.id=e.batch
+        WHERE substr(d.id,1,length(?))=? GROUP BY d.id ORDER BY d.id LIMIT ? OFFSET ?`).all(prefix,prefix,limit,offset);
+    }) ?? (id ? null : []);
+  }
   return {
-    list, status, result, priorLedgers, configure, step: () => runOne(execute), cycle: () => runOne(runCycle),
+    list, status, result, priorLedgers, researchPolicies, configure, step: () => runOne(execute), cycle: () => runOne(runCycle),
+    conditions(id) {
+      return /^\d+$/.test(String(id)) && Number(id)>=1 && Number(id)<=searchSize
+        ? read(db=>conditionHistory(db,Number(id))) : null;
+    },
     recoverFrozenPaper,
     wakePaper() { availableClose = null; nextPaper = 0; schedule(0); },
     start() { if (!started) { started = true; serviceStart = now(); schedule(0); } },

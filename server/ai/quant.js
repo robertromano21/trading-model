@@ -99,7 +99,11 @@ export function createQuantRunner({ root, python, executable, dataDir, script = 
       child.stdin.end(input);
     });
   }
-  const run = (op, args = {}, options) => launch(op, [script], JSON.stringify({ op, args }), options);
+  const run = (op, args = {}, options) => {
+    const record=op==="backtest" && dataDir && script===join(root,"engine","quant_tools.py") &&
+      !args.forward_start && !args.expected_implementation;
+    return launch(op,record ? [join(root,"engine","cross_market_forecast_journal.py"),"--archive"] : [script],JSON.stringify({ op, args }),options);
+  };
   async function probeRuntime() {
     const check = checkRuntime();
     if (check) return check;

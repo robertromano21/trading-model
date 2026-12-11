@@ -21,6 +21,7 @@ import { createVoiceFeed } from "./alerts/voice-feed.js";
 import { createAnalystScoring } from "./analyst-scoring.js";
 import { createPaperModels, encodeCsv } from "./paper-models.js";
 import { createDynamicPaper } from "./dynamic-paper.js";
+import { discoveryWatch, loadPaperPolicies } from "./dynamic-paper-policy.js";
 import { createBottomMarket } from "./bottom-market.js";
 import { createDynamicFeed, createSessionClock, exchangeSymbols, spotCoins } from "./dynamic-paper-market.js";
 import { createPaperPromotion } from "./paper-promotion.js";
@@ -35,6 +36,7 @@ import { createMassiveKeyRoutes } from "./massive-key-routes.js";
 import { installDashboardLifecycle, CRITICAL_JOB_NAMES } from "./dashboard-lifecycle.js";
 import { createExperiments } from "./experiments.js";
 import { createStrategySearch } from "./strategy-search.js";
+import { createResearchLeaderboard } from "./research-leaderboard.js";
 import { availablePaperClose } from "./generated-paper.js";
 import { paperHoldingTypes, paperHoldingsMask } from "./paper-holdings.js";
 import { createLegacyPaperReplay } from "./legacy-paper-replay.js";
@@ -474,6 +476,16 @@ function sendResearchFile(response, name, missing, transform = (value) => value)
 app.get("/api/paper2/status", (request, response) => sendResearchFile(
   response, request.query.dry === "1" ? "paper_status_dryrun.json" : "paper_status.json",
   "No paper-trading status yet. Run engine/paper_trader.py run (or run-paper-daily.ps1)."));
+app.get("/api/research/cross-market", (request,response) => response.json(strategySearch.researchPolicies(null,request.query)));
+app.get("/api/research/cross-market/generated/:id/conditions", (request,response) => {
+  const history=strategySearch.conditions(request.params.id);
+  return history ? response.json(history) : response.status(404).json({error:"Unknown generated strategy"});
+});
+app.get("/api/research/cross-market/:id", (request,response) => {
+  const policy = strategySearch.researchPolicies(request.params.id);
+  if (!policy) return response.status(404).json({error:"Unknown cross-market policy"});
+  response.json(policy);
+});
 app.get("/api/research/summary", (_request, response) => sendResearchFile(
   response, "research_summary.json", "No research results yet. Run engine/research.py all."));
 app.get("/api/research/attribution", (_request, response) => sendResearchFile(
@@ -769,17 +781,20 @@ createLiveTrading({ root, dataDir, log: serverLog }).mount(app);
 const workbench = createWorkbench({ root, dataDir, python, envFile: localEnv, requestId: logKit.currentRequestId,
   log: (level, message, meta) => serverLog.log(level, message, { source: "workbench", ...meta }) });
 workbench.mount(app);
+const dynamicLog = (level, message, meta) => serverLog.log(level, message, { source:"dynamic-paper", ...meta });
 const dynamicPaper = createDynamicPaper({ dataDir, loadSession: createSessionClock(python),
+  policies: loadPaperPolicies(process.env.TRADING_DYNAMIC_POLICY_FILE, dynamicLog),
+  watch: discoveryWatch(process.env.TRADING_DYNAMIC_UNIVERSE_FILE, dynamicLog, dataDir),
   loadMarket: createDynamicFeed({ dataDir, bottomMarket, stockQuotes: (tickers) => {
     const status = workbench.schwabStatus();
     if (status.requestsLastMinute >= status.limitPerMinute - 10) {
       return { quotes: {}, schwab: { reason: "Schwab budget reserved for other jobs" } };
     }
     return workbench.quotes(tickers);
-  }, cryptoQuote: (coin) => aiKit.cryptoChart.marketQuote(coin),
+  }, cryptoQuote: (coin) => aiKit.cryptoChart.marketQuote(coin), cryptoBook: (coin) => aiKit.cryptoChart.marketBook(coin),
     published: () => paperModels.catalog().models.filter((model) => model.family !== "dynamic" && !model.rotating) }),
   cryptoEnabled: () => autopilot.cryptoPaperEnabled(),
-  log: (level, message, meta) => serverLog.log(level, message, { source: "dynamic-paper", ...meta }) });
+  log: dynamicLog });
 app.get("/api/paper/dynamic", (_request, response) => response.json(dynamicPaper.status()));
 app.post("/api/paper/dynamic/settings", (request, response) => {
   if (typeof request.body?.enabled !== "boolean") return response.status(400).json({ error: "Choose whether to enable dynamic paper entries." });
@@ -1018,7 +1033,9 @@ if (existsSync(frozenPaperRuntimes)) {
     serverLog.warn("Could not configure frozen paper Python runtimes", { error: error.message });
   }
 }
-const strategySearch = createStrategySearch({ dataDir, quant: aiKit.quant, lastEntryReplay: true, workers: 12,
+const conditionWorker = createQuantRunner({ root, executable: aiKit.quant.python, dataDir,
+  script: join(root, "engine", "cross_market_forecast_journal.py") });
+const strategySearch = createStrategySearch({ dataDir, quant: conditionWorker, requireConditionHistory: true, lastEntryReplay: true, workers: 12,
   paperQuant: { run: (op, args, options) => (frozenPaperRunners.get(args.expected_implementation) ?? aiKit.quant).run(op, args, options) },
   workload: () => {
     if (activeBacktest) return { limit: 0, reason: "Waiting for the manual backtest" };
@@ -1041,7 +1058,8 @@ app.get("/api/paper/models/:family/:id/prior-ledger.json", (request, response) =
   response.attachment(`paper-${family}-${id}-prior-ledger.json`).json(original);
 });
 let leaderboardSummaries;
-app.get("/api/paper/generated", (request, response) => {
+const researchLeaderboard = createResearchLeaderboard(publicDir, dataDir);
+app.get("/api/paper/generated", async (request, response) => {
   const start = performance.now();
   if (request.query.view === "status") {
     const status = strategySearch.status();
@@ -1050,7 +1068,8 @@ app.get("/api/paper/generated", (request, response) => {
   }
   const timings = [];
   let others = null;
-  if (request.query.scope === "all") {
+  const researchOnly = request.query.scope === "all" && request.query.source === "research";
+  if (request.query.scope === "all" && !researchOnly) {
     const cached = start < (leaderboardSummaries?.expires ?? 0);
     if (!cached) {
       const models = paperModelSummaries();
@@ -1061,7 +1080,12 @@ app.get("/api/paper/generated", (request, response) => {
   }
   const beforeRows = performance.now();
   const includeStatus = request.query.view !== "rankings";
-  const result = strategySearch.list(request.query, others, { includeStatus });
+  const params = request.query;
+  const combined = params.scope === "all" && params.source !== "paper" && params.family !== "dynamic" && !params.holdings;
+  const readPaper = (offset, limit) => researchOnly
+    ? { ...(includeStatus ? strategySearch.status() : {}), found: 0, models: [] }
+    : strategySearch.list({ ...params, offset, limit }, others, { includeStatus: includeStatus && (!combined || !offset) });
+  const result = combined ? await researchLeaderboard(params, readPaper) : readPaper(params.offset, params.limit);
   timings.push(`${includeStatus ? "leaderboard" : "rankings"};dur=${(performance.now() - beforeRows).toFixed(1)}`);
   response.set("Server-Timing", timings.join(", ")).json(result);
 });
